@@ -1,5 +1,6 @@
 import type {
   AiChapterBriefProposal,
+  AuthorWorkflowStage,
   Chapter,
   ChapterStatus,
   GenerationRun,
@@ -21,6 +22,7 @@ import { ReviewWorkbench } from './ReviewWorkbench'
 import { SerialControlPanel } from './SerialControlPanel'
 import { StoryLedgerPanel } from './StoryLedgerPanel'
 import { SourceLibraryPanel } from './SourceLibraryPanel'
+import './DirectorPanel.css'
 
 interface DirectorPanelProps {
   project: Project
@@ -31,6 +33,7 @@ interface DirectorPanelProps {
   onChapterUpdated: (chapter: Chapter) => void
   onWorkspaceChanged: (workspace: Workspace | WorkspaceSummary) => void
   onOpenChapterProduction?: () => void
+  activeStage?: AuthorWorkflowStage
 }
 
 type BriefField = 'title' | 'reader_promise' | 'opening_hook' | 'state_change' | 'emotional_payoff' | 'ending_cliffhanger'
@@ -63,6 +66,7 @@ export function DirectorPanel({
   onChapterUpdated,
   onWorkspaceChanged,
   onOpenChapterProduction,
+  activeStage = 'book',
 }: DirectorPanelProps) {
   const [brief, setBrief] = useState(() => ({
     title: chapter.title,
@@ -234,6 +238,8 @@ export function DirectorPanel({
           <button type="button" onClick={onOpenChapterProduction}>前往单章生产工作台</button>
         </section>
       ) : null}
+      <details className="director-stage-group" open={activeStage === 'book' || activeStage === 'topic'}>
+        <summary>整书计划与章节安排</summary>
       <section id="director-stage-book" className="director-stage-target" tabIndex={-1} aria-label="选题与整书阶段">
         <BookDirectorPanel
           project={project}
@@ -246,6 +252,9 @@ export function DirectorPanel({
           onOpenChapterProduction={onOpenChapterProduction}
         />
       </section>
+      </details>
+      <details className="director-stage-group" open={activeStage === 'review' || activeStage === 'complete'}>
+        <summary>审校工作区</summary>
       <section id="director-stage-review" className="director-stage-target" tabIndex={-1} aria-label="审校定稿阶段">
         <ReviewWorkbench
           key={`${chapter.id}:${chapter.revision}`}
@@ -254,6 +263,7 @@ export function DirectorPanel({
           onChapterUpdated={onChapterUpdated}
         />
       </section>
+      </details>
       <AiCoauthorPanel
         chapter={chapter}
         canUseAi={canGenerate && canUpdateChapter}
@@ -444,6 +454,9 @@ export function DirectorPanel({
         onWorkspaceChanged={onWorkspaceChanged}
       />
 
+      <details className="director-support-tools">
+        <summary>辅助检查与设定资料<span>节奏 · 连载 · 账本 · 时间线 · 资料</span></summary>
+        <p className="director-support-note">需要核对细节时再展开；这里的资料不会自动改写正文。</p>
       <RhythmWindowPanel chapters={workspace.chapters} activeChapterId={chapter.id} />
 
       <SerialControlPanel workspace={workspace} />
@@ -470,6 +483,7 @@ export function DirectorPanel({
         workspace={workspace}
         onWorkspaceChanged={onWorkspaceChanged}
       />
+      </details>
 
       <section className="pulse-card" aria-labelledby="pulse-title">
         <div className="pulse-heading">

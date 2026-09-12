@@ -2,6 +2,7 @@ import type { SerialDashboard, WorkspaceSearchResult } from '@mozhou/contracts'
 import { useEffect, useRef, useState } from 'react'
 
 import { api } from '../api'
+import { useDialogFocus } from '../hooks/useDialogFocus'
 
 interface SerialWorkspaceDialogProps {
   projectId: string
@@ -28,6 +29,7 @@ export function SerialWorkspaceDialog({
 }: SerialWorkspaceDialogProps) {
   const searchRef = useRef<HTMLInputElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
+  const dialogRef = useRef<HTMLElement>(null)
   const [mode, setMode] = useState(initialMode)
   const [dashboard, setDashboard] = useState<SerialDashboard | null>(null)
   const [target, setTarget] = useState(0)
@@ -35,6 +37,7 @@ export function SerialWorkspaceDialog({
   const [results, setResults] = useState<WorkspaceSearchResult[]>([])
   const [isBusy, setIsBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  useDialogFocus(dialogRef, () => { if (!isBusy) onClose() }, initialMode === 'search' ? searchRef : closeRef)
 
   useEffect(() => {
     let active = true
@@ -54,14 +57,6 @@ export function SerialWorkspaceDialog({
     if (mode === 'search') searchRef.current?.focus()
     else closeRef.current?.focus()
   }, [mode])
-
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
 
   async function saveGoal() {
     if (!dashboard) return
@@ -107,10 +102,10 @@ export function SerialWorkspaceDialog({
     <div className="serial-dialog-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget && !isBusy) onClose()
     }}>
-      <section className="serial-dialog" role="dialog" aria-modal="true" aria-labelledby="serial-dialog-title">
+      <section ref={dialogRef} tabIndex={-1} className="serial-dialog" role="dialog" aria-modal="true" aria-labelledby="serial-dialog-title">
         <header>
           <div><p>SERIAL DESK / 连载驾驶舱</p><h2 id="serial-dialog-title">今天写多少，下一章到哪里</h2></div>
-          <button ref={closeRef} type="button" aria-label="关闭连载工作台" onClick={onClose}>×</button>
+          <button ref={closeRef} type="button" aria-label="关闭连载工作台" disabled={isBusy && dashboard !== null} onClick={onClose}>×</button>
         </header>
         <nav aria-label="连载工作台页面">
           <button type="button" aria-current={mode === 'dashboard' ? 'page' : undefined} onClick={() => setMode('dashboard')}>日更看板</button>

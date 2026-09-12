@@ -12,6 +12,7 @@ import { api } from '../api'
 import { presentAuthorAction, type AuthorActionOperation } from '../authorWorkflow'
 import { genreLabels, getStoryAnchorLabels, isRebirthGenre } from '../genre'
 import { useChapterAutosave, type SaveStatus } from '../hooks/useChapterAutosave'
+import { getDialogFocusable } from '../hooks/useDialogFocus'
 import { AuthorUtilityDrawer } from './AuthorUtilityDrawer'
 import { AuthorWorkflowRail } from './AuthorWorkflowRail'
 import { DirectorPanel } from './DirectorPanel'
@@ -91,14 +92,6 @@ const chapterStatusLabels: Record<ChapterStatus, string> = {
 
 const CHAPTER_PREFIX = /^第[零〇一二三四五六七八九十百千万两\d]+章\s*/
 type ProductionFocusTarget = 'outline' | 'candidate'
-const DIRECTOR_FOCUSABLE = [
-  'button:not([disabled])',
-  '[href]',
-  'input:not([disabled])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(',')
 
 function directorAnchorId(stage: AuthorWorkflowStage): string {
   if (stage === 'feedback') return 'director-stage-feedback'
@@ -441,7 +434,7 @@ function ActiveChapterWorkspace({
       if (event.key !== 'Tab') return
       const surface = document.getElementById('ai-director-surface')
       if (!surface) return
-      const focusable = [...surface.querySelectorAll<HTMLElement>(DIRECTOR_FOCUSABLE)]
+      const focusable = getDialogFocusable(surface)
       const first = focusable[0]
       const last = focusable.at(-1)
       if (!first || !last) return
@@ -519,8 +512,9 @@ function ActiveChapterWorkspace({
   }
 
   async function openSerialChapter(chapterId: string) {
-    const completed = await navigateAfterSave(() => onSelectChapter(chapterId))
-    if (!completed) throw new Error('正文尚未保存，未切换章节')
+    let selected = false
+    const completed = await navigateAfterSave(async () => { selected = await onSelectChapter(chapterId) })
+    if (!completed || !selected) throw new Error('正文保存或章节读取未完成，仍留在当前章节，请重试')
   }
 
   useEffect(() => {
@@ -812,6 +806,7 @@ function ActiveChapterWorkspace({
             <h2 id="chapter-title">{chapter.title}</h2>
           </div>
           <div className="editor-heading-actions">
+            <button type="button" className="quiet-action directory-entry" aria-label="打开卷章目录" aria-haspopup="dialog" disabled={isNavigating} onClick={() => { void navigateAfterSave(() => setIsDirectoryOpen(true)) }}>卷章目录</button>
             <span className="save-state" data-status={saveStatus} role="status">
               <i aria-hidden="true" />{isApproved ? '定稿锁定' : saveLabels[saveStatus]}
             </span>
@@ -833,7 +828,7 @@ function ActiveChapterWorkspace({
             <span style={{ width: `${progress}%` }} />
           </div>
           <p>{wordCount.toLocaleString()} 字 · 目标完成 {progress}%</p>
-          <button type="button" disabled={isNavigating || isApproved} onClick={() => {
+          <button type="button" className="quiet-action annotation-action" disabled={isNavigating || isApproved} onClick={() => {
             const target = manuscriptRef.current
             const selection = target && target.selectionEnd > target.selectionStart ? { start: target.selectionStart, end: target.selectionEnd } : null
             void navigateAfterSave(() => setAuthorTools({ tab: 'annotations', selection }))
@@ -897,6 +892,7 @@ function ActiveChapterWorkspace({
             activeChapterId={chapter.id}
             onClose={() => setIsDirectoryOpen(false)}
             onCommit={commitDirectory}
+            onOpenChapter={openSerialChapter}
           />
         </Suspense>
       ) : null}
@@ -905,7 +901,12 @@ function ActiveChapterWorkspace({
           <SerialWorkspaceDialog
             projectId={workspace.project.id}
             initialMode={serialDialogMode}
-            onClose={() => setSerialDialogMode(null)}
+            onClose={() => {
+              setSerialDialogMode(null)
+              window.requestAnimationFrame(() => {
+                if (document.activeElement === document.body) utilityTriggerRef.current?.focus()
+              })
+            }}
             onOpenChapter={openSerialChapter}
           />
         </Suspense>
@@ -966,6 +967,7 @@ function ActiveChapterWorkspace({
           chapter={chapter}
           wordCount={wordCount}
           canUpdateChapter={saveStatus === 'saved'}
+          activeStage={directorStageTarget ?? activeStage}
           onChapterUpdated={handleChapterUpdated}
           onWorkspaceChanged={onWorkspaceChanged}
           onOpenChapterProduction={() => {

@@ -6,21 +6,23 @@ import type {
   ManuscriptVolume,
   WorkspaceSummary,
 } from '@mozhou/contracts'
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 
 import { api } from '../api'
+import { useDialogFocus } from '../hooks/useDialogFocus'
 
 interface ManuscriptDirectoryDialogProps {
   workspace: WorkspaceSummary
   activeChapterId: string
   onClose: () => void
   onCommit: (action: () => Promise<WorkspaceSummary>) => Promise<void>
+  onOpenChapter?: (chapterId: string) => Promise<void>
 }
 
 interface EditableNodeProps {
   kind: DirectoryNodeKind
   node: ManuscriptVolume | ChapterSummary | ManuscriptScene
-  onRename: (title: string, summary?: string) => Promise<void>
+  onRename: (title: string, summary?: string) => Promise<unknown>
 }
 
 function EditableNode({ kind, node, onRename }: EditableNodeProps) {
@@ -42,8 +44,10 @@ export function ManuscriptDirectoryDialog({
   activeChapterId,
   onClose,
   onCommit,
+  onOpenChapter,
 }: ManuscriptDirectoryDialogProps) {
   const closeRef = useRef<HTMLButtonElement>(null)
+  const dialogRef = useRef<HTMLElement>(null)
   const [isBusy, setIsBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -52,14 +56,16 @@ export function ManuscriptDirectoryDialog({
   const [newTitle, setNewTitle] = useState('')
   const [deleteImpact, setDeleteImpact] = useState<DirectoryDeleteImpact | null>(null)
 
-  useEffect(() => {
-    closeRef.current?.focus()
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !isBusy) onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isBusy, onClose])
+  useDialogFocus(dialogRef, () => { if (!isBusy) onClose() }, closeRef)
+
+  async function openChapter(chapterId: string) {
+    if (!onOpenChapter) return
+    setIsBusy(true)
+    setError(null)
+    try { await onOpenChapter(chapterId); onClose() }
+    catch (failure) { setError(failure instanceof Error ? failure.message : '章节读取失败，请重试') }
+    finally { setIsBusy(false) }
+  }
 
   async function run(action: () => Promise<WorkspaceSummary>, success: string) {
     setIsBusy(true)
@@ -68,8 +74,10 @@ export function ManuscriptDirectoryDialog({
     try {
       await onCommit(action)
       setNotice(success)
+      return true
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : '目录操作失败')
+      return false
     } finally {
       setIsBusy(false)
     }
@@ -84,7 +92,7 @@ export function ManuscriptDirectoryDialog({
   async function createNode() {
     if (!newKind || !newTitle.trim()) return
     const kind = newKind
-    await run(
+    const created = await run(
       () => api.createDirectoryNode(workspace.project.id, {
         kind,
         title: newTitle.trim(),
@@ -92,6 +100,7 @@ export function ManuscriptDirectoryDialog({
       }),
       '目录节点已创建，可继续调整顺序。',
     )
+    if (!created) return
     setNewKind(null)
     setNewParentId(null)
     setNewTitle('')
@@ -139,7 +148,7 @@ export function ManuscriptDirectoryDialog({
     <div className="directory-dialog-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget && !isBusy) onClose()
     }}>
-      <section className="directory-dialog" role="dialog" aria-modal="true" aria-labelledby="directory-dialog-title">
+      <section ref={dialogRef} tabIndex={-1} className="directory-dialog" role="dialog" aria-modal="true" aria-labelledby="directory-dialog-title">
         <header>
           <div><p>STORY TREE / 稳定目录</p><h2 id="directory-dialog-title">管理卷、章与场景</h2><span>移动不会改变节点标识；删除先展示影响，并可撤销最近一步。</span></div>
           <button ref={closeRef} type="button" aria-label="关闭目录管理" disabled={isBusy} onClick={onClose}>×</button>
@@ -190,6 +199,7 @@ export function ManuscriptDirectoryDialog({
                             {volumes.map((target) => <option value={target.id} key={target.id}>{target.title}</option>)}
                           </select>
                           <div>
+                            {onOpenChapter ? <button type="button" aria-label={`打开第 ${chapter.chapter_number} 章：${chapter.title}`} disabled={isBusy || chapter.id === activeChapterId} onClick={() => { void openChapter(chapter.id) }}>打开</button> : null}
                             <button type="button" aria-label={`${chapter.title}上移`} disabled={chapterIndex === 0 || isBusy} onClick={() => move('chapter', chapter, volume.id, chapters, -1)}>↑</button>
                             <button type="button" aria-label={`${chapter.title}下移`} disabled={chapterIndex === chapters.length - 1 || isBusy} onClick={() => move('chapter', chapter, volume.id, chapters, 1)}>↓</button>
                             <button type="button" disabled={isBusy} onClick={() => beginCreate('scene', chapter.id)}>＋场景</button>
@@ -228,7 +238,7 @@ export function ManuscriptDirectoryDialog({
           </form>
         ) : null}
         {deleteImpact ? (
-          <section className="directory-delete-impact" role="alertdialog" aria-labelledby="directory-delete-title">
+          <DirectoryDeleteDialog busy={isBusy} onClose={() => { if (!isBusy) setDeleteImpact(null) }}>
             <h3 id="directory-delete-title">确认删除“{deleteImpact.title}”</h3>
             <p>{deleteImpact.descendant_chapters} 章、{deleteImpact.descendant_scenes} 个场景会从目录隐藏；{referenceTotal} 条关联记录保留，可通过撤销恢复。</p>
             {Object.keys(deleteImpact.references).length ? <ul>{Object.entries(deleteImpact.references).map(([label, count]) => <li key={label}>{label}：{count}</li>)}</ul> : null}
@@ -246,13 +256,19 @@ export function ManuscriptDirectoryDialog({
                   confirm_impact: true,
                 }),
                 '目录节点已删除，可用“撤销上一步”恢复。',
-              ).then(() => setDeleteImpact(null))
+              ).then((completed) => { if (completed) setDeleteImpact(null) })
             }}>确认删除</button>
-            <button type="button" disabled={isBusy} onClick={() => setDeleteImpact(null)}>保留</button>
-          </section>
+          </DirectoryDeleteDialog>
         ) : null}
         <footer><button type="button" disabled={isBusy} onClick={onClose}>完成</button></footer>
       </section>
     </div>
   )
+}
+
+function DirectoryDeleteDialog({ onClose, children, busy }: { onClose: () => void; children: ReactNode; busy: boolean }) {
+  const ref = useRef<HTMLElement>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
+  useDialogFocus(ref, onClose, cancelRef)
+  return <section ref={ref} tabIndex={-1} className="directory-delete-impact" role="alertdialog" aria-modal="true" aria-labelledby="directory-delete-title">{children}<button ref={cancelRef} type="button" disabled={busy} onClick={onClose}>保留</button></section>
 }
