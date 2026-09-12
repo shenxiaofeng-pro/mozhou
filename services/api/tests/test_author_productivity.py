@@ -23,6 +23,36 @@ def _project(client: TestClient) -> tuple[str, str]:
     return workspace["project"]["id"], workspace["chapters"][0]["id"]
 
 
+def test_annotation_validates_unicode_code_point_selection(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path / "unicode.db")) as client:
+        _, chapter_id = _project(client)
+        saved = client.patch(
+            f"/api/chapters/{chapter_id}",
+            json={"content": "甲😀𠮷乙丙丁", "expected_revision": 0},
+        ).json()
+        request = {
+            "comment": "保留这个字",
+            "start_char": 3,
+            "end_char": 4,
+            "selected_text": "乙",
+            "expected_chapter_revision": saved["revision"],
+        }
+        created = client.post(f"/api/chapters/{chapter_id}/annotations", json=request)
+        assert created.status_code == 201
+        assert created.json()["selected_text"] == "乙"
+        wrong_offsets = client.post(
+            f"/api/chapters/{chapter_id}/annotations",
+            json={**request, "start_char": 5, "end_char": 6},
+        )
+        assert wrong_offsets.status_code == 422
+        assert len(client.get(f"/api/chapters/{chapter_id}/annotations").json()) == 1
+        stale = client.post(
+            f"/api/chapters/{chapter_id}/annotations",
+            json={**request, "expected_chapter_revision": saved["revision"] - 1},
+        )
+        assert stale.status_code == 409
+
+
 def test_calendar_annotation_anchor_and_stale_detection(tmp_path: Path) -> None:
     database_path = tmp_path / "mozhou.db"
     with TestClient(create_app(database_path)) as client:

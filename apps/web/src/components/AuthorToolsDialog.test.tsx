@@ -27,6 +27,24 @@ function idea(status: AuthorIdea['status'] = 'inbox'): AuthorIdea {
 describe('AuthorToolsDialog', () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
+  it('converts the browser selection to code points and sends the exact annotation text', async () => {
+    vi.spyOn(api, 'listChapterAnnotations').mockResolvedValue([])
+    const create = vi.spyOn(api, 'createChapterAnnotation').mockResolvedValue({
+      id: 'annotation-1', project_id: project.id, chapter_id: chapter.id, chapter_revision: chapter.revision,
+      content_sha256: 'a'.repeat(64), start_char: 2, end_char: 3, selected_text: '乙',
+      context_before: '甲😀', context_after: '丙丁', comment: '保留这个字', status: 'open', revision: 0,
+      created_at: chapter.updated_at, updated_at: chapter.updated_at,
+    })
+    render(<AuthorToolsDialog project={project} chapter={{ ...chapter, content: '甲😀乙丙丁' }}
+      initialTab="annotations" selection={{ start: 3, end: 4 }} onClose={vi.fn()} />)
+    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument())
+    fireEvent.change(screen.getByPlaceholderText('这段需要处理什么？'), { target: { value: '保留这个字' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加批注' }))
+    await waitFor(() => expect(create).toHaveBeenCalledWith(chapter.id, {
+      comment: '保留这个字', start_char: 2, end_char: 3, selected_text: '乙', expected_chapter_revision: chapter.revision,
+    }))
+  })
+
   it('keeps a new idea isolated and only marks its intended candidate type', async () => {
     vi.spyOn(api, 'listAuthorIdeas').mockResolvedValue([])
     const create = vi.spyOn(api, 'createAuthorIdea').mockResolvedValue(idea())
@@ -44,7 +62,8 @@ describe('AuthorToolsDialog', () => {
     }))
     fireEvent.click(await screen.findByRole('button', { name: '准备为章纲候选' }))
     await waitFor(() => expect(prepare).toHaveBeenCalledWith('idea-1', 'chapter_brief', 0))
-    expect(await screen.findByText('已准备：chapter_brief')).toBeInTheDocument()
+    expect(await screen.findByText('已准备：章纲候选')).toBeInTheDocument()
+    expect(screen.getByText('已准备')).toBeInTheDocument()
   })
 
   it('keeps the latest seven days prominent and compresses the previous 35 days', async () => {

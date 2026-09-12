@@ -51,6 +51,7 @@ class CreateAnnotationRequest(BaseModel):
     start_char: int = Field(ge=0)
     end_char: int = Field(gt=0)
     expected_chapter_revision: int = Field(ge=0)
+    selected_text: str | None = Field(default=None, min_length=1, max_length=100000)
 
     @model_validator(mode="after")
     def validate_range(self) -> CreateAnnotationRequest:
@@ -247,6 +248,8 @@ class AuthorProductivityService:
                 raise ValueError("annotation_range_invalid")
             annotation_id = str(uuid4())
             selected = content[request.start_char : request.end_char]
+            if request.selected_text is not None and request.selected_text != selected:
+                raise ValueError("annotation_range_invalid")
             connection.execute(
                 """INSERT INTO chapter_annotations (id, project_id, chapter_id, chapter_revision,
                 content_sha256, start_char, end_char, selected_text, context_before, context_after, comment,
