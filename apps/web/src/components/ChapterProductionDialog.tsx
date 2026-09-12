@@ -14,6 +14,7 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { ApiError, aiCredentialStore, api } from '../api'
+import { useUnsavedChangesGuard, type NavigationGuard } from '../useUnsavedChangesGuard'
 import {
   ChapterProductionWorkbench,
   type AdoptChapterCandidateRequest,
@@ -34,6 +35,7 @@ interface ChapterProductionDialogProps {
   onClose: () => void
   onChapterChanged: (chapter: Chapter) => void
   onOpenTaskCenter: () => void
+  onNavigationGuardChanged?: (guard: NavigationGuard | null) => void
 }
 
 type PendingAction =
@@ -248,6 +250,7 @@ export function ChapterProductionDialog({
   onClose,
   onChapterChanged,
   onOpenTaskCenter,
+  onNavigationGuardChanged,
 }: ChapterProductionDialogProps) {
   const [snapshot, setSnapshot] = useState<ChapterProductionSnapshot | null>(null)
   const [outlineDraft, setOutlineDraft] = useState<ChapterProductionOutline>(() => viewOutline(chapter, null))
@@ -261,6 +264,19 @@ export function ChapterProductionDialog({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [recoveryText, setRecoveryText] = useState<string | null>(null)
+  const [editing, setEditing] = useState({ dirty: false, busy: false })
+  const handleEditingStateChanged = useCallback((dirty: boolean, busy: boolean) => {
+    setEditing((current) => current.dirty === dirty && current.busy === busy ? current : { dirty, busy })
+  }, [])
+  const guardNavigation = useUnsavedChangesGuard({
+    dirty: editing.dirty || Boolean(authorIntent.trim()) || Boolean(recoveryText),
+    busy: editing.busy || Boolean(busyAction),
+    label: '候选工作台',
+    onNavigationGuardChanged,
+  })
+  const requestClose = useCallback(async () => {
+    if (await guardNavigation()) onClose()
+  }, [guardNavigation, onClose])
   const closeRef = useRef<HTMLButtonElement>(null)
   const backdropRef = useRef<HTMLDivElement>(null)
   const dialogRef = useRef<HTMLElement>(null)
@@ -363,7 +379,7 @@ export function ChapterProductionDialog({
           setPending(null)
           closeRef.current?.focus()
         } else {
-          onClose()
+          void requestClose()
         }
         return
       }
@@ -391,7 +407,7 @@ export function ChapterProductionDialog({
     }
     window.addEventListener('keydown', keepFocusInside)
     return () => window.removeEventListener('keydown', keepFocusInside)
-  }, [onClose, pending])
+  }, [requestClose, pending])
 
   useEffect(() => {
     if (pending) previewTitleRef.current?.focus()
@@ -803,7 +819,7 @@ export function ChapterProductionDialog({
             <span>CHAPTER PRODUCTION</span>
             <strong id="chapter-production-dialog-title">本章候选生产台</strong>
           </div>
-          <button ref={closeRef} type="button" aria-label="关闭单章生产工作台" onClick={onClose}>×</button>
+          <button ref={closeRef} type="button" aria-label="关闭单章生产工作台" disabled={editing.busy || Boolean(busyAction)} onClick={() => { void requestClose() }}>×</button>
         </header>
 
         <div className="chapter-production-dialog-content">
@@ -846,7 +862,7 @@ export function ChapterProductionDialog({
                 ) : retryableJobStates.has(activeJob.state) ? (
                   <button type="button" disabled={Boolean(busyAction)} onClick={() => { void retryJob() }}>从断点继续</button>
                 ) : null}
-                <button type="button" onClick={onOpenTaskCenter}>在任务中心查看</button>
+                <button type="button" onClick={() => { void guardNavigation().then((allowed) => { if (allowed) onOpenTaskCenter() }) }}>在任务中心查看</button>
               </div>
             </section>
           ) : null}
@@ -912,6 +928,7 @@ export function ChapterProductionDialog({
               } : null}
               onGenerate={() => withProductionError(prepareGeneration)}
               onOutlineChange={setOutlineDraft}
+              onEditingStateChanged={handleEditingStateChanged}
               onOutlineSave={outlineCandidate ? (nextOutline) => withProductionError(async () => {
                 await saveOutline(nextOutline)
               }) : undefined}

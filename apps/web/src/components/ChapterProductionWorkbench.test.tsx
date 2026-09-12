@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -80,6 +80,27 @@ const defaultProps = {
 afterEach(() => cleanup())
 
 describe('ChapterProductionWorkbench', () => {
+  it('preserves typing after a save snapshot even when the server returns a new candidate revision', async () => {
+    let finishSave!: () => void
+    const onCandidateSave = vi.fn(() => new Promise<void>((resolve) => { finishSave = resolve }))
+    const { rerender } = render(<ChapterProductionWorkbench {...defaultProps} onCandidateSave={onCandidateSave} />)
+    const editor = screen.getByRole('textbox', { name: '编辑正面交锋版候选副本' })
+    fireEvent.change(editor, { target: { value: '作者第一版' } })
+    await userEvent.click(screen.getByRole('button', { name: '保存候选修改' }))
+    fireEvent.change(editor, { target: { value: '作者第一版＋保存期间新增内容' } })
+    await act(async () => finishSave())
+    rerender(<ChapterProductionWorkbench {...defaultProps} candidates={[
+      { ...candidates[0], revision: 3, text: '作者第一版' }, ...candidates.slice(1),
+    ]} onCandidateSave={onCandidateSave} />)
+    expect(editor).toHaveValue('作者第一版＋保存期间新增内容')
+    expect(screen.getByRole('button', { name: '保存候选修改' })).toBeEnabled()
+    await userEvent.click(screen.getByRole('button', { name: '保存候选修改' }))
+    expect(onCandidateSave).toHaveBeenLastCalledWith(expect.objectContaining({
+      candidateRevision: 3, baseText: '作者第一版', authorText: '作者第一版＋保存期间新增内容',
+    }))
+    await act(async () => finishSave())
+  })
+
   it('has one primary generation entry and keeps every result visibly isolated as a candidate', async () => {
     const onGenerate = vi.fn()
     const { rerender } = render(

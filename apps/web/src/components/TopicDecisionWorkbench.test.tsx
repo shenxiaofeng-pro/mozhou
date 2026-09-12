@@ -8,7 +8,7 @@ import type {
   TopicDecisionOutboundPreview,
   WorkspaceSummary,
 } from '@mozhou/contracts'
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -235,6 +235,26 @@ beforeEach(() => {
 })
 
 describe('TopicDecisionWorkbench', () => {
+  it('guards unsaved topic navigation and unload until the author explicitly discards', async () => {
+    const onClose = vi.fn()
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    render(<TopicDecisionWorkbench workspace={workspace()} onWorkspaceChanged={vi.fn()}
+      onContinue={vi.fn()} onOpenTaskCenter={vi.fn()} onClose={onClose} />)
+    fireEvent.change(screen.getByRole('textbox', { name: '核心欲望' }), {
+      target: { value: '作者尚未保存的新判断' },
+    })
+    await userEvent.click(screen.getByRole('button', { name: '返回书架' }))
+    expect(confirm).toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.getByRole('textbox', { name: '核心欲望' })).toHaveValue('作者尚未保存的新判断')
+    const unload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unload)
+    expect(unload.defaultPrevented).toBe(true)
+    confirm.mockReturnValue(true)
+    await userEvent.click(screen.getByRole('button', { name: '返回书架' }))
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
   it('offers model setup in place instead of leaving a new author at a dead end', async () => {
     vi.mocked(api.getAiStatus).mockResolvedValue({
       configured: false,

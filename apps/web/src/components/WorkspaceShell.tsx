@@ -362,6 +362,10 @@ function ActiveChapterWorkspace({
   const directorCloseRef = useRef<HTMLButtonElement>(null)
   const utilityTriggerRef = useRef<HTMLButtonElement>(null)
   const flushNowRef = useRef<() => Promise<boolean>>(() => Promise.resolve(true))
+  const productionGuardRef = useRef<(() => Promise<boolean>) | null>(null)
+  const handleProductionGuardChanged = useCallback((guard: (() => Promise<boolean>) | null) => {
+    productionGuardRef.current = guard
+  }, [])
   const deferredDraft = useDeferredValue(draft)
   const wordCount = deferredDraft.replace(/\s/g, '').length
   const progress = Math.min(100, Math.round((wordCount / workspace.project.chapter_target_words) * 100))
@@ -385,7 +389,10 @@ function ActiveChapterWorkspace({
   flushNowRef.current = flushNow
 
   useEffect(() => {
-    const guard = () => flushNowRef.current()
+    const guard = async () => {
+      if (productionGuardRef.current && !await productionGuardRef.current()) return false
+      return flushNowRef.current()
+    }
     onNavigationGuardChanged(guard)
     return () => onNavigationGuardChanged(null)
   }, [onNavigationGuardChanged])
@@ -916,6 +923,7 @@ function ActiveChapterWorkspace({
             initialFocus={productionFocusTarget}
             onClose={closeProduction}
             onChapterChanged={handleChapterUpdated}
+            onNavigationGuardChanged={handleProductionGuardChanged}
             onOpenTaskCenter={() => {
               setIsProductionOpen(false)
               onOpenTaskCenter()

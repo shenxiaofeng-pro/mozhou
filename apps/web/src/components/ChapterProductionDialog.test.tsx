@@ -196,6 +196,30 @@ afterEach(() => {
 })
 
 describe('ChapterProductionDialog', () => {
+  it('protects unsaved candidate edits on close, Escape, history navigation and unload', async () => {
+    mockRestore(snapshot({ candidates: [candidate()] }))
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const onClose = vi.fn()
+    let guard: (() => Promise<boolean>) | null = null
+    render(<ChapterProductionDialog project={project} chapter={chapter} onClose={onClose}
+      onChapterChanged={vi.fn()} onOpenTaskCenter={vi.fn()}
+      onNavigationGuardChanged={(next) => { guard = next }} />)
+    const editor = await screen.findByRole('textbox', { name: '编辑正面交锋版候选副本' })
+    fireEvent.change(editor, { target: { value: '作者必须保留的改稿' } })
+    await userEvent.click(screen.getByRole('button', { name: '关闭单章生产工作台' }))
+    expect(onClose).not.toHaveBeenCalled()
+    await userEvent.keyboard('{Escape}')
+    expect(onClose).not.toHaveBeenCalled()
+    expect(editor).toHaveValue('作者必须保留的改稿')
+    expect(await guard!()).toBe(false)
+    const unload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unload)
+    expect(unload.defaultPrevented).toBe(true)
+    confirm.mockReturnValue(true)
+    await userEvent.click(screen.getByRole('button', { name: '关闭单章生产工作台' }))
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
   it('restores server state, traps keyboard focus, makes the background inert and returns on Escape', async () => {
     mockRestore(snapshot())
     const onClose = vi.fn()

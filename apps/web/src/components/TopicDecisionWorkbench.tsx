@@ -12,6 +12,7 @@ import type {
 import { useEffect, useState } from 'react'
 
 import { ApiError, api } from '../api'
+import { useUnsavedChangesGuard, type NavigationGuard } from '../useUnsavedChangesGuard'
 import { ModelSettingsPanel } from './ModelSettingsPanel'
 
 interface TopicDecisionWorkbenchProps {
@@ -20,6 +21,7 @@ interface TopicDecisionWorkbenchProps {
   onContinue: () => void
   onClose: () => void
   onOpenTaskCenter: () => void
+  onNavigationGuardChanged?: (guard: NavigationGuard | null) => void
 }
 
 interface TopicFieldDefinition {
@@ -199,6 +201,7 @@ export function TopicDecisionWorkbench({
   onContinue,
   onClose,
   onOpenTaskCenter,
+  onNavigationGuardChanged,
 }: TopicDecisionWorkbenchProps) {
   const initialTopic = workspace.topic_decision
   const [topic, setTopic] = useState(initialTopic)
@@ -220,6 +223,19 @@ export function TopicDecisionWorkbench({
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const guardNavigation = useUnsavedChangesGuard({
+    dirty: Boolean(topic && draft && locks && (
+      topicFields.some(({ field }) => !sameFieldValue(normalizeContent(draft), topic.content, field))
+      || topicFields.some(({ field }) => locks[field] !== topic.locks[field])
+    )),
+    busy,
+    label: '选题单',
+    onNavigationGuardChanged,
+  })
+
+  async function leave(action: () => void) {
+    if (await guardNavigation()) action()
+  }
 
   const activeJobId = activeJob?.id
   const activeJobState = activeJob?.state
@@ -348,12 +364,25 @@ export function TopicDecisionWorkbench({
     ? Math.round((activeJob.progress_current / activeJob.progress_total) * 100)
     : 0
 
-  async function refreshWorkspace() {
+  async function refreshWorkspace(preserveAllEdits = false) {
     const refreshed = await api.getProjectSummary(workspace.project.id)
     if (refreshed.topic_decision) {
-      setTopic(refreshed.topic_decision)
-      setDraft(refreshed.topic_decision.content)
-      setLocks(refreshed.topic_decision.locks)
+      const serverTopic = refreshed.topic_decision
+      setTopic(serverTopic)
+      setDraft((latest) => {
+        if (!latest) return serverTopic.content
+        const merged = { ...serverTopic.content }
+        for (const { field } of topicFields) {
+          if (preserveAllEdits || !sameFieldValue(latest, currentDraft, field)) {
+            Object.assign(merged, { [field]: latest[field] })
+          }
+        }
+        return merged
+      })
+      setLocks((latest) => Object.fromEntries(topicFields.map(({ field }) => [field,
+        latest && (preserveAllEdits || latest[field] !== currentLocks[field])
+          ? latest[field] : serverTopic.locks[field],
+      ])) as Record<TopicDecisionField, boolean>)
     }
     onWorkspaceChanged(refreshed)
     return refreshed
@@ -361,11 +390,11 @@ export function TopicDecisionWorkbench({
 
   async function recoverConflict(caught: unknown) {
     if (!(caught instanceof ApiError) || caught.status !== 409) return false
-    await refreshWorkspace()
+    await refreshWorkspace(true)
     setCandidateSet(null)
     setPreview(null)
     setExternalConfirmed(false)
-    setError('选题已在别处更新，已为你载入最新版本；请检查后再继续。')
+    setError('选题已在别处更新；你的未保存修改已保留，请对照最新版本检查后再保存。')
     return true
   }
 
@@ -454,6 +483,7 @@ export function TopicDecisionWorkbench({
   }
 
   async function applyCandidate(candidate: TopicDecisionCandidate) {
+    if (hasUnsavedChanges || busy) return
     const selectedFields = candidateSelections[candidate.id] ?? []
     if (selectedFields.length === 0 || candidateIsStale || candidate.state !== 'candidate' || !candidateSet) return
     setBusy(true)
@@ -573,11 +603,11 @@ export function TopicDecisionWorkbench({
           <div><small>墨舟 · 选题会</small><strong>{workspace.project.title}</strong></div>
         </div>
         <div className="topic-workbench-actions">
-          <button type="button" onClick={onOpenTaskCenter}>任务中心</button>
+          <button type="button" disabled={busy} onClick={() => { void leave(onOpenTaskCenter) }}>任务中心</button>
           {workspace.next_action !== 'confirm_topic' && workspace.next_action !== 'review_topic_changes' ? (
-            <button type="button" onClick={onContinue}>返回创作台</button>
+            <button type="button" disabled={busy} onClick={() => { void leave(onContinue) }}>返回创作台</button>
           ) : null}
-          <button type="button" onClick={onClose}>返回书架</button>
+          <button type="button" disabled={busy} onClick={() => { void leave(onClose) }}>返回书架</button>
         </div>
       </header>
 
@@ -770,7 +800,7 @@ export function TopicDecisionWorkbench({
                 {candidateIsStale ? (
                   <p className="topic-inline-warning" role="alert">这些候选基于旧版本 {candidateSet.based_on_revision}，当前已是版本 {topic.revision}。为了避免覆盖新判断，现已禁止采用；请重新生成。</p>
                 ) : null}
-                <p className="topic-stage-intro">勾选需要的字段再并入草稿。每次采用都会形成新版本，但不会替你确认选题；锁定字段不能被候选覆盖。</p>
+                <p className="topic-stage-intro">勾选需要的字段再并入草稿。每次采用都会形成新版本，但不会替你确认选题；锁定字段不能被候选覆盖。{hasUnsavedChanges ? '请先保存当前手工修改，再采用候选字段。' : ''}</p>
                 <div className="topic-candidate-grid">
                   {candidateSet.candidates.map((candidate) => (
                     <CandidateCard
@@ -779,7 +809,7 @@ export function TopicDecisionWorkbench({
                       selectedFields={candidateSelections[candidate.id] ?? []}
                       rejectionReason={rejectionReasons[candidate.id] ?? ''}
                       locks={locks}
-                      disabled={busy || candidateIsStale}
+                      disabled={busy || candidateIsStale || hasUnsavedChanges}
                       onToggleField={(field) => setCandidateSelections((current) => ({
                         ...current,
                         [candidate.id]: (current[candidate.id] ?? []).includes(field)

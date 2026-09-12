@@ -115,6 +115,7 @@ export interface ChapterProductionWorkbenchProps {
   onOutlineChange?: (outline: ChapterProductionOutline) => void
   onOutlineSave?: (outline: ChapterProductionOutline) => void | Promise<void>
   onCandidateSave?: (request: SaveCandidateRequest) => void | Promise<void>
+  onEditingStateChanged?: (dirty: boolean, busy: boolean) => void
   onSelectionInstruction?: (
     request: SelectionInstructionRequest,
   ) => void | { replacementText: string } | Promise<void | { replacementText: string }>
@@ -278,6 +279,7 @@ export function ChapterProductionWorkbench({
   onRefreshConflict,
   onOutlineSave,
   onCandidateSave,
+  onEditingStateChanged,
   onUnlock,
   onReview,
 }: ChapterProductionWorkbenchProps) {
@@ -292,6 +294,7 @@ export function ChapterProductionWorkbench({
   const [chapterSelection, setChapterSelection] = useState<ChapterProductionTextRange | null>(null)
   const [status, setStatus] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [savingCandidate, setSavingCandidate] = useState(false)
   const outlineHeadingRef = useRef<HTMLHeadingElement>(null)
   const candidateHeadingRef = useRef<HTMLHeadingElement>(null)
   const generateButtonRef = useRef<HTMLButtonElement>(null)
@@ -313,6 +316,11 @@ export function ChapterProductionWorkbench({
     ? conflict
     : null
   const canEditCandidate = activeCandidate?.state === 'candidate'
+  const hasUnsavedEdits = outlineDirty || Object.values(drafts).some((draft) => draft.dirty)
+
+  useEffect(() => {
+    onEditingStateChanged?.(hasUnsavedEdits, busy)
+  }, [busy, hasUnsavedEdits, onEditingStateChanged])
 
   useEffect(() => {
     if (!initialFocus || initialFocusHandledRef.current) return
@@ -360,7 +368,7 @@ export function ChapterProductionWorkbench({
     setStatus(null)
     try {
       await onGenerate()
-      setOutlineDirty(false)
+      if (onOutlineSave) setOutlineDirty(false)
       setStatus('已生成发送前预览；只有作者确认后才会启动模型任务。')
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '本章候选准备失败。')
@@ -529,6 +537,7 @@ export function ChapterProductionWorkbench({
   async function saveActiveCandidate() {
     if (!activeCandidate || !activeDraft || !activeDraft.dirty || !onCandidateSave || busy) return
     setBusy(true)
+    setSavingCandidate(true)
     setStatus(null)
     try {
       await onCandidateSave({
@@ -538,11 +547,25 @@ export function ChapterProductionWorkbench({
         authorText: activeDraft.text,
         lockedRanges: activeDraft.lockedRanges,
       })
-      updateActiveDraft((current) => ({ ...current, dirty: false, history: [] }))
-      setStatus('候选修改已保存为新版本；正式正文没有改变。')
+      setDrafts((current) => {
+        const draft = current[activeCandidate.id]
+        if (!draft) return current
+        const matchesSubmission = draft.text === activeDraft.text
+          && sameRanges(draft.lockedRanges, activeDraft.lockedRanges)
+        return {
+          ...current,
+          [activeCandidate.id]: {
+            ...draft,
+            dirty: !matchesSubmission,
+            history: matchesSubmission ? [] : draft.history,
+          },
+        }
+      })
+      setStatus('本次提交已保存为候选新版本；保存期间的新增修改仍需保存，正式正文没有改变。')
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '候选修改保存失败，当前文字已保留。')
     } finally {
+      setSavingCandidate(false)
       setBusy(false)
     }
   }
@@ -635,6 +658,7 @@ export function ChapterProductionWorkbench({
           },
         } : {}),
       })
+      updateActiveDraft((current) => ({ ...current, dirty: false, history: [] }))
       setStatus('采用请求已提交；只有服务端版本校验通过后才会更新正文。')
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '候选采用失败，作者编辑已保留。')
@@ -691,6 +715,7 @@ export function ChapterProductionWorkbench({
                   value={visibleOutline[field]}
                   rows={2}
                   placeholder={placeholder}
+                  readOnly={busy}
                   onChange={(event) => updateOutline(field, event.target.value)}
                 />
               </label>
@@ -840,7 +865,7 @@ export function ChapterProductionWorkbench({
                     className="chapter-production-copy"
                     aria-label={`编辑${activeCandidate.label}候选副本`}
                     value={activeDraft.text}
-                    readOnly={!canEditCandidate}
+                    readOnly={!canEditCandidate || (busy && !savingCandidate)}
                     spellCheck={false}
                     onChange={handleCandidateTextChange}
                     onFocus={beginCandidateEdit}

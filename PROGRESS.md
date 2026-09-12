@@ -959,6 +959,13 @@ AI 漫剧批次采用同一标准：M18–M23 全部完成、全量 `pnpm run ve
 
 - F01–F14 尚待实现和逐项关闭；详细验收条件见 PLAN.md 第 16 节。全量验证、浏览器与 sidecar 冒烟尚未执行。
 
+### M37 薄切片 1：草稿保护与保存竞态
+
+- 先用延迟保存测试复现 F02：服务端返回新候选版本后新增文字被覆盖；修复为只确认提交快照，后续输入维持待保存。
+- F01 选题离开测试先失败后通过；新增候选关闭/Escape/导航 guard/beforeunload 回归。作者明确放弃前保留未保存文字；保存中阻止离开。选题候选字段采用在手工修改未保存时被阻止，刷新冲突保留本地输入。
+- 前端专项：ChapterProductionWorkbench 6、ChapterProductionDialog 6、TopicDecisionWorkbench 10 项通过；Web lint、typecheck 通过。
+- 尚待 M37 Unicode 跨栈改动、组合浏览器验收及最终全量回归；不把本薄切片等同整个里程碑完成。
+
 ## 遗留风险
 
 - Rust 审计有 17 条来自 Tauri Linux/GTK 等传递依赖的维护或不安全告警，当前 0 个已知漏洞；后续随 Tauri 依赖更新复核，不能静默忽略。

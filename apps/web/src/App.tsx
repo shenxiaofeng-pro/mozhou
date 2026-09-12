@@ -535,6 +535,7 @@ export function App() {
       <Suspense fallback={<main className="loading-shell" aria-live="polite"><p>正在展开选题单…</p></main>}>
         <TopicDecisionWorkbench
           workspace={workspace}
+          onNavigationGuardChanged={handleNavigationGuardChanged}
           onWorkspaceChanged={handleWorkspaceChanged}
           onContinue={() => navigateWorkspace('writing', { stage: 'book' })}
           onClose={handleClose}
