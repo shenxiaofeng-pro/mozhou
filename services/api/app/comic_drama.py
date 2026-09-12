@@ -24,6 +24,7 @@ from app.jobs import AttemptState, Job, JobKind, JobRepository
 from app.jobs.runtime import JobExecutionContext, JobExecutionError
 from app.models import (
     ComicEpisode,
+    ComicEpisodeOutlineDraft,
     ComicEpisodeScriptDraft,
     ComicProject,
     ComicScene,
@@ -96,6 +97,12 @@ class ReviewComicEpisodeRequest(BaseModel):
     action: str = Field(pattern=r"^(approve|reject)$")
     expected_revision: int = Field(ge=0)
     version_id: str | None = Field(default=None, min_length=36, max_length=36)
+
+
+class ReviseComicOutlineRequest(BaseModel):
+    expected_revision: int = Field(ge=0)
+    version_id: str = Field(min_length=36, max_length=36)
+    content: ComicEpisodeOutlineDraft
 
 
 class ComicEpisodeScriptRequest(BaseModel):
@@ -842,6 +849,7 @@ class ComicDramaService:
     ) -> ComicWorkspace:
         timestamp = _now()
         with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             episode = connection.execute(
                 "SELECT * FROM comic_episodes WHERE id = ?", (episode_id,)
             ).fetchone()
@@ -869,6 +877,62 @@ class ComicDramaService:
                 WHERE id = ? AND outline_revision = ?
                 """,
                 (state, timestamp, episode_id, request.expected_revision),
+            )
+        return self.get_workspace(str(episode["comic_project_id"]))
+
+    def revise_episode_outline(
+        self,
+        episode_id: str,
+        request: ReviseComicOutlineRequest,
+    ) -> ComicWorkspace:
+        with self.database.connect() as connection:
+            # Serialize the revision check and append so duplicate submissions cannot win.
+            connection.execute("BEGIN IMMEDIATE")
+            episode = connection.execute(
+                "SELECT * FROM comic_episodes WHERE id = ?", (episode_id,)
+            ).fetchone()
+            if episode is None:
+                raise ComicDramaNotFoundError(episode_id)
+            if int(episode["outline_revision"]) != request.expected_revision:
+                raise ComicStateConflictError("comic_revision_conflict")
+            if episode["outline_state"] != "rejected" or episode["script_state"] != "empty":
+                raise ComicStateConflictError("comic_outline_not_revisable")
+            previous = connection.execute(
+                """SELECT * FROM comic_versions
+                WHERE target_id = ? AND target_kind = 'episode_outline'
+                ORDER BY version_number DESC LIMIT 1""",
+                (episode_id,),
+            ).fetchone()
+            if (
+                previous is None
+                or previous["id"] != request.version_id
+                or previous["state"] != "rejected"
+                or previous["comic_project_id"] != episode["comic_project_id"]
+            ):
+                raise ComicStateConflictError("comic_revision_conflict")
+            draft = request.content
+            if (
+                draft.episode_number != episode["episode_number"]
+                or draft.source_chapter_ids != json.loads(episode["source_chapter_ids_json"])
+            ):
+                raise InvalidComicSourceError("comic_outline_source_changed")
+            if draft.model_dump(mode="json") == json.loads(previous["content_json"]):
+                raise ComicStateConflictError("comic_outline_unchanged")
+            self._insert_version(
+                connection,
+                comic_project_id=str(episode["comic_project_id"]),
+                episode_id=episode_id,
+                target_kind="episode_outline",
+                target_id=episode_id,
+                content=draft.model_dump(mode="json"),
+                source_snapshot_sha256=str(previous["source_snapshot_sha256"]),
+                job_id=None,
+            )
+            connection.execute(
+                """UPDATE comic_episodes SET title = ?, outline_state = 'candidate',
+                outline_revision = outline_revision + 1, updated_at = ?
+                WHERE id = ? AND outline_revision = ?""",
+                (draft.title, _now(), episode_id, request.expected_revision),
             )
         return self.get_workspace(str(episode["comic_project_id"]))
 
@@ -1070,6 +1134,7 @@ class ComicDramaService:
     ) -> ComicWorkspace:
         timestamp = _now()
         with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             episode = connection.execute(
                 "SELECT * FROM comic_episodes WHERE id = ?", (episode_id,)
             ).fetchone()

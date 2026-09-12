@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
@@ -565,3 +566,165 @@ def test_episode_requires_outline_approval_and_materializes_scenes_only_after_re
         restored_novel["chapters"][0]["id"]
     ]
     assert restored_workspace["scenes"][0]["episode_id"] == restored_workspace["episodes"][0]["id"]
+
+
+def test_rejected_outline_can_be_revised_without_bypassing_approval(tmp_path: Path) -> None:
+    database_path = tmp_path / "mozhou.db"
+    profile_id = str(uuid4())
+    gateway = FakeComicGateway(profile_id)
+    app = create_app(
+        database_path,
+        ai_manager=AiGatewayManager(cast(AiGateway, gateway)),
+        defer_job_runtime=True,
+    )
+    with TestClient(app) as client:
+        _configure_comic_profile(database_path, profile_id)
+        novel = _create_novel(client)
+        comic = _create_comic(
+            client, novel["project"]["id"], [novel["chapters"][0]["id"]]
+        ).json()
+        comic_id = comic["project"]["id"]
+        client.post(
+            f"/api/comic-projects/{comic_id}/season-plan",
+            json={
+                "expected_source_snapshot_sha256": comic["project"]["source_snapshot_sha256"],
+                "confirm_external_processing": True,
+            },
+        )
+        assert app.state.job_runtime.run_once()
+        workspace = client.get(f"/api/comic-projects/{comic_id}").json()
+        season = next(item for item in workspace["versions"] if item["target_kind"] == "season")
+        adopted = client.post(
+            f"/api/comic-projects/{comic_id}/season-plan/adopt",
+            json={"version_id": season["id"], "expected_revision": 0},
+        ).json()
+        episode = adopted["episodes"][0]
+        original = next(
+            item for item in adopted["versions"] if item["target_id"] == episode["id"]
+        )
+        endpoint = f"/api/comic-episodes/{episode['id']}/outline"
+        assert client.post(
+            f"{endpoint}/review", json={"action": "reject", "expected_revision": 0}
+        ).status_code == 200
+        assert client.post(
+            f"{endpoint}/review", json={"action": "approve", "expected_revision": 1}
+        ).status_code == 409
+
+        request = {
+            "expected_revision": 1,
+            "version_id": original["id"],
+            "content": {**original["content"], "opening_hook": "父亲的手按在停产通知上"},
+        }
+        for invalid_content in (
+            {**request["content"], "source_chapter_ids": [str(uuid4())]},
+            {**request["content"], "episode_number": 2},
+            {**request["content"], "opening_hook": ""},
+        ):
+            assert client.post(
+                f"{endpoint}/revise", json={**request, "content": invalid_content}
+            ).status_code == 422
+        other_version = next(
+            item for item in adopted["versions"]
+            if item["target_kind"] == "episode_outline" and item["target_id"] != episode["id"]
+        )
+        assert client.post(
+            f"{endpoint}/revise", json={**request, "version_id": other_version["id"]}
+        ).status_code == 409
+        assert client.post(
+            f"{endpoint}/revise", json={**request, "content": original["content"]}
+        ).status_code == 409
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(executor.map(
+                lambda _: client.post(f"{endpoint}/revise", json=request), range(2)
+            ))
+        assert sorted(response.status_code for response in responses) == [200, 409]
+        revised = next(response for response in responses if response.status_code == 200)
+        assert gateway.calls == 1  # Author-only revision does not call a model.
+        revised_episode = revised.json()["episodes"][0]
+        assert revised_episode["outline_state"] == "candidate"
+        assert revised_episode["outline_revision"] == 2
+        versions = [item for item in revised.json()["versions"] if item["target_id"] == episode["id"]]
+        assert [item["state"] for item in versions] == ["rejected", "candidate"]
+        assert versions[0]["content"] == original["content"]
+        assert versions[1]["version_number"] == 2
+        assert client.post(f"{endpoint}/revise", json=request).status_code == 409
+        assert client.post(
+            f"/api/comic-episodes/{episode['id']}/script/preview", json={}
+        ).status_code == 409
+        assert client.post(
+            f"{endpoint}/review",
+            json={"action": "approve", "expected_revision": 2, "version_id": original["id"]},
+        ).status_code == 409
+        approved = client.post(
+            f"{endpoint}/review",
+            json={"action": "approve", "expected_revision": 2, "version_id": versions[1]["id"]},
+        )
+        assert approved.status_code == 200
+        assert client.post(
+            f"/api/comic-episodes/{episode['id']}/script/preview", json={}
+        ).status_code == 200
+        assert client.post(
+            f"{endpoint}/revise", json={**request, "expected_revision": 3}
+        ).status_code == 409
+        submitted = client.post(
+            f"/api/comic-episodes/{episode['id']}/script",
+            json={
+                "expected_source_snapshot_sha256": comic["project"]["source_snapshot_sha256"],
+                "expected_outline_revision": 3,
+                "confirm_external_processing": True,
+            },
+        )
+        assert submitted.status_code == 202
+        assert app.state.job_runtime.run_once()
+        scripted = client.get(f"/api/comic-projects/{comic_id}").json()
+        assert scripted["scenes"] == []
+        assert client.post(
+            f"/api/comic-episodes/{episode['id']}/script/review",
+            json={"action": "approve", "expected_revision": 0},
+        ).status_code == 200
+        assert gateway.calls == 2
+        assert client.get(f"/api/projects/{novel['project']['id']}").json() == novel
+        archive = client.get(f"/api/projects/{novel['project']['id']}/export").json()
+        restored = client.post(
+            "/api/project-imports", content=json.dumps(archive, ensure_ascii=False).encode(),
+            headers={"Content-Type": "application/json"},
+        ).json()
+        restored_comic = client.get(
+            f"/api/projects/{restored['project']['id']}/comic-projects"
+        ).json()[0]
+        restored_workspace = client.get(f"/api/comic-projects/{restored_comic['id']}").json()
+        restored_episode = restored_workspace["episodes"][0]
+        restored_versions = [
+            item for item in restored_workspace["versions"]
+            if item["target_id"] == restored_episode["id"] and item["target_kind"] == "episode_outline"
+        ]
+        assert [item["state"] for item in restored_versions] == ["rejected", "approved"]
+        assert len(restored_workspace["scenes"]) == 1
+        for remaining in adopted["episodes"][1:]:
+            review_url = f"/api/comic-episodes/{remaining['id']}/outline/review"
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                responses = list(executor.map(
+                    lambda action, url=review_url: client.post(
+                        url, json={"action": action, "expected_revision": 0}
+                    ),
+                    ["approve", "reject"],
+                ))
+            assert sorted(response.status_code for response in responses) == [200, 409]
+            current = client.get(f"/api/comic-projects/{comic_id}").json()
+            current_episode = next(item for item in current["episodes"] if item["id"] == remaining["id"])
+            current_version = next(item for item in current["versions"] if item["target_id"] == remaining["id"])
+            assert current_episode["outline_state"] == current_version["state"]
+
+
+def test_multiple_seasons_keep_separate_sources_and_versions(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path / "mozhou.db")) as client:
+        novel = _create_novel(client)
+        project_id = novel["project"]["id"]
+        second_chapter = _add_chapter(client, project_id, 1)
+        first_season = _create_comic(client, project_id, [novel["chapters"][0]["id"]]).json()
+        second_season = _create_comic(client, project_id, [second_chapter["id"]]).json()
+        assert first_season["project"]["id"] != second_season["project"]["id"]
+        assert len(client.get(f"/api/projects/{project_id}/comic-projects").json()) == 2
+        for season in (first_season, second_season):
+            loaded = client.get(f"/api/comic-projects/{season['project']['id']}").json()
+            assert loaded == season

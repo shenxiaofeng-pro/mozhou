@@ -77,6 +77,7 @@ from app.comic_drama import (
     ComicStateConflictError,
     InvalidComicSourceError,
     ReviewComicEpisodeRequest,
+    ReviseComicOutlineRequest,
     SubmitComicEpisodeScriptRequest,
     SubmitComicSeasonPlanRequest,
 )
@@ -3328,6 +3329,28 @@ def create_app(
             raise HTTPException(status_code=404, detail="漫剧剧集不存在") from error
         except ComicStateConflictError as error:
             raise HTTPException(status_code=409, detail="分集大纲状态或版本已变化") from error
+
+    @application.post(
+        "/api/comic-episodes/{episode_id}/outline/revise",
+        response_model=ComicWorkspace,
+    )
+    def revise_comic_episode_outline(
+        episode_id: UUID,
+        body: ReviseComicOutlineRequest,
+    ) -> ComicWorkspace:
+        try:
+            return application.state.comic_drama_service.revise_episode_outline(str(episode_id), body)
+        except ComicDramaNotFoundError as error:
+            raise HTTPException(status_code=404, detail="漫剧剧集不存在") from error
+        except InvalidComicSourceError as error:
+            raise HTTPException(status_code=422, detail="不能更改本集集号或冻结的来源章节") from error
+        except ComicStateConflictError as error:
+            detail = (
+                "请至少调整一项大纲内容后再重提"
+                if str(error) == "comic_outline_unchanged"
+                else "分集大纲状态或版本已变化，请重新打开当前季核对；编辑内容仍保留"
+            )
+            raise HTTPException(status_code=409, detail=detail) from error
 
     @application.post(
         "/api/comic-episodes/{episode_id}/script/preview",
