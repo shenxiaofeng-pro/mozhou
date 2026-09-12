@@ -1,4 +1,6 @@
-import { useCallback, useEffect } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
+
+import { cancelUnsavedChangesConfirmation, requestUnsavedChangesConfirmation } from './unsavedChangesConfirmation'
 
 export type NavigationGuard = () => Promise<boolean>
 
@@ -11,9 +13,23 @@ export function useUnsavedChangesGuard({
   label: string
   onNavigationGuardChanged?: (guard: NavigationGuard | null) => void
 }): NavigationGuard {
+  const owner = useRef({})
+  const mounted = useRef(true)
+  const latestBusy = useRef(busy)
+  useLayoutEffect(() => {
+    latestBusy.current = busy
+    if (busy) cancelUnsavedChangesConfirmation(owner.current)
+  }, [busy])
+  useEffect(() => {
+    const currentOwner = owner.current
+    mounted.current = true
+    return () => { mounted.current = false; cancelUnsavedChangesConfirmation(currentOwner) }
+  }, [])
   const guard = useCallback(async () => {
-    if (busy) return false
-    return !dirty || window.confirm(`${label}还有未保存的修改。确定放弃这些修改并离开？取消可继续编辑或先保存。`)
+    if (busy || !mounted.current) return false
+    if (!dirty) return true
+    const confirmed = await requestUnsavedChangesConfirmation(owner.current, label)
+    return confirmed && mounted.current && !latestBusy.current
   }, [busy, dirty, label])
 
   useEffect(() => {
