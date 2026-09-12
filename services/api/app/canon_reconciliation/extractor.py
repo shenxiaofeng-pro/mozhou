@@ -122,6 +122,8 @@ def _first_name(text: str, character_names: tuple[str, ...]) -> str | None:
     for name in character_names:
         if value.startswith(name) and value[len(name):].startswith(_ACTOR_ACTIONS):
             return name
+    if value.startswith(_ACTOR_ACTIONS):
+        return None
     match = _ACTOR_PATTERN.match(value)
     if match is None or match.group(1) in _UNKNOWN_ACTORS:
         return None
@@ -141,6 +143,36 @@ def _keyword(text: str, kind: CanonKindValue, fallback: str) -> str:
     return next((item for item in _KEYWORDS[kind] if item in text), fallback)
 
 
+def _ambiguous_actor(
+    text: str,
+    kind: CanonKindValue,
+    character: str,
+    character_names: tuple[str, ...],
+) -> bool:
+    # A sentence is our evidence unit, not a guarantee that every action in it
+    # belongs to its first actor. Leave mixed subjects for author review.
+    clauses = re.split(r"[，,]", text)
+    for clause in clauses[1:]:
+        actor = _first_name(clause, character_names)
+        if actor is not None and actor != character:
+            return True
+
+    predicate = clauses[0].split(character, 1)[-1]
+    for marker in (*_KEYWORDS["character_knowledge"], "记得"):
+        if not predicate.startswith(marker):
+            continue
+        complement = predicate[len(marker):]
+        embedded = _first_name(complement, character_names)
+        has_other_actor = (embedded is not None and embedded != character) or any(
+            name != character and name in complement for name in character_names
+        )
+        own_kind = "future_knowledge" if marker == "记得" else "character_knowledge"
+        # Knowing about someone else's injury/resource is the observer's
+        # knowledge, never evidence that the observer was injured/gained it.
+        return has_other_actor and kind != own_kind
+    return False
+
+
 def _payload(
     kind: CanonKindValue,
     text: str,
@@ -150,6 +182,12 @@ def _payload(
 ) -> tuple[str, dict[str, object]] | None:
     character = _first_name(text, character_names)
     if not character and kind not in {"timeline_event", "story_thread"}:
+        return None
+    if (
+        character
+        and kind not in {"timeline_event", "story_thread"}
+        and _ambiguous_actor(text, kind, character, character_names)
+    ):
         return None
     character = character or ""
     if kind == "character_state":

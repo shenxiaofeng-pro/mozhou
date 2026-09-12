@@ -133,3 +133,41 @@ def test_extraction_limits_fit_reconciliation_and_payload_contracts() -> None:
     long_candidates = extract_canon_candidates("沈砚记得前世，" + "旧事" * 700 + "。")
     future = next(item for item in long_candidates if item.kind == "future_knowledge")
     assert len(str(future.payload["knowledge"])) <= 500
+
+
+def test_embedded_actor_changes_are_not_assigned_to_the_observer() -> None:
+    samples = (
+        ("沈砚发现林雪受伤。", "character_state", "character_knowledge"),
+        ("沈砚得知林雪获得十枚灵石。", "resource_state", "character_knowledge"),
+        ("沈砚发现林雪与陆沉结盟。", "relationship", "character_knowledge"),
+        ("沈砚记得林雪突破筑基境界。", "progression", "future_knowledge"),
+    )
+    for body, unsafe_kind, observer_kind in samples:
+        for names in ((), ("沈砚", "林雪", "陆沉")):
+            candidates = extract_canon_candidates(body, character_names=names)
+            assert not any(item.kind == unsafe_kind for item in candidates)
+            observer = next(item for item in candidates if item.kind == observer_kind)
+            assert observer.subject_key == "沈砚"
+            assert any("主体待核对" in item.summary for item in candidates)
+            for item in candidates:
+                evidence = item.evidence
+                assert body[evidence.start_char:evidence.end_char] == evidence.excerpt
+
+
+def test_different_clause_subjects_do_not_become_one_actor_location() -> None:
+    body = "沈砚进入白塔，林雪离开青云城。"
+    candidates = extract_canon_candidates(body, character_names=("沈砚", "林雪"))
+
+    assert not any(item.kind == "location_state" for item in candidates)
+    timeline = next(item for item in candidates if item.kind == "timeline_event")
+    assert timeline.evidence.excerpt == body
+    assert "主体待核对" in timeline.summary
+
+
+def test_known_actor_inside_described_cognitive_complement_is_not_observer_state() -> None:
+    candidates = extract_canon_candidates(
+        "沈砚发现已经受伤的林雪。", character_names=("沈砚", "林雪"),
+    )
+
+    assert not any(item.kind == "character_state" for item in candidates)
+    assert next(item for item in candidates if item.kind == "character_knowledge").subject_key == "沈砚"
