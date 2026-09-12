@@ -1,5 +1,8 @@
+import type { AuthorBoundOutlineFill } from '@mozhou/contracts'
 import type { ChangeEvent } from 'react'
 import { useEffect, useRef, useState } from 'react'
+
+import './ChapterProductionWorkbench.css'
 
 export type ChapterProductionCheckState = 'passed' | 'warning' | 'blocked'
 export type ChapterProductionCandidateState = 'candidate' | 'adopted' | 'rejected' | 'stale'
@@ -48,6 +51,13 @@ export interface ChapterProductionCandidate {
   state: ChapterProductionCandidateState
   reviewItems: ChapterCandidateReviewItem[]
   lockedRanges?: ChapterProductionTextRange[]
+  hasBoundOutline?: boolean
+}
+
+export interface BoundOutlinePreview {
+  versionId: string
+  revision: number
+  fields: Array<{ key: keyof AuthorBoundOutlineFill; label: string; currentText: string; sourceText: string }>
 }
 
 export interface ChapterProductionConflict {
@@ -85,9 +95,17 @@ export interface UndoRequest {
   candidateRevision: number
 }
 
+export interface CandidateMergeFragment {
+  candidateId: string
+  label: string
+  candidateRevision: number
+  versionId?: string
+  contentSha256?: string
+  selection: ChapterProductionTextRange & { selectedText: string }
+}
+
 export interface MergeCandidatesRequest {
-  candidateIds: string[]
-  baseCandidateId: string
+  fragments: CandidateMergeFragment[]
 }
 
 export interface AdoptChapterCandidateRequest {
@@ -97,6 +115,8 @@ export interface AdoptChapterCandidateRequest {
   authorText: string
   lockedRanges: ChapterProductionTextRange[]
   mode: 'whole' | 'partial'
+  adoptBoundOutline?: boolean
+  authorBoundOutlineFill?: AuthorBoundOutlineFill
   candidateSelection?: ChapterProductionTextRange & { selectedText: string }
   chapterSelection?: ChapterProductionTextRange & { selectedText: string }
 }
@@ -125,9 +145,13 @@ export interface ChapterProductionWorkbenchProps {
   onMergeCandidates?: (request: MergeCandidatesRequest) => void | Promise<void>
   onReview?: (request: UndoRequest) => void | Promise<void>
   onAdopt?: (request: AdoptChapterCandidateRequest) => void | Promise<void>
+  onPreviewBoundOutline?: (candidateId: string) => Promise<BoundOutlinePreview>
   onReject?: (request: { candidateId: string; reason: string }) => void | Promise<void>
   onRefreshConflict?: (
-    request: { candidateId: string; authorText: string; latestChapterRevision: number },
+    request: {
+      candidateId: string; authorText: string; latestChapterRevision: number
+      recoveryCopies?: Array<{ label: string; text: string }>
+    },
   ) => void | Promise<void>
 }
 
@@ -282,6 +306,7 @@ export function ChapterProductionWorkbench({
   onEditingStateChanged,
   onUnlock,
   onReview,
+  onPreviewBoundOutline,
 }: ChapterProductionWorkbenchProps) {
   const [outlineDraft, setOutlineDraft] = useState<ChapterProductionOutline>(() => ({ ...outline }))
   const [outlineDirty, setOutlineDirty] = useState(false)
@@ -289,12 +314,16 @@ export function ChapterProductionWorkbench({
   const [drafts, setDrafts] = useState<Record<string, CandidateDraft>>({})
   const [selection, setSelection] = useState<ChapterProductionTextRange | null>(null)
   const [instruction, setInstruction] = useState('')
-  const [mergeIds, setMergeIds] = useState<string[]>([])
+  const [mergeFragments, setMergeFragments] = useState<CandidateMergeFragment[]>([])
   const [rejectionReason, setRejectionReason] = useState('')
   const [chapterSelection, setChapterSelection] = useState<ChapterProductionTextRange | null>(null)
   const [status, setStatus] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [savingCandidate, setSavingCandidate] = useState(false)
+  const [boundOutline, setBoundOutline] = useState<{
+    candidateId: string; chapterRevision: number; preview: BoundOutlinePreview; selected: boolean
+    authorFill: AuthorBoundOutlineFill
+  } | null>(null)
   const outlineHeadingRef = useRef<HTMLHeadingElement>(null)
   const candidateHeadingRef = useRef<HTMLHeadingElement>(null)
   const generateButtonRef = useRef<HTMLButtonElement>(null)
@@ -309,7 +338,7 @@ export function ChapterProductionWorkbench({
   const visibleOutline = outlineDirty ? outlineDraft : outline
   const generationBlocked = preflight.state !== 'ready'
     || preflight.blockingReasons.length > 0
-    || isGenerating
+    || isGenerating || Boolean(conflict)
   const activeConflict = activeCandidate
     && conflict
     && (!conflict.candidateId || conflict.candidateId === activeCandidate.id)
@@ -317,6 +346,22 @@ export function ChapterProductionWorkbench({
     : null
   const canEditCandidate = activeCandidate?.state === 'candidate'
   const hasUnsavedEdits = outlineDirty || Object.values(drafts).some((draft) => draft.dirty)
+    || mergeFragments.length > 0 || Object.keys(boundOutline?.authorFill ?? {}).length > 0
+  const activeBoundOutline = boundOutline?.candidateId === activeCandidate?.id
+    && boundOutline?.chapterRevision === chapterRevision ? boundOutline : null
+  const boundOutlineBlocked = activeBoundOutline?.preview.fields.some((field) => {
+    const value = activeBoundOutline.authorFill[field.key] ?? field.sourceText
+    return !field.currentText.trim() && (!value.trim() || Array.from(value.trim()).length > 300)
+  }) ?? false
+  const staleMergeFragments = mergeFragments.some((fragment) => {
+    const source = candidates.find((candidate) => candidate.id === fragment.candidateId)
+    return !source || source.state !== 'candidate'
+      || source.revision !== fragment.candidateRevision
+      || source.versionId !== fragment.versionId || source.contentSha256 !== fragment.contentSha256
+      || resolvedDraft(source, drafts[source.id]).dirty
+      || source.text.slice(fragment.selection.start, fragment.selection.end) !== fragment.selection.selectedText
+  })
+  const mergePreview = mergeFragments.map((fragment) => fragment.selection.selectedText).join('\n\n')
 
   useEffect(() => {
     onEditingStateChanged?.(hasUnsavedEdits, busy)
@@ -341,6 +386,7 @@ export function ChapterProductionWorkbench({
   }, [candidates.length])
 
   function updateOutline(field: keyof ChapterProductionOutline, value: string) {
+    if (!onOutlineSave || busy) return
     const updated = { ...visibleOutline, [field]: value }
     setOutlineDraft(updated)
     setOutlineDirty(true)
@@ -602,17 +648,44 @@ export function ChapterProductionWorkbench({
   }
 
   async function mergeCandidates() {
-    if (mergeIds.length < 2 || !activeCandidate || !onMergeCandidates || busy) return
+    if (mergeFragments.length < 2 || staleMergeFragments || !onMergeCandidates || busy) return
     setBusy(true)
     setStatus(null)
     try {
-      await onMergeCandidates({ candidateIds: mergeIds, baseCandidateId: activeCandidate.id })
-      setStatus('合并请求已提交；合并结果仍会作为新候选等待确认。')
+      await onMergeCandidates({ fragments: mergeFragments })
+      setMergeFragments([])
+      setStatus('已生成片段拼接候选；请在候选列表中对照新版本，正式正文没有改变。')
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '候选合并失败，现有候选保持不变。')
     } finally {
       setBusy(false)
     }
+  }
+
+  function addMergeFragment() {
+    if (!activeCandidate || !activeDraft || activeDraft.dirty || !selection
+      || selection.end <= selection.start || busy || !canEditCandidate) return
+    const selectedText = activeDraft.text.slice(selection.start, selection.end)
+    if (!selectedText.trim()) return
+    const fragment: CandidateMergeFragment = {
+      candidateId: activeCandidate.id, label: activeCandidate.label,
+      candidateRevision: activeCandidate.revision, versionId: activeCandidate.versionId,
+      contentSha256: activeCandidate.contentSha256, selection: { ...selection, selectedText },
+    }
+    setMergeFragments((current) => current.some((item) => item.candidateId === activeCandidate.id)
+      ? current.map((item) => item.candidateId === activeCandidate.id ? fragment : item)
+      : [...current, fragment])
+    setStatus('当前选区已加入拼接预览；每份候选可选一个连续片段，再选会替换该片段。')
+  }
+
+  function moveMergeFragment(index: number, direction: -1 | 1) {
+    setMergeFragments((current) => {
+      const nextIndex = index + direction
+      if (nextIndex < 0 || nextIndex >= current.length) return current
+      const next = [...current]
+      ;[next[index], next[nextIndex]] = [next[nextIndex], next[index]]
+      return next
+    })
   }
 
   async function reviewCandidate() {
@@ -631,6 +704,7 @@ export function ChapterProductionWorkbench({
 
   async function adoptCandidate(mode: 'whole' | 'partial') {
     if (!activeCandidate || !activeDraft || !onAdopt || activeConflict || !canEditCandidate || busy) return
+    if (mode === 'whole' && activeBoundOutline?.selected && boundOutlineBlocked) return
     if (mode === 'partial' && (
       !selection || selection.end <= selection.start
       || !chapterSelection || chapterSelection.end <= chapterSelection.start
@@ -647,6 +721,9 @@ export function ChapterProductionWorkbench({
         authorText: activeDraft.text,
         lockedRanges: activeDraft.lockedRanges,
         mode,
+        adoptBoundOutline: mode === 'whole' && Boolean(activeBoundOutline?.selected) && !boundOutlineBlocked,
+        ...(mode === 'whole' && activeBoundOutline?.selected && Object.keys(activeBoundOutline.authorFill).length > 0
+          ? { authorBoundOutlineFill: activeBoundOutline.authorFill } : {}),
         ...(mode === 'partial' && selection && chapterSelection ? {
           candidateSelection: {
             ...selection,
@@ -662,6 +739,23 @@ export function ChapterProductionWorkbench({
       setStatus('采用请求已提交；只有服务端版本校验通过后才会更新正文。')
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '候选采用失败，作者编辑已保留。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function previewBoundOutline() {
+    if (!activeCandidate || !onPreviewBoundOutline || busy) return
+    setBusy(true)
+    setStatus(null)
+    try {
+      const preview = await onPreviewBoundOutline(activeCandidate.id)
+      setBoundOutline((current) => current?.candidateId === activeCandidate.id
+        && current.chapterRevision === chapterRevision && current.preview.versionId === preview.versionId
+        ? { ...current, preview }
+        : { candidateId: activeCandidate.id, chapterRevision, preview, selected: false, authorFill: {} })
+    } catch (caught) {
+      setStatus(caught instanceof Error ? caught.message : '绑定章纲读取失败，可仅采用正文。')
     } finally {
       setBusy(false)
     }
@@ -715,12 +809,13 @@ export function ChapterProductionWorkbench({
                   value={visibleOutline[field]}
                   rows={2}
                   placeholder={placeholder}
-                  readOnly={busy}
+                  readOnly={busy || !onOutlineSave}
                   onChange={(event) => updateOutline(field, event.target.value)}
                 />
               </label>
             ))}
           </div>
+          {!onOutlineSave ? <p>先生成 AI 章纲候选，再在这里调整并保存。补充要求请填写上方“本章创作意图”。</p> : null}
           {onOutlineSave ? (
             <button
               type="button"
@@ -798,20 +893,6 @@ export function ChapterProductionWorkbench({
               >
                 <header>
                   <span>{candidateStateLabels[candidate.state]}</span>
-                  <label>
-                    <input
-                      type="checkbox"
-                      aria-label={`选择${candidate.label}参与合并`}
-                      checked={mergeIds.includes(candidate.id)}
-                      disabled={candidate.state !== 'candidate'}
-                      onChange={() => setMergeIds((current) => (
-                        current.includes(candidate.id)
-                          ? current.filter((id) => id !== candidate.id)
-                          : [...current, candidate.id]
-                      ))}
-                    />
-                    合并
-                  </label>
                 </header>
                 <h4>{candidate.label}</h4>
                 <p>{candidate.text.slice(0, 88)}{candidate.text.length > 88 ? '…' : ''}</p>
@@ -893,6 +974,11 @@ export function ChapterProductionWorkbench({
                       void onRefreshConflict?.({
                         candidateId: activeCandidate.id,
                         authorText: activeDraft.text,
+                        recoveryCopies: candidates.flatMap((candidate) => {
+                          const draft = resolvedDraft(candidate, drafts[candidate.id])
+                          return draft.dirty || candidate.id === activeCandidate.id
+                            ? [{ label: candidate.label, text: draft.text }] : []
+                        }),
                         latestChapterRevision: activeConflict.latestChapterRevision,
                       })
                     }}
@@ -989,15 +1075,41 @@ export function ChapterProductionWorkbench({
 
               <section className="chapter-production-merge" aria-labelledby="chapter-merge-title">
                 <div>
-                  <h4 id="chapter-merge-title">融合多个候选的优点</h4>
-                  <p>在上方至少勾选两份；结果仍是候选，不会直接拼接或覆盖正文。</p>
+                  <h4 id="chapter-merge-title">选择片段拼接</h4>
+                  <p>在不同候选中选择要保留的片段，再调整顺序。仅按原文拼接，不调用 AI，也不自动润色或去重。</p>
+                  <button type="button" disabled={
+                    !canEditCandidate || busy || activeDraft.dirty || !selection
+                    || !activeDraft.text.slice(selection.start, selection.end).trim()
+                    || (mergeFragments.length >= 20 && !mergeFragments.some((item) => item.candidateId === activeCandidate.id))
+                  } onClick={addMergeFragment}>把当前选区加入拼接</button>
+                  {activeDraft.dirty ? <p>请先保存当前候选修改，再选取拼接片段。</p> : null}
+                  <ol className="chapter-production-fragments" aria-label="待拼接片段">
+                    {mergeFragments.map((fragment, index) => (
+                      <li key={fragment.candidateId}>
+                        <strong>{index + 1} · {fragment.label}</strong>
+                        <p>{fragment.selection.selectedText}</p>
+                        <button type="button" aria-label={`上移${fragment.label}片段`} disabled={busy || index === 0}
+                          onClick={() => moveMergeFragment(index, -1)}>上移</button>
+                        <button type="button" aria-label={`下移${fragment.label}片段`} disabled={busy || index === mergeFragments.length - 1}
+                          onClick={() => moveMergeFragment(index, 1)}>下移</button>
+                        <button type="button" aria-label={`移除${fragment.label}片段`} disabled={busy}
+                          onClick={() => setMergeFragments((current) => current.filter((item) => item.candidateId !== fragment.candidateId))}>移除</button>
+                      </li>
+                    ))}
+                  </ol>
+                  {mergeFragments.length > 0 ? (
+                    <label>片段拼接结果预览
+                      <textarea className="chapter-production-copy" aria-label="片段拼接结果预览" value={mergePreview} readOnly />
+                    </label>
+                  ) : <p>先选择一个片段；至少需要两份不同候选的片段。</p>}
+                  {staleMergeFragments ? <p role="alert">拼接来源有未保存修改或版本变化，请保存后重新选取对应片段。</p> : null}
                 </div>
                 <button
                   type="button"
-                  disabled={mergeIds.length < 2 || !onMergeCandidates || busy}
+                  disabled={mergeFragments.length < 2 || staleMergeFragments || !onMergeCandidates || busy}
                   onClick={() => { void mergeCandidates() }}
                 >
-                  合并所选候选
+                  生成片段拼接候选
                 </button>
               </section>
 
@@ -1006,6 +1118,54 @@ export function ChapterProductionWorkbench({
                   <h4 id="chapter-decision-title">作者决定</h4>
                   <p>采用会提交当前可编辑副本和锁定范围，并再次校验正文版本。</p>
                 </div>
+                {activeCandidate.hasBoundOutline && onPreviewBoundOutline ? (
+                  <div className="chapter-production-outline-adoption">
+                    <button type="button" disabled={busy} onClick={() => { void previewBoundOutline() }}>
+                      查看这份正文绑定的章纲
+                    </button>
+                    {activeBoundOutline ? (
+                      <section aria-label="绑定章纲采用预览">
+                        <p>正文生成时的章纲版本 {activeBoundOutline.preview.revision}；不是上方正在编辑的最新章纲。</p>
+                        <dl>
+                          {activeBoundOutline.preview.fields.map((field) => (
+                            <div key={field.label}>
+                              <dt>{field.label} · {field.currentText.trim() ? '保留人工已有内容' : '将补全空项'}</dt>
+                              <dd>{field.currentText.trim() ? field.currentText : field.sourceText || '绑定章纲未填写'}</dd>
+                              {!field.currentText.trim() ? (
+                                <dd>
+                                  <label>
+                                    作者补全{field.label}
+                                    <textarea rows={3} value={activeBoundOutline.authorFill[field.key] ?? field.sourceText}
+                                      readOnly={busy}
+                                      onChange={(event) => {
+                                        const value = event.target.value
+                                        setBoundOutline((current) => current ? {
+                                          ...current, authorFill: { ...current.authorFill, [field.key]: value },
+                                        } : current)
+                                      }} />
+                                  </label>
+                                  <small>{Array.from((activeBoundOutline.authorFill[field.key] ?? field.sourceText).trim()).length} / 300 字</small>
+                                </dd>
+                              ) : null}
+                            </div>
+                          ))}
+                        </dl>
+                        <p>上方保留绑定原文；可在空项输入框中人工补全或精简至 1–300 字。不改写历史章纲，不调用 AI，确认后与正文一并采用。</p>
+                        {boundOutlineBlocked ? <p role="alert">待填章纲存在空项或超过 300 字，请在这里人工补全或精简，或取消同时补全、仅采用正文。</p> : null}
+                        <label>
+                          <input type="checkbox" checked={activeBoundOutline.selected}
+                            disabled={busy || (boundOutlineBlocked && !activeBoundOutline.selected)}
+                            onChange={(event) => {
+                              const selected = event.target.checked
+                              setBoundOutline((current) => current ? { ...current, selected } : current)
+                            }} />
+                          整章采用时，同时用绑定章纲补全正式章纲空项
+                        </label>
+                        <p>已有人工章纲不覆盖；局部采用只修改正文选区。</p>
+                      </section>
+                    ) : null}
+                  </div>
+                ) : null}
                 <div className="chapter-production-reject">
                   <label>
                     拒绝原因
@@ -1039,7 +1199,8 @@ export function ChapterProductionWorkbench({
                   <button
                     type="button"
                     className="chapter-production-adopt"
-                    disabled={!onAdopt || !canEditCandidate || Boolean(activeConflict) || busy}
+                    disabled={!onAdopt || !canEditCandidate || Boolean(activeConflict) || busy
+                      || Boolean(activeBoundOutline?.selected && boundOutlineBlocked)}
                     onClick={() => { void adoptCandidate('whole') }}
                   >
                     确认采用这份候选

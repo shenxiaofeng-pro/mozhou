@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { ApiError, aiCredentialStore, api } from '../api'
 import { useUnsavedChangesGuard, type NavigationGuard } from '../useUnsavedChangesGuard'
+import { changedTextRange, toApiTextRange, toUtf16Offset } from '../textCoordinates'
 import {
   ChapterProductionWorkbench,
   type AdoptChapterCandidateRequest,
@@ -51,12 +52,6 @@ interface PendingPreview {
 
 const activeJobStates = new Set(['queued', 'running', 'pause_requested'])
 const retryableJobStates = new Set(['failed', 'interrupted', 'cancelled'])
-const productionWorkflows = new Set([
-  'chapter_production_outline',
-  'chapter_production_draft',
-  'chapter_production_rewrite',
-  'chapter_production_review',
-])
 
 const dimensionLabels = {
   continuity: '连续性',
@@ -136,7 +131,7 @@ function viewPreflight(
         id: key,
         label,
         state: outline[key].trim() ? 'passed' : 'warning',
-        detail: outline[key].trim() ? '已有作者输入，AI 会把它纳入章纲候选。' : '可由 AI 先提出章纲候选。',
+        detail: outline[key].trim() ? '已有正式章纲，AI 会将它作为起草参考。' : '由 AI 先提出章纲候选，再由作者调整。',
       })),
       blockingReasons: [],
     }
@@ -184,6 +179,7 @@ function viewCandidates(snapshot: ChapterProductionSnapshot | null): ChapterProd
       versionId: candidate.current_version.id,
       contentSha256: candidate.current_version.content_sha256,
       basedOnChapterRevision: snapshot.production.base_chapter_revision,
+      hasBoundOutline: Boolean(candidate.source_outline_version_id),
       text: candidate.current_version.content,
       state: candidate.state === 'available' ? 'candidate' : candidate.state,
       reviewItems: review?.findings.map((finding) => ({
@@ -193,24 +189,11 @@ function viewCandidates(snapshot: ChapterProductionSnapshot | null): ChapterProd
       })) ?? [],
       lockedRanges: candidate.locks.map((lock) => ({
         id: lock.id,
-        start: lock.start_char,
-        end: lock.end_char,
+        start: toUtf16Offset(candidate.current_version.content, lock.start_char),
+        end: toUtf16Offset(candidate.current_version.content, lock.end_char),
       })),
     }
   })
-}
-
-function candidateEdit(before: string, after: string): { start: number; end: number; replacement: string } | null {
-  if (before === after) return null
-  let start = 0
-  while (start < before.length && start < after.length && before[start] === after[start]) start += 1
-  let beforeEnd = before.length
-  let afterEnd = after.length
-  while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) {
-    beforeEnd -= 1
-    afterEnd -= 1
-  }
-  return { start, end: beforeEnd, replacement: after.slice(start, afterEnd) }
 }
 
 function productionError(caught: unknown): string {
@@ -282,6 +265,9 @@ export function ChapterProductionDialog({
   const dialogRef = useRef<HTMLElement>(null)
   const previewTitleRef = useRef<HTMLHeadingElement>(null)
   const decisionKeys = useRef(new Map<string, string>())
+  const outlineDraftRef = useRef(outlineDraft)
+  const restartOutlineRef = useRef<{ revision: number; outline: ChapterProductionOutline } | null>(null)
+  useEffect(() => { outlineDraftRef.current = outlineDraft }, [outlineDraft])
 
   const productionId = snapshot?.production.id ?? null
   const outlineCandidate = useMemo(() => currentOutline(snapshot), [snapshot])
@@ -310,28 +296,24 @@ export function ChapterProductionDialog({
       setLoading(true)
       setError(null)
       const digestPromise = sha256Text(chapter.content)
-      const jobsPromise = api.listJobs(project.id)
       const productionPromise = api.getCurrentChapterProduction(project.id, chapter.id)
         .catch((caught: unknown) => {
           if (caught instanceof ApiError && caught.status === 404) return null
           throw caught
         })
       try {
-        const [digest, jobs, restored] = await Promise.all([digestPromise, jobsPromise, productionPromise])
+        const [digest, restored] = await Promise.all([digestPromise, productionPromise])
         const next = restored ?? await api.createChapterProduction(project.id, chapter.id, {
           expected_chapter_revision: chapter.revision,
           expected_chapter_content_sha256: digest,
         })
+        const recoverable = await api.getChapterProductionRecoverableJob(next.production.id)
         if (stopped) return
         setSnapshot(next)
-        setOutlineDraft(viewOutline(chapter, currentOutline(next)))
-        const recoverable = jobs
-          .filter((job) => (
-            job.chapter_id === chapter.id
-            && productionWorkflows.has(job.workflow)
-            && (activeJobStates.has(job.state) || retryableJobStates.has(job.state))
-          ))
-          .sort((left, right) => right.updated_at.localeCompare(left.updated_at))[0]
+        const preserved = restartOutlineRef.current
+        setOutlineDraft(preserved?.revision === chapter.revision
+          ? preserved.outline : viewOutline(chapter, currentOutline(next)))
+        restartOutlineRef.current = null
         setActiveJob(recoverable ?? null)
       } catch (caught) {
         if (!stopped) setError(productionError(caught))
@@ -592,15 +574,14 @@ export function ChapterProductionDialog({
     if (!productionId || !snapshot) throw new Error('候选状态尚未准备完成。')
     const candidate = snapshot.candidates.find((item) => item.id === request.candidateId)
     if (!candidate) throw new Error('候选已不在当前生产轮次。')
-    const edit = candidateEdit(candidate.current_version.content, request.authorText)
+    const edit = changedTextRange(candidate.current_version.content, request.authorText)
     if (!edit) return candidate
     const selected = candidate.current_version.content.slice(edit.start, edit.end)
     const updated = await api.editChapterProductionCandidate(productionId, candidate.id, {
       expected_candidate_revision: candidate.current_version.revision,
       expected_candidate_content_sha256: candidate.current_version.content_sha256,
       selection: {
-        start_char: edit.start,
-        end_char: edit.end,
+        ...toApiTextRange(candidate.current_version.content, edit),
         selected_text_sha256: await sha256Text(selected),
       },
       replacement: edit.replacement,
@@ -623,8 +604,7 @@ export function ChapterProductionDialog({
       expected_candidate_revision: saved.current_version.revision,
       expected_candidate_content_sha256: saved.current_version.content_sha256,
       selection: {
-        start_char: request.selection.start,
-        end_char: request.selection.end,
+        ...toApiTextRange(saved.current_version.content, request.selection),
         selected_text_sha256: await sha256Text(selectedText),
       },
       intent: 'custom',
@@ -645,8 +625,7 @@ export function ChapterProductionDialog({
       expected_candidate_revision: candidate.current_version.revision,
       expected_candidate_content_sha256: candidate.current_version.content_sha256,
       selection: {
-        start_char: request.range.start,
-        end_char: request.range.end,
+        ...toApiTextRange(candidate.current_version.content, request.range),
         selected_text_sha256: await sha256Text(selected),
       },
     })
@@ -677,19 +656,32 @@ export function ChapterProductionDialog({
 
   async function mergeCandidates(request: MergeCandidatesRequest) {
     if (!productionId || !snapshot) throw new Error('候选状态尚未准备完成。')
-    const sources = snapshot.candidates.filter((candidate) => request.candidateIds.includes(candidate.id))
-    if (sources.length < 2) throw new Error('至少选择两份当前候选才能合并。')
-    const merged = await api.mergeChapterProductionCandidates(productionId, {
-      sources: sources.map((candidate) => ({
-        candidate_id: candidate.id,
-        candidate_version_id: candidate.current_version.id,
+    if (request.fragments.length < 2 || new Set(request.fragments.map((item) => item.candidateId)).size !== request.fragments.length) {
+      throw new Error('至少选择两份不同候选中的片段才能拼接。')
+    }
+    const sources = await Promise.all(request.fragments.map(async (fragment) => {
+      const candidate = snapshot.candidates.find((item) => item.id === fragment.candidateId)
+      if (!candidate || candidate.state !== 'available'
+        || candidate.current_version.revision !== fragment.candidateRevision
+        || candidate.current_version.id !== fragment.versionId
+        || candidate.current_version.content_sha256 !== fragment.contentSha256) {
+        throw new Error('拼接来源版本已变化，请重新选取片段。')
+      }
+      const selected = candidate.current_version.content.slice(fragment.selection.start, fragment.selection.end)
+      if (!selected.trim() || selected !== fragment.selection.selectedText) {
+        throw new Error('拼接片段与当前候选不一致，请重新选择。')
+      }
+      return {
+        candidate_id: candidate.id, candidate_version_id: candidate.current_version.id,
         candidate_revision: candidate.current_version.revision,
         candidate_content_sha256: candidate.current_version.content_sha256,
-        start_char: 0,
-        end_char: candidate.current_version.content.length,
-        selected_text_sha256: candidate.current_version.content_sha256,
-      })),
-      label: '作者选择合并候选',
+        ...toApiTextRange(candidate.current_version.content, fragment.selection),
+        selected_text_sha256: await sha256Text(selected),
+      }
+    }))
+    const merged = await api.mergeChapterProductionCandidates(productionId, {
+      sources,
+      label: '作者片段拼接候选',
       separator: '\n\n',
     })
     replaceCandidate(merged)
@@ -730,22 +722,22 @@ export function ChapterProductionDialog({
     })
     const chapterDigest = await sha256Text(chapter.content)
     const candidateSelection = request.candidateSelection ? {
-      start_char: request.candidateSelection.start,
-      end_char: request.candidateSelection.end,
+      ...toApiTextRange(candidate.current_version.content, request.candidateSelection),
       selected_text_sha256: await sha256Text(request.candidateSelection.selectedText),
     } : null
     const chapterSelection = request.chapterSelection ? {
-      start_char: request.chapterSelection.start,
-      end_char: request.chapterSelection.end,
+      ...toApiTextRange(chapter.content, request.chapterSelection),
       selected_text_sha256: await sha256Text(request.chapterSelection.selectedText),
     } : null
-    const identity = `${candidate.id}:${candidate.current_version.revision}:${chapter.revision}:${request.mode}`
+    const identity = `${candidate.id}:${candidate.current_version.revision}:${chapter.revision}:${request.mode}:${Boolean(request.adoptBoundOutline)}:${JSON.stringify(request.authorBoundOutlineFill ?? null)}`
     await api.adoptChapterProductionCandidate(productionId, candidate.id, {
       expected_candidate_revision: candidate.current_version.revision,
       expected_candidate_content_sha256: candidate.current_version.content_sha256,
       expected_chapter_revision: chapter.revision,
       expected_chapter_content_sha256: chapterDigest,
       mode: request.mode,
+      adopt_bound_outline: Boolean(request.adoptBoundOutline),
+      ...(request.authorBoundOutlineFill ? { author_bound_outline_fill: request.authorBoundOutlineFill } : {}),
       candidate_selection: candidateSelection,
       chapter_selection: chapterSelection,
       idempotency_key: stableDecisionKey(identity),
@@ -754,6 +746,26 @@ export function ChapterProductionDialog({
     onChapterChanged(updatedChapter)
     await refreshSnapshot(productionId)
     setNotice(request.mode === 'whole' ? '候选已采用为本章正文。' : '候选选区已通过版本门禁并入正文。')
+  }
+
+  async function previewBoundOutline(candidateId: string) {
+    if (!snapshot || !productionId) throw new Error('候选状态尚未准备完成。')
+    const candidate = snapshot.candidates.find((item) => item.id === candidateId)
+    if (!candidate) throw new Error('候选已不在当前生产轮次。')
+    const version = await api.getChapterCandidateBoundOutline(productionId, candidateId)
+    if (version.id !== candidate.source_outline_version_id
+      || version.candidate_id !== candidate.source_outline_candidate_id
+      || version.revision !== candidate.source_outline_revision
+      || version.content_sha256 !== candidate.source_outline_content_sha256) {
+      throw new Error('绑定章纲版本不一致，请刷新后再确认。')
+    }
+    return {
+      versionId: version.id,
+      revision: version.revision,
+      fields: outlineFieldMeta.map(({ apiKey, label }) => ({
+        key: apiKey, label, currentText: chapter[apiKey] ?? '', sourceText: version.content[apiKey],
+      })),
+    }
   }
 
   async function rejectCandidate(request: { candidateId: string; reason: string }) {
@@ -770,20 +782,34 @@ export function ChapterProductionDialog({
     setNotice('拒绝决定已记录，正式正文没有改变。')
   }
 
-  async function recoverConflict(request: { authorText: string }) {
-    setRecoveryText(request.authorText)
-    const latest = await api.getChapter(chapter.id)
-    onChapterChanged(latest)
-    const digest = await sha256Text(latest.content)
-    const next = await api.createChapterProduction(project.id, latest.id, {
-      expected_chapter_revision: latest.revision,
-      expected_chapter_content_sha256: digest,
-    })
-    setSnapshot(next)
-    setOutlineDraft(viewOutline(latest, currentOutline(next)))
-    setPending(null)
-    setActiveJob(null)
-    setNotice('已按最新正文开启新一轮；旧候选编辑保留在下方恢复区。')
+  async function recoverConflict(request: {
+    authorText: string; recoveryCopies?: Array<{ label: string; text: string }>
+  }) {
+    if (!snapshot || busyAction) return
+    setBusyAction('restart')
+    setError(null)
+    try {
+      const latest = await api.getChapter(chapter.id)
+      const next = await api.restartChapterProduction(snapshot.production.id, {
+        expected_production_revision: snapshot.production.revision,
+        expected_chapter_revision: latest.revision,
+        expected_chapter_content_sha256: await sha256Text(latest.content),
+      })
+      const recovery = (request.recoveryCopies?.length ?? 0) > 1
+        ? request.recoveryCopies!.map((copy) => `【${copy.label}】\n${copy.text}`).join('\n\n')
+        : request.authorText
+      if (recovery) setRecoveryText(recovery)
+      restartOutlineRef.current = { revision: latest.revision, outline: outlineDraftRef.current }
+      onChapterChanged(latest)
+      setSnapshot(next)
+      setPending(null)
+      setActiveJob(null)
+      setNotice('已按最新正文开启新一轮；旧轮次和候选仍保留，作者编辑可从下方恢复。')
+    } catch (caught) {
+      setError(productionError(caught))
+    } finally {
+      setBusyAction(null)
+    }
   }
 
   async function cancelJob() {
@@ -909,6 +935,16 @@ export function ChapterProductionDialog({
 
           {error ? <p className="chapter-production-dialog-error" role="alert">{error}</p> : null}
           {notice ? <p className="chapter-production-dialog-notice" role="status">{notice}</p> : null}
+          {hasConflict && candidates.length === 0 ? (
+            <section className="chapter-production-conflict" role="alert">
+              <strong>本轮生产基于旧正文，需要重新检查。</strong>
+              <p>当前正文已更新。可保留已有章纲和创作意图，基于最新正文开启新一轮。</p>
+              <button type="button" disabled={Boolean(busyAction)}
+                onClick={() => { void recoverConflict({ authorText: '' }) }}>
+                刷新正文并重新检查
+              </button>
+            </section>
+          ) : null}
 
           {loading ? (
             <div className="chapter-production-dialog-loading" role="status">正在恢复本章的章纲、候选和任务进度…</div>
@@ -942,8 +978,9 @@ export function ChapterProductionDialog({
               onMergeCandidates={(request) => withProductionError(() => mergeCandidates(request))}
               onReview={(request) => withProductionError(() => prepareReview(request))}
               onAdopt={(request) => withProductionError(() => adoptCandidate(request))}
+              onPreviewBoundOutline={(candidateId) => withProductionError(() => previewBoundOutline(candidateId))}
               onReject={(request) => withProductionError(() => rejectCandidate(request))}
-              onRefreshConflict={(request) => withProductionError(() => recoverConflict({ authorText: request.authorText }))}
+              onRefreshConflict={(request) => withProductionError(() => recoverConflict(request))}
             />
           ) : null}
 

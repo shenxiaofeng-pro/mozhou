@@ -1,0 +1,121 @@
+.chapter-production-workbench .chapter-production-merge {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.8rem;
+}
+
+.chapter-production-workbench .chapter-production-merge > button {
+  justify-self: end;
+}
+
+.chapter-production-workbench .chapter-production-fragments {
+  display: grid;
+  gap: 0.65rem;
+  margin: 0.8rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chapter-production-workbench .chapter-production-fragments li {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--sage);
+  padding: 0.7rem;
+  background: var(--paper);
+}
+
+.chapter-production-workbench .chapter-production-fragments li p {
+  max-height: 8rem;
+  overflow: auto;
+  margin: 0.5rem 0;
+  white-space: pre-wrap;
+}
+
+.chapter-production-workbench .chapter-production-fragments li button {
+  margin-right: 0.4rem;
+}
+
+.chapter-production-workbench .chapter-production-merge label {
+  display: grid;
+  gap: 0.4rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.chapter-production-workbench .chapter-production-merge textarea {
+  min-height: 7rem;
+  max-height: 20rem;
+  resize: vertical;
+  background: var(--paper);
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  border-top: 1px solid var(--line);
+  padding-top: 0.8rem;
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin: 0.8rem 0;
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption dl > div {
+  border: 1px solid var(--line);
+  padding: 0.65rem;
+  background: var(--paper);
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption dt {
+  color: var(--sage);
+  font-size: 0.75rem;
+  font-weight: 800;
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption dd {
+  margin: 0.35rem 0 0;
+  font-size: 0.85rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption label {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption dd label {
+  display: grid;
+  margin-top: 0.75rem;
+  color: var(--ink-soft);
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption dd textarea {
+  width: 100%;
+  min-height: 5.5rem;
+  resize: vertical;
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption dd small {
+  color: var(--ink-soft);
+}
+
+@media (max-width: 900px) {
+  .chapter-production-workbench .chapter-production-outline-adoption {
+    grid-row: auto;
+  }
+
+  .chapter-production-workbench .chapter-production-outline-adoption dl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .chapter-production-workbench .chapter-production-merge > button {
+    justify-self: stretch;
+  }
+}

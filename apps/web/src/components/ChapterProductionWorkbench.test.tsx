@@ -80,6 +80,65 @@ const defaultProps = {
 afterEach(() => cleanup())
 
 describe('ChapterProductionWorkbench', () => {
+  it.each(['dirty', 'revision', 'version_id', 'content_hash'])('blocks fragment assembly when a source is %s', async (change) => {
+    const onMergeCandidates = vi.fn()
+    const { rerender } = render(<ChapterProductionWorkbench {...defaultProps} onMergeCandidates={onMergeCandidates} />)
+    for (const candidate of candidates.slice(0, 2)) {
+      const card = screen.getByRole('article', { name: `${candidate.label}候选` })
+      const select = within(card).getByRole('button', { name: /正在对照|对照这份候选/ })
+      await userEvent.click(select)
+      const editor = screen.getByRole('textbox', { name: `编辑${candidate.label}候选副本` }) as HTMLTextAreaElement
+      editor.focus(); editor.setSelectionRange(0, 2); fireEvent.select(editor)
+      await userEvent.click(screen.getByRole('button', { name: '把当前选区加入拼接' }))
+    }
+    if (change === 'dirty') {
+      fireEvent.change(screen.getByRole('textbox', { name: '编辑暗线揭示版候选副本' }), {
+        target: { value: `${candidates[1].text}作者新增的改动` },
+      })
+      expect(screen.getByRole('button', { name: '把当前选区加入拼接' })).toBeDisabled()
+    } else {
+      const changed = change === 'revision' ? { revision: 3 }
+        : change === 'version_id' ? { versionId: 'different-version' } : { contentSha256: 'd'.repeat(64) }
+      rerender(<ChapterProductionWorkbench {...defaultProps} onMergeCandidates={onMergeCandidates}
+        candidates={[{ ...candidates[0], ...changed }, ...candidates.slice(1)]} />)
+    }
+    expect(screen.getByRole('alert')).toHaveTextContent('拼接来源有未保存修改或版本变化')
+    const merge = screen.getByRole('button', { name: '生成片段拼接候选' })
+    expect(merge).toBeDisabled()
+    await userEvent.click(merge)
+    expect(onMergeCandidates).not.toHaveBeenCalled()
+  })
+
+  it('does not add a blank selected fragment', async () => {
+    const onMergeCandidates = vi.fn()
+    render(<ChapterProductionWorkbench {...defaultProps} onMergeCandidates={onMergeCandidates}
+      candidates={[{ ...candidates[0], text: '  有效正文' }, ...candidates.slice(1)]} />)
+    const editor = screen.getByRole('textbox', { name: '编辑正面交锋版候选副本' }) as HTMLTextAreaElement
+    editor.focus(); editor.setSelectionRange(0, 2); fireEvent.select(editor)
+    const add = screen.getByRole('button', { name: '把当前选区加入拼接' })
+    expect(add).toBeDisabled()
+    await userEvent.click(add)
+    expect(within(screen.getByRole('list', { name: '待拼接片段' })).queryAllByRole('listitem')).toHaveLength(0)
+    expect(screen.getByRole('button', { name: '生成片段拼接候选' })).toBeDisabled()
+    expect(onMergeCandidates).not.toHaveBeenCalled()
+  })
+
+  it('preserves every edited candidate when restarting a stale production', async () => {
+    const onRefreshConflict = vi.fn()
+    render(<ChapterProductionWorkbench {...defaultProps} onRefreshConflict={onRefreshConflict}
+      conflict={{ latestChapterRevision: 8, message: '正文更新' }} />)
+    fireEvent.change(screen.getByRole('textbox', { name: '编辑正面交锋版候选副本' }), { target: { value: '第一份作者改稿' } })
+    await userEvent.click(within(screen.getByRole('article', { name: '暗线揭示版候选' })).getByRole('button', { name: '对照这份候选' }))
+    fireEvent.change(screen.getByRole('textbox', { name: '编辑暗线揭示版候选副本' }), { target: { value: '第二份作者改稿' } })
+    await userEvent.click(screen.getByRole('button', { name: '刷新正文并重新检查' }))
+    expect(onRefreshConflict).toHaveBeenCalledWith(expect.objectContaining({
+      recoveryCopies: [
+        { label: candidates[0].label, text: '第一份作者改稿' },
+        { label: candidates[1].label, text: '第二份作者改稿' },
+      ],
+    }))
+  })
+
   it('preserves typing after a save snapshot even when the server returns a new candidate revision', async () => {
     let finishSave!: () => void
     const onCandidateSave = vi.fn(() => new Promise<void>((resolve) => { finishSave = resolve }))
@@ -151,6 +210,7 @@ describe('ChapterProductionWorkbench', () => {
     const onLockChange = vi.fn()
     const onUndo = vi.fn()
     const onMergeCandidates = vi.fn()
+    const onCandidateSave = vi.fn().mockResolvedValue(undefined)
     render(
       <ChapterProductionWorkbench
         {...defaultProps}
@@ -158,6 +218,7 @@ describe('ChapterProductionWorkbench', () => {
         onLockChange={onLockChange}
         onUndo={onUndo}
         onMergeCandidates={onMergeCandidates}
+        onCandidateSave={onCandidateSave}
       />,
     )
 
@@ -192,12 +253,26 @@ describe('ChapterProductionWorkbench', () => {
     await user.click(screen.getByRole('button', { name: '撤销上一步候选修改' }))
     expect(onUndo).toHaveBeenCalledWith(expect.objectContaining({ candidateId: 'candidate-a' }))
 
-    await user.click(screen.getByRole('checkbox', { name: '选择正面交锋版参与合并' }))
-    await user.click(screen.getByRole('checkbox', { name: '选择暗线揭示版参与合并' }))
-    await user.click(screen.getByRole('button', { name: '合并所选候选' }))
+    await user.click(screen.getByRole('button', { name: '保存候选修改' }))
+    expect(onCandidateSave).toHaveBeenCalledOnce()
+
+    editor.focus()
+    editor.setSelectionRange(0, 2)
+    fireEvent.select(editor)
+    await user.click(screen.getByRole('button', { name: '把当前选区加入拼接' }))
+    await user.click(within(screen.getByRole('article', { name: '暗线揭示版候选' })).getByRole('button', { name: '对照这份候选' }))
+    const secondEditor = screen.getByRole('textbox', { name: '编辑暗线揭示版候选副本' }) as HTMLTextAreaElement
+    secondEditor.focus()
+    secondEditor.setSelectionRange(0, 5)
+    fireEvent.select(secondEditor)
+    await user.click(screen.getByRole('button', { name: '把当前选区加入拼接' }))
+    expect(screen.getByRole('textbox', { name: '片段拼接结果预览' })).toHaveValue('雨声\n\n仓门刚落锁')
+    await user.click(screen.getByRole('button', { name: '生成片段拼接候选' }))
     expect(onMergeCandidates).toHaveBeenCalledWith(expect.objectContaining({
-      candidateIds: ['candidate-a', 'candidate-b'],
-      baseCandidateId: 'candidate-a',
+      fragments: [
+        expect.objectContaining({ candidateId: 'candidate-a', selection: { start: 0, end: 2, selectedText: '雨声' } }),
+        expect.objectContaining({ candidateId: 'candidate-b', selection: { start: 0, end: 5, selectedText: '仓门刚落锁' } }),
+      ],
     }))
     expect(screen.getByDisplayValue(defaultProps.officialText)).toHaveValue(defaultProps.officialText)
   })
