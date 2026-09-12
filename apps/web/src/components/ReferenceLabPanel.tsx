@@ -2,6 +2,7 @@ import type {
   BlueprintDimensionState,
   BlueprintEntityKind,
   BlueprintRelationshipState,
+  CraftPatternAssetSummary,
   OriginalityReport,
   ReferenceApplicationLifecycleState,
   ReferenceFilePreview,
@@ -23,6 +24,8 @@ interface ReferenceLabPanelProps {
   workspace: WorkspaceSummary
   onWorkspaceChanged: (workspace: Workspace | WorkspaceSummary) => void
   onOpenTaskCenter?: () => void
+  onOpenWritingPatternRecipe?: (assetIds: string[]) => void
+  onAssetsChanged?: (assets: CraftPatternAssetSummary[]) => void
 }
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024
@@ -53,7 +56,7 @@ function formatWan(value: number) {
   return value % 10_000 === 0 ? `${value / 10_000} 万` : value.toLocaleString('zh-CN')
 }
 
-export function ReferenceLabPanel({ workspace, onWorkspaceChanged, onOpenTaskCenter }: ReferenceLabPanelProps) {
+export function ReferenceLabPanel({ workspace, onWorkspaceChanged, onOpenTaskCenter, onOpenWritingPatternRecipe, onAssetsChanged }: ReferenceLabPanelProps) {
   const [file, setFile] = useState<File | null>(null)
   const [title, setTitle] = useState('')
   const [rightsBasis, setRightsBasis] = useState<ReferenceRightsBasis>('self_owned')
@@ -234,6 +237,8 @@ export function ReferenceLabPanel({ workspace, onWorkspaceChanged, onOpenTaskCen
         workspace={workspace}
         onWorkspaceChanged={onWorkspaceChanged}
         onOpenTaskCenter={onOpenTaskCenter}
+        onOpenWritingPatternRecipe={onOpenWritingPatternRecipe}
+        onAssetsChanged={onAssetsChanged}
       />
 
       {workspace.reference_pattern_cards.length > 0 ? (

@@ -22,6 +22,7 @@ import type {
 import { useEffect, useMemo, useState } from 'react'
 
 import { ApiError, api } from '../api'
+import { useUnsavedChangesGuard, type NavigationGuard } from '../useUnsavedChangesGuard'
 import { CraftPatternAssetCard } from './CraftPatternAssetCard'
 import { craftDimensionLabels } from './craftPatternLabels'
 import { PatternAdaptationWorkbench } from './PatternAdaptationWorkbench'
@@ -31,7 +32,12 @@ interface WritingPatternRecipePageProps {
   onBack: () => void
   onOpenTopicDecision?: () => void
   onWorkspaceChanged?: (workspace: WorkspaceSummary) => void
+  onOpenReferenceLibrary?: () => void
+  initialAssetIds?: string[]
+  onNavigationGuardChanged?: (guard: NavigationGuard | null) => void
 }
+
+const noInitialAssetIds: string[] = []
 
 interface RecipeVersionBase {
   recipeId: string
@@ -225,11 +231,18 @@ function RecipeEntryEditor({
   )
 }
 
-export function WritingPatternRecipePage({
+export function WritingPatternRecipePage(props: WritingPatternRecipePageProps) {
+  return <ProjectWritingPatternRecipePage key={props.workspace.project.id} {...props} />
+}
+
+function ProjectWritingPatternRecipePage({
   workspace,
   onBack,
   onOpenTopicDecision = () => undefined,
   onWorkspaceChanged,
+  onOpenReferenceLibrary,
+  initialAssetIds = noInitialAssetIds,
+  onNavigationGuardChanged,
 }: WritingPatternRecipePageProps) {
   const [assets, setAssets] = useState<CraftPatternAssetSummary[] | null>(null)
   const [assetDetails, setAssetDetails] = useState<Record<string, CraftPatternAsset>>({})
@@ -252,10 +265,27 @@ export function WritingPatternRecipePage({
   const [libraryBusy, setLibraryBusy] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [showAllAssets, setShowAllAssets] = useState(false)
+  const [savedDraft, setSavedDraft] = useState(() => JSON.stringify({
+    name: `${workspace.project.title}·写作配方`, description: '', entries: [], conflictDecisions: [],
+  }))
+  const draftSnapshot = JSON.stringify({ name, description, entries, conflictDecisions })
+  const guardNavigation = useUnsavedChangesGuard({
+    dirty: draftSnapshot !== savedDraft,
+    busy: busy !== null || libraryBusy !== null,
+    label: '写作配方',
+    onNavigationGuardChanged,
+  })
+  function navigate(action: () => void) {
+    void guardNavigation().then((allowed) => { if (allowed) action() })
+  }
 
   const topic = workspace.topic_decision
   const topicIsConfirmed = topic?.status === 'confirmed' && topic.confirmed_revision === topic.revision
   const activeAssets = useMemo(() => (assets ?? []).filter((asset) => asset.lifecycle_state === 'active'), [assets])
+  const initialIds = useMemo(() => new Set(initialAssetIds), [initialAssetIds])
+  const preferredAssets = activeAssets.filter((asset) => initialIds.has(asset.id))
+  const displayedAssets = !showAllAssets && preferredAssets.length > 0 ? preferredAssets : activeAssets
   const entriesValid = entries.length > 0 && entries.every(entryIsValid) && name.trim().length > 0
 
   useEffect(() => {
@@ -446,6 +476,7 @@ export function WritingPatternRecipePage({
         ? `配方第 ${saved.version} 版已保存，旧版本保持不变。`
         : `配方第 ${saved.version} 版已保存，全局库可以复用。`)
       setBaseVersion(baseVersion ? { ...baseVersion, latestVersion: saved.version } : null)
+      setSavedDraft(draftSnapshot)
       await refreshRecipes()
     } catch (caught) {
       reportFailure(caught, '无法保存写作配方', true)
@@ -481,8 +512,9 @@ export function WritingPatternRecipePage({
     }
   }
 
-  function editAsNewVersion(version: WritingPatternRecipeVersion) {
+  async function editAsNewVersion(version: WritingPatternRecipeVersion) {
     if (!selectedSeries) return
+    if (!await guardNavigation()) return
     const latestVersion = Math.max(...selectedSeries.versions.map((item) => item.version))
     setBaseVersion({ recipeId: selectedSeries.id, latestVersion })
     setName(version.name)
@@ -616,7 +648,7 @@ export function WritingPatternRecipePage({
     <main className="recipe-workbench">
       <header className="recipe-workbench-bar">
         <div><span aria-hidden="true">谱</span><div><small>WRITING PATTERN SCORE</small><strong>写作配方</strong></div></div>
-        <button type="button" onClick={onBack}>返回正文</button>
+        <div>{onOpenReferenceLibrary ? <button type="button" onClick={() => navigate(onOpenReferenceLibrary)}>拆书库</button> : null}<button type="button" onClick={() => navigate(onBack)}>返回正文</button></div>
       </header>
       <section className="recipe-workbench-hero">
         <div>
@@ -636,20 +668,25 @@ export function WritingPatternRecipePage({
         <section className="recipe-topic-gate" role="alert">
           <h2>先确认当前选题</h2>
           <p>配方必须绑定一版由作者确认的选题，避免旧方向进入后续规划。</p>
-          <button type="button" onClick={onOpenTopicDecision}>去确认选题</button>
+          <button type="button" onClick={() => navigate(onOpenTopicDecision)}>去确认选题</button>
         </section>
       ) : null}
       {error ? <p className="agent-error recipe-page-message" role="alert">{error}</p> : null}
       {notice ? <p className="recipe-page-notice" role="status">{notice}</p> : null}
+      {assets !== null && initialIds.size > 0 ? <section className="recipe-page-notice" aria-label="拆书素材预选">
+        <p>已从拆书库带入 {preferredAssets.length} 个当前作品可用素材。预选不等于采用：仍须展开详情、选择具体技法并完成确认。</p>
+        {initialIds.size > preferredAssets.length ? <p>已忽略 {initialIds.size - preferredAssets.length} 个不属于当前作品、已归档或已删除的素材。</p> : null}
+        {preferredAssets.length > 0 ? <button type="button" onClick={() => setShowAllAssets((current) => !current)}>{showAllAssets ? '只看本次预选素材' : '查看全部可用素材'}</button> : null}
+      </section> : null}
 
       <div className="recipe-workbench-layout">
         <section className="recipe-source-browser" aria-labelledby="recipe-source-heading">
           <header><div><small>01 / INSPECT</small><h2 id="recipe-source-heading">查看已保存技法</h2></div><span>{activeAssets.length} 个可用版本</span></header>
           <p>摘要不能直接加入。展开详情、核对抽象证据后，再选择具体技法。</p>
           {assets === null ? <p role="status">正在读取写作模式素材…</p> : null}
-          {assets?.length === 0 ? <p className="recipe-empty">当前作品还没有模式素材，请先去拆书库完成阶段拆解或装入已有素材。</p> : null}
+          {assets !== null && activeAssets.length === 0 ? <div className="recipe-empty"><p>当前作品还没有可用模式素材，请先去拆书库完成阶段拆解或装入已有素材。</p>{onOpenReferenceLibrary ? <button type="button" onClick={() => navigate(onOpenReferenceLibrary)}>前往拆书库</button> : null}</div> : null}
           <div className="recipe-source-list">
-            {activeAssets.map((asset) => (
+            {displayedAssets.map((asset) => (
               <CraftPatternAssetCard
                 key={asset.id}
                 asset={asset}

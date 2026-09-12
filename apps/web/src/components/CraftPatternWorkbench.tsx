@@ -17,6 +17,8 @@ interface CraftPatternWorkbenchProps {
   workspace: WorkspaceSummary
   onWorkspaceChanged: (workspace: Workspace | WorkspaceSummary) => void
   onOpenTaskCenter?: () => void
+  onOpenWritingPatternRecipe?: (assetIds: string[]) => void
+  onAssetsChanged?: (assets: CraftPatternAssetSummary[]) => void
 }
 
 type CraftOperation = 'analysis' | 'fusion'
@@ -66,6 +68,8 @@ export function CraftPatternWorkbench({
   workspace,
   onWorkspaceChanged,
   onOpenTaskCenter,
+  onOpenWritingPatternRecipe,
+  onAssetsChanged,
 }: CraftPatternWorkbenchProps) {
   const [assets, setAssets] = useState<CraftPatternAssetSummary[] | null>(null)
   const [assetDetails, setAssetDetails] = useState<Record<string, CraftPatternAsset>>({})
@@ -87,6 +91,10 @@ export function CraftPatternWorkbench({
   const projectId = workspace.project.id
   const activeJobId = activeJob?.id
   const activeJobState = activeJob?.state
+
+  useEffect(() => {
+    if (assets !== null) onAssetsChanged?.(assets)
+  }, [assets, onAssetsChanged])
 
   useEffect(() => {
     let active = true
@@ -436,6 +444,12 @@ export function CraftPatternWorkbench({
                 onLifecycleChange={(state) => { void updateLifecycle(asset, state) }}
                 onOpenSourceAsset={(assetId) => { void openSourceAsset(assetId) }}
                 sourceAssetTitles={assetTitles}
+                installAction={onOpenWritingPatternRecipe ? {
+                  label: `用《${asset.title}》编配方`,
+                  busy: false,
+                  disabled: asset.lifecycle_state !== 'active',
+                  onClick: () => onOpenWritingPatternRecipe([asset.id]),
+                } : undefined}
               />
             ))}
           </div>
@@ -457,6 +471,12 @@ export function CraftPatternWorkbench({
         </div>
         <span>只产出配方素材，不直接写入作品</span>
       </header>
+
+      {onOpenWritingPatternRecipe ? <div className="craft-task-actions">
+        <button type="button" onClick={() => onOpenWritingPatternRecipe([])}>前往写作配方</button>
+        {selectedFusionAssets.length > 0 ? <button type="button" onClick={() => onOpenWritingPatternRecipe(selectedFusionAssets.filter((asset) => asset.lifecycle_state === 'active').map((asset) => asset.id))}>将已选 {selectedFusionAssets.length} 个素材带入配方</button> : null}
+        <p>只带入抽象素材供核对；具体技法、原创迁移和启用模式仍需作者确认。</p>
+      </div> : null}
 
       <nav className="craft-asset-route" aria-label="长篇拆解资产路径">
         <a href="#craft-source-works"><b>01</b><span>来源作品</span><small>选一本或其中阶段</small></a>

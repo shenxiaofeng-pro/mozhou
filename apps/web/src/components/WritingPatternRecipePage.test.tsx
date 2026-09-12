@@ -349,6 +349,61 @@ describe('WritingPatternRecipePage', () => {
     expect(await screen.findByText('配方第 1 版已保存，全局库可以复用。')).toBeInTheDocument()
   })
 
+  it('carries multiple assets for inspection without automatically selecting techniques or activating a profile', async () => {
+    const user = userEvent.setup()
+    const secondSummary = { ...assetSummary, id: 'second-asset', title: '另一作品·延迟兑现', source_work_ids: ['work-2'] }
+    vi.mocked(api.listReferenceCraftAssets).mockResolvedValue([assetSummary, secondSummary])
+    vi.mocked(api.getReferenceCraftAsset).mockImplementation(async (id) => id === assetId ? assetDetail : {
+      ...assetDetail, ...secondSummary,
+      craft_items: assetDetail.craft_items.map((item) => ({ ...item, name: '延迟兑现' })),
+    })
+    render(<WritingPatternRecipePage workspace={workspace} onBack={vi.fn()} initialAssetIds={[assetId, secondSummary.id]} />)
+    expect(await screen.findByLabelText('拆书素材预选')).toHaveTextContent('2 个当前作品可用素材')
+    expect(api.getReferenceCraftAsset).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '编译配方预览' })).toBeDisabled()
+    for (const title of [assetSummary.title, secondSummary.title]) {
+      const card = screen.getByRole('heading', { name: title }).closest('article')!
+      await user.click(within(card).getByText('查看技法与来源证据'))
+      await user.click(await within(card).findByRole('button', { name: '加入配方' }))
+    }
+    await user.click(screen.getByRole('button', { name: '编译配方预览' }))
+    expect(api.previewWritingPatternRecipe).toHaveBeenCalledWith(projectId, expect.objectContaining({
+      entries: [expect.objectContaining({ asset_version_id: assetId }), expect.objectContaining({ asset_version_id: secondSummary.id })],
+    }))
+    expect(api.reuseWritingPatternRecipe).not.toHaveBeenCalled()
+  })
+
+  it('ignores unavailable preselection and guards the reverse library link from losing a draft', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api.listReferenceCraftAssets).mockResolvedValue([{ ...assetSummary, lifecycle_state: 'archived' }])
+    const onOpenReferenceLibrary = vi.fn()
+    render(<WritingPatternRecipePage workspace={workspace} onBack={vi.fn()} onOpenReferenceLibrary={onOpenReferenceLibrary} initialAssetIds={[assetId, 'other-project-or-deleted']} />)
+    expect(await screen.findByLabelText('拆书素材预选')).toHaveTextContent('已忽略 2 个')
+    expect(api.getReferenceCraftAsset).not.toHaveBeenCalled()
+    await user.type(screen.getByLabelText('这份配方要解决什么'), '希望保留慢热的情绪推进')
+    await user.click(screen.getByRole('button', { name: '前往拆书库' }))
+    await user.click(await screen.findByRole('button', { name: '继续编辑' }))
+    expect(onOpenReferenceLibrary).not.toHaveBeenCalled()
+    expect(screen.getByLabelText('这份配方要解决什么')).toHaveValue('希望保留慢热的情绪推进')
+    await user.click(screen.getByRole('button', { name: '前往拆书库' }))
+    await user.click(await screen.findByRole('button', { name: '丢弃并离开' }))
+    expect(onOpenReferenceLibrary).toHaveBeenCalledTimes(1)
+  })
+
+  it('allows leaving after a successful save without treating persisted technique choices as unsaved', async () => {
+    const user = userEvent.setup()
+    const onBack = vi.fn()
+    render(<WritingPatternRecipePage workspace={workspace} onBack={onBack} />)
+    await user.click(await screen.findByText('查看技法与来源证据'))
+    await user.click(await screen.findByRole('button', { name: '加入配方' }))
+    await user.click(screen.getByRole('button', { name: '编译配方预览' }))
+    await user.click(await screen.findByRole('button', { name: '保存为全局配方' }))
+    await screen.findByText(/配方第 1 版已保存/)
+    await user.click(screen.getByRole('button', { name: '返回正文' }))
+    expect(onBack).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  })
+
   it('requires every compiler conflict to be resolved and recompiled before saving', async () => {
     const user = userEvent.setup()
     const secondItem = {

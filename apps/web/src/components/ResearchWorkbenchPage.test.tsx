@@ -1,5 +1,5 @@
-import type { Job, Project, ResearchPreview, ResearchSession } from '@mozhou/contracts'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import type { Job, JobDetail, Project, ResearchPreview, ResearchSession, ResearchWorkspace } from '@mozhou/contracts'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '../api'
@@ -27,7 +27,7 @@ const session: ResearchSession = {
 }
 
 describe('ResearchWorkbenchPage', () => {
-  afterEach(() => { cleanup(); vi.restoreAllMocks() })
+  afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks() })
 
   it('previews a frozen local source set before creating an isolated research task', async () => {
     vi.spyOn(api, 'listSourceDocuments').mockResolvedValue([])
@@ -74,5 +74,97 @@ describe('ResearchWorkbenchPage', () => {
       '例：云泽灵脉枯竭会怎样改变宗门资源与修炼代价？',
     )
     expect(screen.getByText('全局参考资料')).toBeInTheDocument()
+  })
+
+  it.each(['succeeded', 'failed', 'cancelled', 'interrupted'] as const)('refreshes %s terminal status and stops polling', async (state) => {
+    const running = { ...session, state: 'running' as const, job_id: 'research-job' }
+    const terminal = { ...running, state: state === 'succeeded' ? 'ready' as const : state === 'cancelled' ? 'cancelled' as const : 'failed' as const }
+    vi.spyOn(api, 'listSourceDocuments').mockResolvedValue([])
+    const history = vi.spyOn(api, 'listResearchSessions').mockResolvedValueOnce([running]).mockResolvedValue([terminal])
+    const getSession = vi.spyOn(api, 'getResearchSession').mockResolvedValueOnce({ session: running, sources: [], findings: [] }).mockResolvedValue({ session: terminal, sources: [], findings: [] })
+    const getJob = vi.spyOn(api, 'getJob').mockResolvedValue({ id: 'research-job', state, error_message: state === 'succeeded' ? null : '任务未完成' } as JobDetail)
+    const onOpenTaskCenter = vi.fn()
+    render(<ResearchWorkbenchPage project={project} onBack={vi.fn()} onSourceCardsChanged={vi.fn()} onOpenTaskCenter={onOpenTaskCenter} />)
+    await screen.findByRole('button', { name: /纸价研究/ })
+    vi.useFakeTimers()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /纸价研究/ }))
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(getSession).toHaveBeenCalledTimes(2)
+    expect(history).toHaveBeenCalledTimes(2)
+    const calls = getJob.mock.calls.length
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(getJob).toHaveBeenCalledTimes(calls)
+    expect(within(screen.getByRole('button', { name: /纸价研究/ })).getByText(state === 'succeeded' ? /已完成/ : state === 'cancelled' ? /已取消/ : /未完成/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '任务中心' }))
+    expect(onOpenTaskCenter).toHaveBeenCalledTimes(1)
+  })
+
+  it('pauses polling on network failure and resumes only after an explicit refresh', async () => {
+    const running = { ...session, state: 'running' as const, job_id: 'research-job' }
+    vi.spyOn(api, 'listSourceDocuments').mockResolvedValue([])
+    vi.spyOn(api, 'listResearchSessions').mockResolvedValue([running])
+    vi.spyOn(api, 'getResearchSession').mockResolvedValue({ session: running, sources: [], findings: [] })
+    const getJob = vi.spyOn(api, 'getJob').mockRejectedValue(new Error('网络中断'))
+    render(<ResearchWorkbenchPage project={project} onBack={vi.fn()} onSourceCardsChanged={vi.fn()} />)
+    await screen.findByRole('button', { name: /纸价研究/ })
+    vi.useFakeTimers()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /纸价研究/ })) })
+    expect(screen.getByRole('alert')).toHaveTextContent('状态读取已暂停')
+    expect(within(screen.getByRole('region', { name: '当前研究结果' })).getByText(/状态待刷新/)).toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(getJob).toHaveBeenCalledTimes(1)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '刷新研究状态' })) })
+    expect(getJob).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['switch', 'unmount'] as const)('ignores a late terminal poll after %s', async (action) => {
+    const running = { ...session, state: 'running' as const, job_id: 'research-job' }
+    const other = { ...session, id: 'other-session', title: '另一份研究' }
+    vi.spyOn(api, 'listSourceDocuments').mockResolvedValue([])
+    vi.spyOn(api, 'listResearchSessions').mockResolvedValue([running, other])
+    const getSession = vi.spyOn(api, 'getResearchSession').mockImplementation(async (id) => ({ session: id === running.id ? running : other, sources: [], findings: [] }))
+    let finish!: (job: JobDetail) => void
+    vi.spyOn(api, 'getJob').mockReturnValue(new Promise((resolve) => { finish = resolve }))
+    const view = render(<ResearchWorkbenchPage project={project} onBack={vi.fn()} onSourceCardsChanged={vi.fn()} />)
+    await screen.findByRole('button', { name: /纸价研究/ })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /纸价研究/ })) })
+    if (action === 'switch') {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /另一份研究/ })) })
+    } else view.unmount()
+    await act(async () => { finish({ id: 'research-job', state: 'failed', error_message: '过期错误' } as JobDetail) })
+    expect(getSession).toHaveBeenCalledTimes(action === 'switch' ? 2 : 1)
+    expect(screen.queryByText('过期错误')).not.toBeInTheDocument()
+    if (action === 'switch') expect(within(screen.getByRole('region', { name: '当前研究结果' })).getByRole('heading', { name: '另一份研究' })).toBeInTheDocument()
+  })
+
+  it('ignores an older session response after another session is opened', async () => {
+    const other = { ...session, id: 'other-session', title: '另一份研究' }
+    vi.spyOn(api, 'listSourceDocuments').mockResolvedValue([])
+    vi.spyOn(api, 'listResearchSessions').mockResolvedValue([session, other])
+    let finish!: (result: ResearchWorkspace) => void
+    vi.spyOn(api, 'getResearchSession').mockReturnValueOnce(new Promise((resolve) => { finish = resolve })).mockResolvedValue({ session: other, sources: [], findings: [] })
+    render(<ResearchWorkbenchPage project={project} onBack={vi.fn()} onSourceCardsChanged={vi.fn()} />)
+    await screen.findByRole('button', { name: /纸价研究/ })
+    fireEvent.click(screen.getByRole('button', { name: /纸价研究/ }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /另一份研究/ })) })
+    await act(async () => { finish({ session, sources: [], findings: [] }) })
+    expect(within(screen.getByRole('region', { name: '当前研究结果' })).getByRole('heading', { name: '另一份研究' })).toBeInTheDocument()
+  })
+
+  it('retains a known terminal state even if detail and history refresh fail', async () => {
+    const running = { ...session, state: 'running' as const, job_id: 'research-job' }
+    vi.spyOn(api, 'listSourceDocuments').mockResolvedValue([])
+    vi.spyOn(api, 'listResearchSessions').mockResolvedValueOnce([running]).mockRejectedValue(new Error('档案暂不可读'))
+    vi.spyOn(api, 'getResearchSession').mockResolvedValueOnce({ session: running, sources: [], findings: [] }).mockRejectedValue(new Error('详情暂不可读'))
+    const getJob = vi.spyOn(api, 'getJob').mockResolvedValue({ id: 'research-job', state: 'cancelled' } as JobDetail)
+    render(<ResearchWorkbenchPage project={project} onBack={vi.fn()} onSourceCardsChanged={vi.fn()} />)
+    await screen.findByRole('button', { name: /纸价研究/ })
+    vi.useFakeTimers()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /纸价研究/ })) })
+    expect(within(screen.getByRole('region', { name: '当前研究结果' })).getByText(/已取消/)).toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(getJob).toHaveBeenCalledTimes(1)
   })
 })

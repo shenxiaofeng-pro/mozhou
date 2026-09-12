@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, api } from '../api'
 import { CraftPatternWorkbench } from './CraftPatternWorkbench'
+import { ReferenceLibraryPage } from './ReferenceLibraryPage'
 
 const projectId = '05f14cb8-d0ed-4489-bc20-31c44c1efbba'
 const segmentAId = '7e4dbbc5-af7d-40a5-a8ee-69322bc8b667'
@@ -255,6 +256,26 @@ afterEach(() => {
 })
 
 describe('CraftPatternWorkbench', () => {
+  it('reports real asset progress and carries selected multi-book assets into recipe inspection', async () => {
+    const user = userEvent.setup()
+    const fusion = asset('fusion-result', '多书技法融合', workA.id, { asset_type: 'fusion_material' })
+    vi.mocked(api.listReferenceCraftAssets).mockResolvedValue([assetA, assetB, fusion])
+    const openRecipe = vi.fn()
+    render(<ReferenceLibraryPage workspace={workspace([workA, workB])} onWorkspaceChanged={vi.fn()} onBack={vi.fn()} onOpenTaskCenter={vi.fn()} onOpenGlobalLibrary={vi.fn()} onOpenWritingPatternRecipe={openRecipe} />)
+    await screen.findByRole('button', { name: `用《${assetA.title}》编配方` })
+    const rail = screen.getByRole('complementary', { name: '拆书应用流程' })
+    for (const label of ['阶段卡', '单书演变', '多书融合']) {
+      await waitFor(() => expect(within(rail).getByText(label).closest('li')).toHaveAttribute('data-complete', 'true'))
+    }
+    expect(screen.queryByText(/素材进入写作需等待/)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: `用《${fusion.title}》编配方` }))
+    expect(openRecipe).toHaveBeenLastCalledWith([fusion.id])
+    await user.click(screen.getByLabelText(`选择《${assetA.title}》用于多书融合`))
+    await user.click(screen.getByLabelText(`选择《${assetB.title}》用于多书融合`))
+    await user.click(screen.getByRole('button', { name: '将已选 2 个素材带入配方' }))
+    expect(openRecipe).toHaveBeenLastCalledWith([assetA.id, assetB.id])
+  })
+
   it('keeps completed assets when their response arrives after the job state update', async () => {
     const runningJob: Job = {
       ...completedJob('analysis'),

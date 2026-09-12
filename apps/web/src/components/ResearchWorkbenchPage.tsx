@@ -1,17 +1,25 @@
 import type { Project, ResearchFinding, ResearchInput, ResearchPreview, ResearchSession, ResearchWorkspace, SourceDocument } from '@mozhou/contracts'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { api } from '../api'
 import { isRebirthGenre } from '../genre'
 
-interface Props { project: Project; onBack: () => void; onSourceCardsChanged: () => void }
+interface Props { project: Project; onBack: () => void; onSourceCardsChanged: () => void; onOpenTaskCenter?: () => void }
 
 const categories = {
   historical_event: '历史事件', local_system: '地方制度 / 地理', industry_rule: '行业规则',
   price_technology: '价格 / 技术条件', controversy: '争议点',
 } as const
 
-export function ResearchWorkbenchPage({ project, onBack, onSourceCardsChanged }: Props) {
+const sessionStateLabels: Record<ResearchSession['state'], string> = {
+  queued: '等待执行', running: '研究中', ready: '已完成', failed: '未完成', cancelled: '已取消',
+}
+
+export function ResearchWorkbenchPage(props: Props) {
+  return <ProjectResearchWorkbench key={props.project.id} {...props} />
+}
+
+function ProjectResearchWorkbench({ project, onBack, onSourceCardsChanged, onOpenTaskCenter }: Props) {
   const rebirthStory = isRebirthGenre(project.genre)
   const [documents, setDocuments] = useState<SourceDocument[]>([])
   const [sessions, setSessions] = useState<ResearchSession[]>([])
@@ -20,6 +28,8 @@ export function ResearchWorkbenchPage({ project, onBack, onSourceCardsChanged }:
   const [confirmed, setConfirmed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [pollingPaused, setPollingPaused] = useState(false)
+  const requestSequence = useRef(0)
   const [form, setForm] = useState<ResearchInput>({
     title: '新资料研究', question: '', era_start: project.rebirth_year, era_end: project.rebirth_year,
     region: project.rebirth_location, material_type: rebirthStory ? '地方志 / 行业资料' : '世界设定 / 神话资料', mode: 'local',
@@ -28,25 +38,49 @@ export function ResearchWorkbenchPage({ project, onBack, onSourceCardsChanged }:
   const selectedChars = useMemo(() => documents.filter((item) => form.source_document_ids.includes(item.id)).reduce((sum, item) => sum + item.total_characters, 0) + form.pasted_text.length, [documents, form.pasted_text, form.source_document_ids])
 
   useEffect(() => {
+    let stopped = false
     void Promise.all([api.listSourceDocuments(), api.listResearchSessions(project.id)])
-      .then(([nextDocuments, nextSessions]) => { setDocuments(nextDocuments); setSessions(nextSessions) })
-      .catch((caught: unknown) => setError(caught instanceof Error ? caught.message : '无法读取研究台'))
+      .then(([nextDocuments, nextSessions]) => { if (!stopped) { setDocuments(nextDocuments); setSessions(nextSessions) } })
+      .catch((caught: unknown) => { if (!stopped) setError(caught instanceof Error ? caught.message : '无法读取研究台') })
+    return () => { stopped = true; requestSequence.current += 1 }
   }, [project.id])
 
   useEffect(() => {
-    if (!active?.session.job_id || !['queued', 'running'].includes(active.session.state)) return
-    const timer = window.setInterval(() => {
-      void api.getJob(active.session.job_id!).then(async (job) => {
-        if (job.state === 'succeeded') {
-          const workspace = await api.getResearchSession(active.session.id)
-          setActive(workspace); setSessions(await api.listResearchSessions(project.id))
-        } else if (['failed', 'cancelled', 'interrupted'].includes(job.state)) {
-          setError(job.error_message ?? '研究任务未完成，可在任务中心重试')
+    if (!active?.session.job_id || pollingPaused || !['queued', 'running'].includes(active.session.state)) return
+    const sessionId = active.session.id
+    const jobId = active.session.job_id
+    const requestId = requestSequence.current
+    let stopped = false
+    let timer: number | undefined
+    const current = () => !stopped && requestId === requestSequence.current
+    async function poll() {
+      try {
+        const job = await api.getJob(jobId)
+        if (!current()) return
+        if (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(job.state)) {
+          const state: ResearchSession['state'] = job.state === 'succeeded' ? 'ready' : job.state === 'cancelled' ? 'cancelled' : 'failed'
+          const [detail, history] = await Promise.allSettled([
+            api.getResearchSession(sessionId), api.listResearchSessions(project.id),
+          ])
+          if (!current()) return
+          setActive((previous) => previous?.session.id === sessionId
+            ? detail.status === 'fulfilled' ? detail.value : { ...previous, session: { ...previous.session, state } }
+            : previous)
+          setSessions((previous) => history.status === 'fulfilled' ? history.value : previous.map((item) => item.id === sessionId ? { ...item, state } : item))
+          if (job.state !== 'succeeded') setError(job.error_message ?? (job.state === 'interrupted' ? '研究任务已中断，可在任务中心重试' : '研究任务未完成，可在任务中心重试'))
+          else if (detail.status === 'rejected' || history.status === 'rejected') setError('研究已完成，但详情刷新失败，请重新打开档案或查看任务中心。')
+          return
         }
-      }).catch(() => undefined)
-    }, 800)
-    return () => window.clearInterval(timer)
-  }, [active?.session.id, active?.session.job_id, active?.session.state, project.id])
+        timer = window.setTimeout(() => { void poll() }, 800)
+      } catch (caught) {
+        if (!current()) return
+        setPollingPaused(true)
+        setError(caught instanceof Error ? `${caught.message}；状态读取已暂停，请刷新或查看任务中心。` : '状态读取已暂停，请刷新或查看任务中心。')
+      }
+    }
+    void poll()
+    return () => { stopped = true; if (timer !== undefined) window.clearTimeout(timer) }
+  }, [active?.session.id, active?.session.job_id, active?.session.state, pollingPaused, project.id])
 
   function toggleDocument(id: string) {
     setPreview(null); setConfirmed(false)
@@ -62,36 +96,46 @@ export function ResearchWorkbenchPage({ project, onBack, onSourceCardsChanged }:
 
   async function submit() {
     if (!preview) return
+    const requestId = ++requestSequence.current
+    setActive(null); setPollingPaused(false)
     setBusy(true); setError(null)
     try {
       const result = await api.submitResearch(project.id, { ...form, expected_source_set_sha256: preview.source_set_sha256, confirm_external_processing: form.mode === 'local' || confirmed, ...(preview.estimated_cost_microusd === null ? {} : { max_estimated_cost_microusd: preview.estimated_cost_microusd }) })
+      if (requestId !== requestSequence.current) return
       setActive({ session: result.session, sources: preview.sources, findings: [] })
       setSessions((current) => [result.session, ...current.filter((item) => item.id !== result.session.id)])
-    } catch (caught) { setError(caught instanceof Error ? caught.message : '研究任务提交失败') }
-    finally { setBusy(false) }
+    } catch (caught) { if (requestId === requestSequence.current) setError(caught instanceof Error ? caught.message : '研究任务提交失败') }
+    finally { if (requestId === requestSequence.current) setBusy(false) }
   }
 
   async function openSession(session: ResearchSession) {
+    const requestId = ++requestSequence.current
+    setActive(null); setPollingPaused(false)
     setBusy(true); setError(null)
-    try { setActive(await api.getResearchSession(session.id)) }
-    catch (caught) { setError(caught instanceof Error ? caught.message : '研究会话读取失败') }
-    finally { setBusy(false) }
+    try {
+      const result = await api.getResearchSession(session.id)
+      if (requestId === requestSequence.current) setActive(result)
+    }
+    catch (caught) { if (requestId === requestSequence.current) setError(caught instanceof Error ? caught.message : '研究会话读取失败') }
+    finally { if (requestId === requestSequence.current) setBusy(false) }
   }
 
   async function review(finding: ResearchFinding, action: 'approve' | 'reject') {
+    const requestId = requestSequence.current
     setBusy(true); setError(null)
     try {
       const updated = await api.reviewResearchFinding(finding.id, action, finding.revision)
+      if (requestId !== requestSequence.current) return
       setActive((current) => current ? { ...current, findings: current.findings.map((item) => item.id === updated.id ? updated : item) } : current)
       if (action === 'approve') onSourceCardsChanged()
-    } catch (caught) { setError(caught instanceof Error ? caught.message : '候选审核失败') }
-    finally { setBusy(false) }
+    } catch (caught) { if (requestId === requestSequence.current) setError(caught instanceof Error ? caught.message : '候选审核失败') }
+    finally { if (requestId === requestSequence.current) setBusy(false) }
   }
 
   return <main className="research-page">
-    <header className="research-bar"><div><small>RESEARCH AGENT</small><h1>资料研究台</h1><p>《{project.title}》 · 只有逐条批准的证据卡才进入 AI 上下文</p></div><button type="button" onClick={onBack}>返回写作</button></header>
+    <header className="research-bar"><div><small>RESEARCH AGENT</small><h1>资料研究台</h1><p>《{project.title}》 · 只有逐条批准的证据卡才进入 AI 上下文</p></div><div>{onOpenTaskCenter ? <button type="button" onClick={onOpenTaskCenter}>任务中心</button> : null}<button type="button" onClick={onBack}>返回写作</button></div></header>
     <div className="research-layout">
-      <aside className="research-history"><h2>研究档案</h2>{sessions.length ? sessions.map((session) => <button type="button" key={session.id} data-active={active?.session.id === session.id} onClick={() => { void openSession(session) }}><strong>{session.title}</strong><span>{session.state} · {session.finding_count} 条</span></button>) : <p>尚无研究任务</p>}</aside>
+      <aside className="research-history"><h2>研究档案</h2>{sessions.length ? sessions.map((session) => <button type="button" key={session.id} data-active={active?.session.id === session.id} onClick={() => { void openSession(session) }}><strong>{session.title}</strong><span>{sessionStateLabels[session.state]} · {session.finding_count} 条</span></button>) : <p>尚无研究任务</p>}</aside>
       <section className="research-stage">
         <div className="research-form"><header><small>新研究</small><h2>先冻结来源，再提取结论</h2></header>
           <div className="research-fields">
@@ -109,7 +153,8 @@ export function ResearchWorkbenchPage({ project, onBack, onSourceCardsChanged }:
           {!preview ? <button type="button" className="research-primary" disabled={busy || !form.question.trim() || selectedChars === 0} onClick={() => { void inspect() }}>预览范围与费用</button> : <div className="research-preview"><strong>{preview.content_scope}</strong><span>指纹 {preview.source_set_sha256.slice(0, 12)} · {preview.profile_name}</span>{form.mode === 'ai' ? <label><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />确认向当前模型线路发送上述原文，预估上限 {preview.estimated_cost_microusd === null ? '未知' : `US$ ${(preview.estimated_cost_microusd / 1_000_000).toFixed(4)}`}</label> : null}<button type="button" className="research-primary" disabled={busy || (form.mode === 'ai' && !confirmed)} onClick={() => { void submit() }}>创建可恢复研究任务</button></div>}
         </div>
         {error ? <p className="agent-error" role="alert">{error}</p> : null}
-        {active ? <section className="research-results"><header><div><small>{active.session.mode.toUpperCase()} · {active.session.state}</small><h2>{active.session.title}</h2></div><p>{active.findings.length} 条可回链候选 · 已丢弃 {active.session.invalid_ai_findings} 条无效 AI 引用</p></header><div className="research-cards">{active.findings.map((finding) => <article key={finding.id} data-state={finding.state}><header><span>{categories[finding.category]}</span><small>{finding.origin === 'ai' ? 'AI 归纳' : '本地提取'} · {finding.confidence}</small></header><h3>{finding.title}</h3><p>{finding.summary}</p><blockquote>{finding.evidence_excerpt}</blockquote><footer><span>{finding.source_label} · 字符 {finding.start_char}–{finding.end_char}{finding.page_number_start ? ` · 第 ${finding.page_number_start}${finding.page_number_end !== finding.page_number_start ? `–${finding.page_number_end}` : ''} 页` : ''} · {finding.evidence_sha256.slice(0, 10)}</span>{finding.conflict_count > 1 ? <em>同组 {finding.conflict_count} 种说法，未自动裁决</em> : null}{finding.state === 'candidate' ? <div><button disabled={busy} type="button" onClick={() => { void review(finding, 'reject') }}>排除</button><button disabled={busy} type="button" onClick={() => { void review(finding, 'approve') }}>批准进入现实资料卡</button></div> : <strong>{finding.state === 'approved' ? '已批准入库' : '已排除'}</strong>}</footer></article>)}</div></section> : null}
+        {pollingPaused && active ? <button type="button" onClick={() => { void openSession(active.session) }}>刷新研究状态</button> : null}
+        {active ? <section className="research-results" aria-label="当前研究结果"><header><div><small>{active.session.mode === 'local' ? '本地规则' : 'AI 归纳'} · {pollingPaused ? '状态待刷新' : sessionStateLabels[active.session.state]}</small><h2>{active.session.title}</h2></div><p>{active.findings.length} 条可回链候选 · 已丢弃 {active.session.invalid_ai_findings} 条无效 AI 引用</p></header><div className="research-cards">{active.findings.map((finding) => <article key={finding.id} data-state={finding.state}><header><span>{categories[finding.category]}</span><small>{finding.origin === 'ai' ? 'AI 归纳' : '本地提取'} · {finding.confidence}</small></header><h3>{finding.title}</h3><p>{finding.summary}</p><blockquote>{finding.evidence_excerpt}</blockquote><footer><span>{finding.source_label} · 字符 {finding.start_char}–{finding.end_char}{finding.page_number_start ? ` · 第 ${finding.page_number_start}${finding.page_number_end !== finding.page_number_start ? `–${finding.page_number_end}` : ''} 页` : ''} · {finding.evidence_sha256.slice(0, 10)}</span>{finding.conflict_count > 1 ? <em>同组 {finding.conflict_count} 种说法，未自动裁决</em> : null}{finding.state === 'candidate' ? <div><button disabled={busy} type="button" onClick={() => { void review(finding, 'reject') }}>排除</button><button disabled={busy} type="button" onClick={() => { void review(finding, 'approve') }}>批准进入现实资料卡</button></div> : <strong>{finding.state === 'approved' ? '已批准入库' : '已排除'}</strong>}</footer></article>)}</div></section> : null}
       </section>
     </div>
   </main>

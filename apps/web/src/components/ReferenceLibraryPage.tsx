@@ -1,4 +1,5 @@
-import type { Workspace, WorkspaceSummary } from '@mozhou/contracts'
+import type { CraftPatternAssetSummary, Workspace, WorkspaceSummary } from '@mozhou/contracts'
+import { useState } from 'react'
 
 import { genreLabels } from '../genre'
 import { ReferenceLabPanel } from './ReferenceLabPanel'
@@ -9,15 +10,23 @@ interface ReferenceLibraryPageProps {
   onBack: () => void
   onOpenTaskCenter: () => void
   onOpenGlobalLibrary: () => void
+  onOpenWritingPatternRecipe?: (assetIds: string[]) => void
 }
 
-export function ReferenceLibraryPage({
+export function ReferenceLibraryPage(props: ReferenceLibraryPageProps) {
+  return <ProjectReferenceLibraryPage key={props.workspace.project.id} {...props} />
+}
+
+function ProjectReferenceLibraryPage({
   workspace,
   onWorkspaceChanged,
   onBack,
   onOpenTaskCenter,
   onOpenGlobalLibrary,
+  onOpenWritingPatternRecipe,
 }: ReferenceLibraryPageProps) {
+  const [assets, setAssets] = useState<CraftPatternAssetSummary[]>([])
+  const availableAssets = assets.filter((asset) => asset.lifecycle_state === 'active')
   const segmentCount = workspace.reference_works.reduce(
     (total, work) => total + work.segments.length,
     0,
@@ -61,23 +70,25 @@ export function ReferenceLibraryPage({
             <li data-complete={workspace.reference_works.length > 0}>
               <span>来源作品</span><small>安全导入与约 50 万字切段</small>
             </li>
-            <li data-complete={false}>
+            <li data-complete={availableAssets.some((asset) => asset.asset_type === 'stage')}>
               <span>阶段卡</span><small>先看长篇每一阶段怎样运转</small>
             </li>
-            <li data-complete={false}>
+            <li data-complete={availableAssets.some((asset) => asset.asset_type === 'book_evolution')}>
               <span>单书演变</span><small>按顺序归纳钩子与兑现变化</small>
             </li>
-            <li data-complete={false}>
+            <li data-complete={availableAssets.some((asset) => asset.asset_type === 'fusion_material')}>
               <span>多书融合</span><small>只使用已保存的抽象素材</small>
             </li>
           </ol>
-          <blockquote>“参考”提供功能规律，不提供可以照搬的桥段；素材进入写作需等待下一阶段。</blockquote>
+          <blockquote>“参考”提供功能规律，不提供可以照搬的桥段。已保存素材可带入写作配方，经技法核对、原创迁移与作者确认后用于当前作品。</blockquote>
         </aside>
         <div className="reference-library-content">
           <ReferenceLabPanel
             workspace={workspace}
             onWorkspaceChanged={onWorkspaceChanged}
             onOpenTaskCenter={onOpenTaskCenter}
+            onOpenWritingPatternRecipe={onOpenWritingPatternRecipe}
+            onAssetsChanged={setAssets}
           />
         </div>
       </div>
