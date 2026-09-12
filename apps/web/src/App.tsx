@@ -136,6 +136,7 @@ export function App() {
   const [activeStage, setActiveStage] = useState<AuthorWorkflowStage>(initialRoute.stage ?? 'plan')
   const [routeChapterId, setRouteChapterId] = useState<string | null>(initialRoute.chapterId)
   const [isTaskCenterOpen, setIsTaskCenterOpen] = useState(false)
+  const [recipeEntry, setRecipeEntry] = useState<{ projectId: string; assetIds: string[] } | null>(null)
   const [chapterProductionRequest, setChapterProductionRequest] = useState<{
     chapterId: string | null
     requestId: number
@@ -143,6 +144,8 @@ export function App() {
   const [isGlobalLibraryOpen, setIsGlobalLibraryOpen] = useState(false)
   const lastSuggestedActionRef = useRef<string | null | undefined>(undefined)
   const navigationGuardRef = useRef<(() => Promise<boolean>) | null>(null)
+  const navigationGenerationRef = useRef(0)
+  const authorInputRevisionRef = useRef(0)
   const workspaceRef = useRef<WorkspaceSummary | null>(workspace)
   const workspaceRouteRef = useRef<WorkspaceRoute>({
     projectId: null,
@@ -153,6 +156,53 @@ export function App() {
 
   const handleNavigationGuardChanged = useCallback((guard: (() => Promise<boolean>) | null) => {
     navigationGuardRef.current = guard
+  }, [])
+
+  useEffect(() => {
+    const observedValues = new WeakMap<HTMLElement, string | null>()
+    const noteInput = (event: Event) => {
+      const target = event.target
+      if (!(target instanceof HTMLElement)) return
+      const value = target instanceof HTMLInputElement ? JSON.stringify([target.value, target.checked])
+        : target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement ? target.value
+          : target.textContent
+      // Text controls can emit a second `change` on blur when the confirmation takes focus.
+      if (observedValues.get(target) === value) return
+      observedValues.set(target, value)
+      authorInputRevisionRef.current += 1
+    }
+    document.addEventListener('input', noteInput, true)
+    document.addEventListener('change', noteInput, true)
+    return () => {
+      document.removeEventListener('input', noteInput, true)
+      document.removeEventListener('change', noteInput, true)
+    }
+  }, [])
+
+  const canCommitNavigation = useCallback(async (generation: number) => {
+    while (generation === navigationGenerationRef.current) {
+      const inputRevision = authorInputRevisionRef.current
+      try {
+        if (navigationGuardRef.current && !await navigationGuardRef.current()) return false
+      } catch {
+        return false
+      }
+      if (generation !== navigationGenerationRef.current) return false
+      // Autosave may finish an older draft while the author is still typing.
+      if (inputRevision === authorInputRevisionRef.current) return true
+    }
+    return false
+  }, [])
+
+  const isCurrentWorkspaceRequest = useCallback((projectId: string, generation: number) => (
+    generation === navigationGenerationRef.current && workspaceRef.current?.project.id === projectId
+  ), [])
+
+  const beginShelfDestination = useCallback((destination: 'create' | 'global-library') => {
+    navigationGenerationRef.current += 1
+    setOpeningProjectId(null)
+    if (destination === 'create') setIsCreatingProject(true)
+    else setIsGlobalLibraryOpen(true)
   }, [])
 
   useEffect(() => {
@@ -227,6 +277,8 @@ export function App() {
       mode?: 'push' | 'replace'
     } = {},
   ) => {
+    navigationGenerationRef.current += 1
+    setOpeningProjectId(null)
     const stage = options.stage ?? activeStage
     const chapterId = options.chapterId === undefined ? routeChapterId : options.chapterId
     setActiveView(view)
@@ -241,6 +293,7 @@ export function App() {
   }, [activeStage, routeChapterId, workspace?.project.id])
 
   const restoreRequestedChapterRoute = useCallback((previousChapterId: string) => {
+    navigationGenerationRef.current += 1
     const currentWorkspace = workspaceRef.current
     if (!currentWorkspace) return
     const currentRoute = readWorkspaceRoute()
@@ -256,50 +309,45 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    let requestVersion = 0
-
     async function restoreFromHistory() {
-      const version = ++requestVersion
+      const generation = ++navigationGenerationRef.current
+      setOpeningProjectId(null)
       const route = readWorkspaceRoute()
       const previousRoute = workspaceRouteRef.current
-      const guard = navigationGuardRef.current
-      let canLeave = true
-      if (guard) {
-        try {
-          canLeave = await guard()
-        } catch {
-          canLeave = false
-        }
-      }
-      if (version !== requestVersion) return
-      if (!canLeave) {
-        writeWorkspaceRoute(previousRoute, 'replace')
-        return
-      }
-
-      setIsGlobalLibraryOpen(false)
-      setIsTaskCenterOpen(false)
-      if (!route.projectId) {
-        clearActiveProjectId()
-        setWorkspace(null)
-        setInitialChapter(null)
-        setRouteChapterId(null)
-        setActiveView('writing')
-        setActiveStage('plan')
-        return
-      }
-
       const currentWorkspace = workspaceRef.current
-      if (route.projectId === currentWorkspace?.project.id) {
-        setActiveView(route.view ?? startingView(currentWorkspace))
-        setActiveStage(route.stage ?? startingStage(currentWorkspace))
-        setRouteChapterId(route.chapterId ?? suggestedChapterId(currentWorkspace))
-        return
-      }
-
       try {
-        const loaded = await loadProjectForWriting(route.projectId, route.chapterId)
-        if (version !== requestVersion) return
+        const loaded = route.projectId && route.projectId !== currentWorkspace?.project.id
+          ? await loadProjectForWriting(route.projectId, route.chapterId)
+          : null
+        if (generation !== navigationGenerationRef.current) return
+        // Read first; confirm against the current author input immediately before commit.
+        const canLeave = await canCommitNavigation(generation)
+        if (generation !== navigationGenerationRef.current) return
+        if (!canLeave) {
+          writeWorkspaceRoute(previousRoute, 'replace')
+          return
+        }
+
+        setIsGlobalLibraryOpen(false)
+        setIsTaskCenterOpen(false)
+        if (!route.projectId) {
+          clearActiveProjectId()
+          setWorkspace(null)
+          setInitialChapter(null)
+          setRouteChapterId(null)
+          setActiveView('writing')
+          setActiveStage('plan')
+          return
+        }
+
+        if (!loaded && currentWorkspace) {
+          setActiveView(route.view ?? startingView(currentWorkspace))
+          setActiveStage(route.stage ?? startingStage(currentWorkspace))
+          setRouteChapterId(route.chapterId ?? suggestedChapterId(currentWorkspace))
+          return
+        }
+
+        if (!loaded) return
         saveActiveProjectId(route.projectId)
         setWorkspace(loaded.workspace)
         setInitialChapter(loaded.initialChapter)
@@ -309,7 +357,7 @@ export function App() {
         setLoadError(null)
         lastSuggestedActionRef.current = authorActionKey(loaded.workspace)
       } catch (error) {
-        if (version !== requestVersion) return
+        if (generation !== navigationGenerationRef.current) return
         writeWorkspaceRoute(previousRoute, 'replace')
         setLoadError(error instanceof Error ? error.message : '无法恢复链接中的作品')
       }
@@ -317,10 +365,10 @@ export function App() {
 
     window.addEventListener('popstate', restoreFromHistory)
     return () => {
-      requestVersion += 1
+      navigationGenerationRef.current += 1
       window.removeEventListener('popstate', restoreFromHistory)
     }
-  }, [])
+  }, [canCommitNavigation])
 
   const followAuthorRecommendation = useCallback((nextWorkspace: WorkspaceSummary) => {
     const action = nextWorkspace.author_next_action
@@ -342,6 +390,8 @@ export function App() {
   }, [routeChapterId])
 
   const handleCreated = useCallback((created: Workspace) => {
+    navigationGenerationRef.current += 1
+    setOpeningProjectId(null)
     const summary = summarizeWorkspace(created)
     const view = startingView(summary)
     const stage = startingStage(summary)
@@ -374,10 +424,12 @@ export function App() {
   }, [])
 
   const handleOpenProject = useCallback(async (projectId: string) => {
+    const generation = ++navigationGenerationRef.current
     setOpeningProjectId(projectId)
     setLoadError(null)
     try {
       const loaded = await loadProjectForWriting(projectId)
+      if (!await canCommitNavigation(generation)) return
       saveActiveProjectId(projectId)
       setWorkspace(loaded.workspace)
       setInitialChapter(loaded.initialChapter)
@@ -397,13 +449,16 @@ export function App() {
       setIsTaskCenterOpen(false)
       setChapterProductionRequest(null)
     } catch (error) {
+      if (generation !== navigationGenerationRef.current) return
       setLoadError(error instanceof Error ? error.message : '无法打开作品')
     } finally {
-      setOpeningProjectId(null)
+      if (generation === navigationGenerationRef.current) setOpeningProjectId(null)
     }
-  }, [])
+  }, [canCommitNavigation])
 
   const handleChapterChanged = useCallback((saved: Chapter) => {
+    if (workspaceRef.current?.project.id !== saved.project_id) return
+    const generation = navigationGenerationRef.current
     const summary = summarizeChapter(saved)
     const previous = workspace?.chapters.find((chapter) => chapter.id === saved.id)
     const shouldRefreshAuthorRoute = previous !== undefined && (
@@ -411,7 +466,7 @@ export function App() {
       || previous.has_content !== summary.has_content
     )
     setInitialChapter((current) => current?.id === saved.id ? saved : current)
-    setWorkspace((current) => current ? {
+    setWorkspace((current) => current?.project.id === saved.project_id ? {
       ...current,
       project: { ...current.project, updated_at: saved.updated_at },
       chapters: current.chapters.some((chapter) => chapter.id === saved.id)
@@ -426,13 +481,16 @@ export function App() {
     })
     if (shouldRefreshAuthorRoute) {
       void api.getProjectSummary(saved.project_id).then((refreshed) => {
+        if (!isCurrentWorkspaceRequest(saved.project_id, generation)) return
         setWorkspace(refreshed)
         followAuthorRecommendation(refreshed)
       }).catch(() => undefined)
     }
-  }, [followAuthorRecommendation, workspace?.chapters])
+  }, [followAuthorRecommendation, isCurrentWorkspaceRequest, workspace?.chapters])
 
   const handleClose = useCallback(() => {
+    navigationGenerationRef.current += 1
+    setOpeningProjectId(null)
     clearActiveProjectId()
     setWorkspace(null)
     setInitialChapter(null)
@@ -447,6 +505,7 @@ export function App() {
   }, [])
 
   const handleWorkspaceChanged = useCallback((updated: Workspace | WorkspaceSummary) => {
+    if (workspaceRef.current?.project.id !== updated.project.id) return
     if (!isFullWorkspace(updated)) {
       setWorkspace(updated)
       followAuthorRecommendation(updated)
@@ -466,20 +525,24 @@ export function App() {
   const refreshAuthorRoute = useCallback(async () => {
     const projectId = workspaceRef.current?.project.id
     if (!projectId) throw new Error('当前作品已关闭，无法刷新下一步。')
+    const generation = navigationGenerationRef.current
     const refreshed = await api.getProjectSummary(projectId)
+    if (!isCurrentWorkspaceRequest(projectId, generation)) return
     setWorkspace(refreshed)
     followAuthorRecommendation(refreshed)
-  }, [followAuthorRecommendation])
+  }, [followAuthorRecommendation, isCurrentWorkspaceRequest])
 
   const handleProjectAssetsChanged = useCallback((projectId: string) => {
     void api.listProjects().then(setProjects).catch(() => undefined)
-    if (workspace?.project.id === projectId) {
+    const generation = navigationGenerationRef.current
+    if (workspaceRef.current?.project.id === projectId) {
       void api.getProjectSummary(projectId).then((refreshed) => {
+        if (!isCurrentWorkspaceRequest(projectId, generation)) return
         setWorkspace(refreshed)
         followAuthorRecommendation(refreshed)
       }).catch(() => undefined)
     }
-  }, [followAuthorRecommendation, workspace?.project.id])
+  }, [followAuthorRecommendation, isCurrentWorkspaceRequest])
 
   if (isLoading) {
     return (
@@ -496,7 +559,7 @@ export function App() {
         <GlobalReferenceLibraryPage
           projects={projects}
           activeProjectId={workspace?.project.id}
-          onBack={() => setIsGlobalLibraryOpen(false)}
+          onBack={() => { navigationGenerationRef.current += 1; setIsGlobalLibraryOpen(false) }}
           onProjectAssetsChanged={handleProjectAssetsChanged}
         />
       </Suspense>
@@ -511,8 +574,8 @@ export function App() {
           openingProjectId={openingProjectId}
           error={loadError}
           onOpen={(projectId) => { void handleOpenProject(projectId) }}
-          onCreate={() => setIsCreatingProject(true)}
-          onOpenGlobalLibrary={() => setIsGlobalLibraryOpen(true)}
+          onCreate={() => beginShelfDestination('create')}
+          onOpenGlobalLibrary={() => beginShelfDestination('global-library')}
           onProjectAdded={handleProjectAdded}
           initialNotice={libraryNotice}
         />
@@ -524,7 +587,7 @@ export function App() {
         <CreateProjectForm
           onCreated={handleCreated}
           onImported={handleProjectAdded}
-          onCancel={projects.length > 0 ? () => setIsCreatingProject(false) : undefined}
+          onCancel={projects.length > 0 ? () => { navigationGenerationRef.current += 1; setIsCreatingProject(false) } : undefined}
         />
       </>
     )
@@ -546,7 +609,11 @@ export function App() {
     ? (
       <Suspense fallback={<main className="loading-shell" aria-live="polite"><p>正在展开写作配方…</p></main>}>
         <WritingPatternRecipePage
+          key={`recipe:${workspace.project.id}`}
           workspace={workspace}
+          initialAssetIds={recipeEntry?.projectId === workspace.project.id ? recipeEntry.assetIds : undefined}
+          onNavigationGuardChanged={handleNavigationGuardChanged}
+          onOpenReferenceLibrary={() => navigateWorkspace('reference-library')}
           onBack={() => navigateWorkspace('writing')}
           onOpenTopicDecision={() => navigateWorkspace('topic-decision', { stage: 'topic' })}
           onWorkspaceChanged={handleWorkspaceChanged}
@@ -556,26 +623,35 @@ export function App() {
     ? (
       <Suspense fallback={<WorkspacePageFallback label="正在展开拆书库…" />}>
         <ReferenceLibraryPage
+          key={`references:${workspace.project.id}`}
           workspace={workspace}
           onWorkspaceChanged={handleWorkspaceChanged}
           onBack={() => navigateWorkspace('writing')}
           onOpenTaskCenter={() => setIsTaskCenterOpen(true)}
-          onOpenGlobalLibrary={() => setIsGlobalLibraryOpen(true)}
+          onOpenGlobalLibrary={() => beginShelfDestination('global-library')}
+          onOpenWritingPatternRecipe={(assetIds) => {
+            setRecipeEntry({ projectId: workspace.project.id, assetIds })
+            navigateWorkspace('writing-patterns')
+          }}
         />
       </Suspense>
     ) : activeView === 'research' ? (
       <Suspense fallback={<WorkspacePageFallback label="正在展开资料研究台…" />}>
         <ResearchWorkbenchPage
+          key={`research:${workspace.project.id}`}
           project={workspace.project}
           onBack={() => navigateWorkspace('writing')}
           onSourceCardsChanged={() => handleProjectAssetsChanged(workspace.project.id)}
+          onOpenTaskCenter={() => setIsTaskCenterOpen(true)}
         />
       </Suspense>
     ) : activeView === 'comic-drama' ? (
       <Suspense fallback={<WorkspacePageFallback label="正在展开 AI 漫剧工作台…" />}>
         <ComicDramaWorkbenchPage
+          key={`comic:${workspace.project.id}`}
           project={workspace.project}
           chapters={workspace.chapters}
+          onNavigationGuardChanged={handleNavigationGuardChanged}
           onBack={() => navigateWorkspace('writing')}
           onOpenTaskCenter={() => setIsTaskCenterOpen(true)}
         />

@@ -315,6 +315,14 @@ async function openUtilityDestination(name: string): Promise<void> {
   fireEvent.click(await screen.findByRole('button', { name }))
 }
 
+async function openDirectorSupportTools(): Promise<void> {
+  await userEvent.click(screen.getByRole('button', { name: '打开 AI 导演' }))
+  const summary = screen.getByText('辅助检查与设定资料')
+  expect(summary.closest('details')).not.toHaveAttribute('open')
+  await userEvent.click(summary)
+  expect(summary.closest('details')).toHaveAttribute('open')
+}
+
 beforeEach(() => {
   window.history.replaceState({}, '', '/')
   window.localStorage.clear()
@@ -336,6 +344,7 @@ beforeEach(() => {
   vi.spyOn(api, 'listComicProjects').mockResolvedValue([])
   vi.spyOn(api, 'listReferenceCraftAssets').mockResolvedValue([])
   vi.spyOn(api, 'getCurrentChapterProduction').mockRejectedValue(new ApiError('尚无单章生产记录', 404))
+  vi.spyOn(api, 'getChapterProductionRecoverableJob').mockResolvedValue(null)
   vi.spyOn(api, 'createChapterProduction').mockImplementation(async (_projectId, chapterId) => {
     const current = workspace.chapters.find((item) => item.id === chapterId) ?? workspace.chapters[0]
     return productionSnapshot(current)
@@ -465,6 +474,176 @@ describe('App', () => {
     expect(screen.getByLabelText('章节正文')).toHaveValue('这段跨项目前必须保存。')
     expect(window.location.search).toContain(`project=${otherProject.id}`)
     expect(window.location.search).toContain(`chapter=${otherChapter.id}`)
+  })
+
+  it.each(['继续编辑', '丢弃并离开'])('rechecks new author input after a delayed cross-project history load: %s', async (decision) => {
+    const otherProject = { ...workspace.project, id: 'delayed-project-b', title: '迟响应作品 B' }
+    const otherChapter = { ...workspace.chapters[0], id: 'delayed-chapter-b', project_id: otherProject.id }
+    const otherWorkspace = { ...workspace, project: otherProject, chapters: [otherChapter] }
+    let resolveOther!: (value: WorkspaceSummary) => void
+    vi.mocked(api.getProjectSummary).mockImplementation((projectId) => projectId === otherProject.id
+      ? new Promise((resolve) => { resolveOther = resolve })
+      : Promise.resolve(summarizeWorkspace(workspace)))
+    vi.mocked(api.getChapter).mockImplementation(async (chapterId) => chapterId === otherChapter.id ? otherChapter : workspace.chapters[0])
+    window.history.replaceState({}, '', `/?project=${workspace.project.id}&view=comic-drama&stage=book`)
+    const user = userEvent.setup()
+    render(<App />)
+    await waitFor(() => expect(screen.getByLabelText('作者要求')).toBeEnabled())
+
+    window.history.pushState({}, '', `/?project=${otherProject.id}&view=writing&stage=plan`)
+    fireEvent.popState(window)
+    await waitFor(() => expect(resolveOther).toBeTypeOf('function'))
+    await user.type(screen.getByLabelText('作者要求'), '等待打开另一本书时补写的导演判断。')
+    await act(async () => { resolveOther(summarizeWorkspace(otherWorkspace)) })
+
+    expect(await screen.findByRole('alertdialog', { name: '是否放弃未保存的修改？' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: decision }))
+    if (decision === '继续编辑') {
+      expect(screen.getByLabelText('作者要求')).toHaveValue('等待打开另一本书时补写的导演判断。')
+      expect(window.location.search).toContain(`project=${workspace.project.id}`)
+      expect(window.location.search).toContain('view=comic-drama')
+    } else {
+      expect(await screen.findByRole('heading', { name: otherProject.title })).toBeVisible()
+      expect(window.location.search).toContain(`project=${otherProject.id}`)
+    }
+  })
+
+  it('does not let a delayed history response replace a newer in-app navigation', async () => {
+    const otherProject = { ...workspace.project, id: 'superseded-project-b', title: '已取消导航的作品 B' }
+    const otherChapter = { ...workspace.chapters[0], id: 'superseded-chapter-b', project_id: otherProject.id }
+    let resolveOther!: (value: WorkspaceSummary) => void
+    vi.mocked(api.getProjectSummary).mockImplementation((projectId) => projectId === otherProject.id
+      ? new Promise((resolve) => { resolveOther = resolve })
+      : Promise.resolve(summarizeWorkspace(workspace)))
+    vi.mocked(api.getChapter).mockImplementation(async (chapterId) => chapterId === otherChapter.id ? otherChapter : workspace.chapters[0])
+    window.history.replaceState({}, '', `/?project=${workspace.project.id}&view=comic-drama&stage=book`)
+    const user = userEvent.setup()
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('button', { name: '返回写作' })).toBeEnabled())
+    window.history.pushState({}, '', `/?project=${otherProject.id}&view=writing&stage=plan`)
+    fireEvent.popState(window)
+    await waitFor(() => expect(resolveOther).toBeTypeOf('function'))
+    await user.click(screen.getByRole('button', { name: '返回写作' }))
+    expect(await screen.findByLabelText('章节正文')).toBeVisible()
+    await act(async () => {
+      resolveOther(summarizeWorkspace({ ...workspace, project: otherProject, chapters: [otherChapter] }))
+    })
+    expect(screen.getByRole('heading', { name: workspace.project.title })).toBeVisible()
+    expect(screen.queryByRole('heading', { name: otherProject.title })).not.toBeInTheDocument()
+    expect(window.location.search).toContain(`project=${workspace.project.id}`)
+  })
+
+  it('keeps a delayed history load out while a newly started author save is pending', async () => {
+    const otherProject = { ...workspace.project, id: 'busy-project-b', title: '保存中不可切换到 B' }
+    const otherChapter = { ...workspace.chapters[0], id: 'busy-chapter-b', project_id: otherProject.id }
+    let resolveOther!: (value: WorkspaceSummary) => void
+    let rejectSave!: (error: Error) => void
+    vi.mocked(api.getProjectSummary).mockImplementation((projectId) => projectId === otherProject.id
+      ? new Promise((resolve) => { resolveOther = resolve })
+      : Promise.resolve(summarizeWorkspace(workspace)))
+    vi.mocked(api.getChapter).mockImplementation(async (chapterId) => chapterId === otherChapter.id ? otherChapter : workspace.chapters[0])
+    vi.spyOn(api, 'createComicProject').mockImplementation(() => new Promise((_resolve, reject) => { rejectSave = reject }))
+    window.history.replaceState({}, '', `/?project=${workspace.project.id}&view=comic-drama&stage=book`)
+    const user = userEvent.setup()
+    render(<App />)
+    await waitFor(() => expect(screen.getByLabelText('作者要求')).toBeEnabled())
+    window.history.pushState({}, '', `/?project=${otherProject.id}&view=writing&stage=plan`)
+    fireEvent.popState(window)
+    await waitFor(() => expect(resolveOther).toBeTypeOf('function'))
+    await user.type(screen.getByLabelText('作者要求'), '不能在保存途中丢掉的季设定。')
+    await user.click(screen.getByRole('button', { name: '建立漫剧改编季' }))
+    await act(async () => {
+      resolveOther(summarizeWorkspace({ ...workspace, project: otherProject, chapters: [otherChapter] }))
+    })
+    await waitFor(() => expect(window.location.search).toContain(`project=${workspace.project.id}`))
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('作者要求')).toHaveValue('不能在保存途中丢掉的季设定。')
+    await act(async () => { rejectSave(new Error('保存未成功，请重试')) })
+    expect(screen.getByLabelText('作者要求')).toBeEnabled()
+    expect(screen.getByLabelText('作者要求')).toHaveValue('不能在保存途中丢掉的季设定。')
+  })
+
+  it('flushes text typed during the navigation guard before switching projects', async () => {
+    const originalChapter = { ...workspace.chapters[0], content: '已经保存的原稿。' }
+    const sourceWorkspace = { ...workspace, chapters: [originalChapter] }
+    const otherProject = { ...workspace.project, id: 'flush-project-b', title: '最新输入保存后才去 B' }
+    const otherChapter = { ...originalChapter, id: 'flush-chapter-b', project_id: otherProject.id }
+    let resolveFirstSave!: (value: Chapter) => void
+    let resolveLatestSave!: (value: Chapter) => void
+    vi.mocked(api.getProjectSummary).mockImplementation(async (projectId) => summarizeWorkspace(projectId === otherProject.id
+      ? { ...workspace, project: otherProject, chapters: [otherChapter] } : sourceWorkspace))
+    vi.mocked(api.getChapter).mockImplementation(async (chapterId) => chapterId === otherChapter.id ? otherChapter : originalChapter)
+    vi.spyOn(api, 'updateChapter')
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirstSave = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveLatestSave = resolve }))
+    window.history.replaceState({}, '', `/?project=${workspace.project.id}&view=writing&stage=plan`)
+    render(<App />)
+    const editor = await screen.findByLabelText('章节正文')
+    fireEvent.change(editor, { target: { value: '离开时的第一稿。' } })
+    window.history.pushState({}, '', `/?project=${otherProject.id}&view=writing&stage=plan`)
+    fireEvent.popState(window)
+    await waitFor(() => expect(resolveFirstSave).toBeTypeOf('function'))
+    fireEvent.change(editor, { target: { value: '保存等待期间又写下的最新一句。' } })
+    await act(async () => { resolveFirstSave({ ...originalChapter, content: '离开时的第一稿。', revision: 1 }) })
+    await waitFor(() => expect(api.updateChapter).toHaveBeenCalledWith(originalChapter.id, {
+      content: '保存等待期间又写下的最新一句。', expected_revision: 1,
+    }))
+    expect(screen.getByLabelText('章节正文')).toHaveValue('保存等待期间又写下的最新一句。')
+    expect(screen.queryByRole('heading', { name: otherProject.title })).not.toBeInTheDocument()
+    await act(async () => { resolveLatestSave({ ...originalChapter, content: '保存等待期间又写下的最新一句。', revision: 2 }) })
+    expect(await screen.findByRole('heading', { name: otherProject.title })).toBeVisible()
+  })
+
+  it('ignores an older author-route summary after navigating to a dirty comic page', async () => {
+    window.history.replaceState({}, '', `/?project=${workspace.project.id}&view=writing&stage=plan`)
+    let resolveSummary!: (value: WorkspaceSummary) => void
+    const saved = { ...workspace.chapters[0], content: '本次已经保存的正文。', revision: 1 }
+    vi.spyOn(api, 'updateChapter').mockResolvedValue(saved)
+    render(<App />)
+    const editor = await screen.findByLabelText('章节正文')
+    vi.mocked(api.getProjectSummary).mockImplementationOnce(() => new Promise((resolve) => { resolveSummary = resolve }))
+    fireEvent.change(editor, { target: { value: saved.content } })
+    await openUtilityDestination('打开 AI 漫剧改编')
+    await waitFor(() => expect(resolveSummary).toBeTypeOf('function'))
+    await waitFor(() => expect(screen.getByLabelText('作者要求')).toBeEnabled())
+    fireEvent.change(screen.getByLabelText('作者要求'), { target: { value: '留在当前页的新漫剧判断。' } })
+    await act(async () => {
+      resolveSummary(summarizeWorkspace(withAuthorAction({ ...workspace, chapters: [saved] }, {
+        kind: 'generate_chapter_candidate', target_view: 'writing', target_stage: 'candidate',
+      })))
+    })
+    expect(screen.getByLabelText('作者要求')).toHaveValue('留在当前页的新漫剧判断。')
+    expect(window.location.search).toContain('view=comic-drama')
+  })
+
+  it.each(['new-project', 'global-library'])('cancels a pending shelf open when entering %s', async (destination) => {
+    vi.mocked(api.listProjects).mockResolvedValue([workspace.project])
+    vi.spyOn(api, 'listReferenceWorks').mockResolvedValue([])
+    vi.spyOn(api, 'listSourceDocuments').mockResolvedValue([])
+    vi.spyOn(api, 'listGlobalReferenceCraftAssets').mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0 })
+    let resolveProject!: (value: WorkspaceSummary) => void
+    vi.mocked(api.getProjectSummary).mockImplementationOnce(() => new Promise((resolve) => { resolveProject = resolve }))
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('button', { name: `打开《${workspace.project.title}》` }))
+    await waitFor(() => expect(resolveProject).toBeTypeOf('function'))
+    if (destination === 'new-project') {
+      await user.click(screen.getByRole('button', { name: '新建一部作品' }))
+      await user.type(await screen.findByLabelText('作品名'), '不要被旧打开请求覆盖的新选题')
+    } else {
+      await user.click(screen.getByRole('button', { name: '打开全局资料码头' }))
+      expect(await screen.findByRole('heading', { name: '全局资料码头' })).toBeVisible()
+    }
+    await act(async () => { resolveProject(summarizeWorkspace(workspace)) })
+    if (destination === 'new-project') {
+      expect(screen.getByLabelText('作品名')).toHaveValue('不要被旧打开请求覆盖的新选题')
+    } else {
+      expect(screen.getByRole('heading', { name: '全局资料码头' })).toBeVisible()
+      await user.click(screen.getByRole('button', { name: '返回' }))
+      expect(await screen.findByRole('heading', { name: '你的作品，都在这里' })).toBeVisible()
+      expect(screen.getByRole('button', { name: `打开《${workspace.project.title}》` })).toBeEnabled()
+    }
+    expect(screen.queryByLabelText('章节正文')).not.toBeInTheDocument()
   })
 
   it('opens workflow stages at visible, focusable content instead of empty anchors', async () => {
@@ -1328,7 +1507,7 @@ describe('App', () => {
       outline: productionOutline(currentChapter), candidate: oldCandidate, baseRevision: 1,
     }))
     vi.mocked(api.getChapter).mockResolvedValue(currentChapter)
-    vi.mocked(api.createChapterProduction).mockResolvedValue(productionSnapshot(currentChapter))
+    const restart = vi.spyOn(api, 'restartChapterProduction').mockResolvedValue(productionSnapshot(currentChapter))
     const legacyApply = vi.spyOn(api, 'applyGeneration')
     const user = userEvent.setup()
     render(<App />)
@@ -1343,6 +1522,9 @@ describe('App', () => {
     await user.click(screen.getByRole('button', { name: '刷新正文并重新检查' }))
 
     expect(await screen.findByLabelText('旧候选作者编辑恢复副本')).toHaveValue('作者要保留的候选修改。')
+    expect(restart).toHaveBeenCalledWith('chapter-production-1', expect.objectContaining({
+      expected_production_revision: 0, expected_chapter_revision: currentChapter.revision,
+    }))
     expect(legacyApply).not.toHaveBeenCalled()
   })
 
@@ -1714,6 +1896,7 @@ describe('App', () => {
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
+    await openDirectorSupportTools()
     await user.click(screen.getByText('添加原始时间线事件'))
     await user.type(screen.getByLabelText('原始事件标题'), originalEvent.title)
     await user.type(screen.getByLabelText('原始事件摘要'), originalEvent.summary)
@@ -1774,6 +1957,7 @@ describe('App', () => {
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
+    await openDirectorSupportTools()
     expect(await screen.findByRole('heading', { name: '旧版事实回流记录' })).toBeVisible()
     expect(screen.getByText('这批旧版候选尚未处理，当前版本保持只读。')).toBeVisible()
     expect(screen.queryByRole('button', { name: '提取候选事实' })).not.toBeInTheDocument()
@@ -1811,6 +1995,7 @@ describe('App', () => {
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
+    await openDirectorSupportTools()
     expect(await screen.findByText('分歧后待复核')).toBeVisible()
     await user.click(screen.getByRole('button', { name: '仍然有效' }))
 
@@ -1845,6 +2030,7 @@ describe('App', () => {
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
+    await openDirectorSupportTools()
     await user.click(screen.getByText('人物与资源账本'))
     await user.type(screen.getByLabelText('人物或资源名称'), character.name)
     await user.type(screen.getByLabelText('人物或资源定位'), character.role)
@@ -1912,6 +2098,7 @@ describe('App', () => {
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
+    await openDirectorSupportTools()
     await user.click(screen.getByText('新建资料卡'))
     await user.selectOptions(screen.getByLabelText('资料类型'), 'industry')
     await user.selectOptions(screen.getByLabelText('资料可信度'), 'high')
@@ -1958,6 +2145,7 @@ describe('App', () => {
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
+    await openDirectorSupportTools()
     const rhythm = within(screen.getByRole('table', { name: '连续三章节奏分布' }))
     expect(rhythm.getByText('承诺 1')).toBeVisible()
     expect(rhythm.getByText('回报 2')).toBeVisible()
@@ -1998,6 +2186,7 @@ describe('App', () => {
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
+    await openDirectorSupportTools()
     expect(await screen.findByText('主角已经拿到停产名单。')).toBeVisible()
     expect(screen.getByText('承接本章悬念：厂长认出了主角')).toBeVisible()
     expect(screen.getByText('第 1 章节奏记录不完整')).toBeVisible()
