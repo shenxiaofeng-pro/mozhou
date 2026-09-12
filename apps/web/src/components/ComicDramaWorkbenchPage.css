@@ -1,0 +1,92 @@
+.comic-season-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .7rem;
+  padding: .85rem 1.35rem;
+  border-bottom: 1px solid #8d9c99;
+  background: #e5eae5;
+}
+
+.comic-season-switcher label {
+  display: grid;
+  flex: 1 1 18rem;
+  gap: .3rem;
+  max-width: 34rem;
+  min-width: 0;
+  color: #425756;
+  font-size: .8rem;
+  font-weight: 750;
+}
+
+.comic-season-switcher select,
+.comic-season-switcher button {
+  min-width: 0;
+  padding: .55rem .75rem;
+  border: 1px solid #617778;
+  border-radius: 0;
+  color: #193235;
+  background: #fdfbf5;
+  font: inherit;
+  font-size: .8rem;
+}
+
+.comic-season-switcher button:focus-visible,
+.comic-season-switcher select:focus-visible,
+.comic-outline-editor textarea:focus-visible {
+  outline: 3px solid #b26a2d;
+  outline-offset: 2px;
+}
+
+.comic-workbench fieldset.comic-create-grid {
+  min-width: 0;
+  margin: 0;
+  border: 0;
+}
+
+.comic-outline-editor {
+  margin-top: 1.2rem;
+  padding: 1rem;
+  border: 1px solid #8d7787;
+  background: #fffdf8;
+}
+
+.comic-outline-editor fieldset {
+  display: grid;
+  gap: .75rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.comic-outline-editor legend {
+  padding: 0 0 .5rem;
+  font-family: "Songti SC", "STSong", serif;
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.comic-outline-editor p { margin: 0; color: #566866; font-size: .85rem; }
+.comic-outline-editor label { display: grid; gap: .35rem; color: #425756; font-size: .8rem; font-weight: 750; }
+.comic-outline-editor textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 4.6rem;
+  padding: .65rem .7rem;
+  border: 1px solid #8d9c99;
+  border-radius: 0;
+  color: #1b3234;
+  background: #fffefa;
+  font: inherit;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.comic-workbench button:disabled { opacity: .55; cursor: not-allowed; }
+
+@media (max-width: 780px) {
+  .comic-season-switcher { padding-inline: .75rem; }
+  .comic-season-switcher label { flex-basis: 100%; max-width: none; }
+}

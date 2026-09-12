@@ -14,12 +14,27 @@ import type {
 import { useEffect, useMemo, useState } from 'react'
 
 import { api } from '../api'
+import { useUnsavedChangesGuard } from '../useUnsavedChangesGuard'
+import './ComicDramaWorkbenchPage.css'
 
 interface Props {
   project: Project
   chapters: ChapterSummary[]
   onBack: () => void
   onOpenTaskCenter: () => void
+  onNavigationGuardChanged?: (guard: (() => Promise<boolean>) | null) => void
+}
+
+const DEFAULT_DIRECTION = '开场尽快见冲突，保留原作核心情绪'
+const projectStateLabels = { draft: '待规划', planning: '规划中', outlined: '已建立分集', producing: '制作中', completed: '已完成' } as const
+
+// Session-only navigation IDs; no manuscript or author input is persisted here.
+function readSelection(key: string): string | null {
+  try { return window.sessionStorage.getItem(`mozhou:comic-selection:${key}`) } catch { return null }
+}
+
+function rememberSelection(key: string, id: string) {
+  try { window.sessionStorage.setItem(`mozhou:comic-selection:${key}`, id) } catch { /* Navigation remains available without storage. */ }
 }
 
 const approvalLabels = {
@@ -48,19 +63,23 @@ function downloadBlob(blob: Blob, filename: string) {
   URL.revokeObjectURL(url)
 }
 
-export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskCenter }: Props) {
+export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskCenter, onNavigationGuardChanged }: Props) {
   const [projects, setProjects] = useState<ComicProject[]>([])
   const [workspace, setWorkspace] = useState<ComicWorkspace | null>(null)
-  const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null)
+  const [selectedEpisodeIds, setSelectedEpisodeIds] = useState<Record<string, string>>({})
   const [preview, setPreview] = useState<ComicAiPreview | null>(null)
   const [previewKind, setPreviewKind] = useState<'season' | 'episode' | null>(null)
   const [externalConfirmed, setExternalConfirmed] = useState(false)
-  const [authorDirection, setAuthorDirection] = useState('开场尽快见冲突，保留原作核心情绪')
-  const [jobId, setJobId] = useState<string | null>(null)
+  const [authorDirection, setAuthorDirection] = useState(DEFAULT_DIRECTION)
+  const [submittedDirection, setSubmittedDirection] = useState(DEFAULT_DIRECTION)
+  const [seasonJobs, setSeasonJobs] = useState<Record<string, string | null>>({})
+  const jobId = workspace ? seasonJobs[workspace.project.id] ?? null : null
   const [audit, setAudit] = useState<ComicAuditIssue[]>([])
   const [assets, setAssets] = useState<ComicAsset[]>([])
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [outlineDraft, setOutlineDraft] = useState<ComicEpisodeOutlineDraft | null>(null)
+  const [formDirty, setFormDirty] = useState(false)
   const [form, setForm] = useState({
     title: `${project.title}·漫剧第一季`,
     startIndex: 0,
@@ -79,9 +98,14 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
     api.listComicProjects(project.id).then(async (items) => {
       if (!active) return
       setProjects(items)
-      if (items[0]) {
-        const loaded = await api.getComicProject(items[0].id)
-        if (active) setWorkspace(loaded)
+      const selected = items.find((item) => item.id === readSelection(project.id)) ?? items[0]
+      if (selected) {
+        const loaded = await api.getComicProject(selected.id)
+        if (active) {
+          setWorkspace(loaded)
+          const episodeId = readSelection(selected.id)
+          if (episodeId) setSelectedEpisodeIds((current) => ({ ...current, [selected.id]: episodeId }))
+        }
       }
     }).catch((caught: unknown) => {
       if (active) setError(caught instanceof Error ? caught.message : '无法读取漫剧项目')
@@ -93,37 +117,51 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
 
   useEffect(() => {
     if (!workspace) return
+    let active = true
     void Promise.all([
       api.getComicAudit(workspace.project.id),
       api.getComicAssets(workspace.project.id),
     ]).then(([nextAudit, nextAssets]) => {
+      if (!active) return
       setAudit(nextAudit)
       setAssets(nextAssets)
-    }).catch(() => undefined)
+    }).catch(() => {
+      if (active) setError('当前季审校或资产暂时无法读取，请重新读取当前季')
+    })
+    return () => { active = false }
   }, [workspace])
 
   useEffect(() => {
     if (!jobId || !workspace) return
+    let active = true
+    let pending = false
     const timer = window.setInterval(() => {
+      if (pending) return
+      pending = true
       void api.getJob(jobId).then(async (job) => {
+        if (!active) return
         if (job.state === 'succeeded') {
           window.clearInterval(timer)
-          setWorkspace(await api.getComicProject(workspace.project.id))
-          setJobId(null)
+          const loaded = await api.getComicProject(workspace.project.id)
+          if (!active) return
+          setWorkspace(loaded)
+          setSeasonJobs((current) => ({ ...current, [workspace.project.id]: null }))
           setPreview(null)
           setPreviewKind(null)
           setExternalConfirmed(false)
         } else if (['failed', 'cancelled', 'interrupted'].includes(job.state)) {
           window.clearInterval(timer)
-          setJobId(null)
+          setSeasonJobs((current) => ({ ...current, [workspace.project.id]: null }))
           setError(job.error_message ?? '漫剧生成任务未完成，可在任务中心重试')
         }
-      }).catch(() => undefined)
+      }).catch(() => {
+        if (active) setError('任务状态暂时无法读取，可稍后重新读取当前季或到任务中心检查')
+      }).finally(() => { pending = false })
     }, 900)
-    return () => window.clearInterval(timer)
+    return () => { active = false; window.clearInterval(timer) }
   }, [jobId, workspace])
 
-  const selectedEpisode = workspace?.episodes.find((item) => item.id === selectedEpisodeId)
+  const selectedEpisode = workspace?.episodes.find((item) => item.id === selectedEpisodeIds[workspace.project.id])
     ?? workspace?.episodes[0]
     ?? null
   const seasonVersion = workspace
@@ -135,6 +173,12 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
   const scriptVersion = workspace && selectedEpisode
     ? latestVersion(workspace, 'episode_script', selectedEpisode.id)
     : null
+  const outlineDirty = outlineDraft !== null && JSON.stringify(outlineDraft) !== JSON.stringify(outlineVersion?.content)
+  const dirty = formDirty || authorDirection !== submittedDirection || outlineDirty
+  const confirmDiscard = useUnsavedChangesGuard({
+    dirty, busy, label: '漫剧修改与导演要求', onNavigationGuardChanged,
+  })
+  const confirmOutlineDiscard = useUnsavedChangesGuard({ dirty: outlineDirty, busy, label: '漫剧大纲' })
   const approvedCount = workspace?.episodes.filter((item) => item.script_state === 'approved').length ?? 0
   const selectedSourceCount = Math.max(0, form.endIndex - form.startIndex + 1)
   const selectedAudit = useMemo(
@@ -143,16 +187,45 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
   )
 
   async function openProject(comicProject: ComicProject) {
+    if (!await confirmDiscard()) return
     setBusy(true)
     setError(null)
     try {
       setWorkspace(await api.getComicProject(comicProject.id))
-      setPreview(null)
+      rememberSelection(project.id, comicProject.id)
+      const episodeId = readSelection(comicProject.id)
+      if (episodeId) setSelectedEpisodeIds((current) => ({ ...current, [comicProject.id]: episodeId }))
+      clearEditingState()
+      setAudit([])
+      setAssets([])
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '无法打开漫剧项目')
     } finally {
       setBusy(false)
     }
+  }
+
+  function clearEditingState() {
+    setOutlineDraft(null)
+    setPreview(null)
+    setPreviewKind(null)
+    setExternalConfirmed(false)
+    setAuthorDirection(DEFAULT_DIRECTION)
+    setSubmittedDirection(DEFAULT_DIRECTION)
+    setFormDirty(false)
+  }
+
+  async function startNextSeason() {
+    if (!await confirmDiscard()) return
+    clearEditingState()
+    setWorkspace(null)
+    setError(null)
+    setForm({ ...form, title: `${project.title}·漫剧第 ${projects.length + 1} 季`, requirements: '' })
+  }
+
+  async function leave(action: () => void) {
+    if (!await confirmDiscard()) return
+    action()
   }
 
   async function createProject() {
@@ -172,7 +245,11 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
         author_requirements: form.requirements,
       })
       setWorkspace(created)
+      rememberSelection(project.id, created.project.id)
       setProjects((current) => [created.project, ...current])
+      clearEditingState()
+      setAudit([])
+      setAssets([])
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '无法创建漫剧项目')
     } finally {
@@ -208,7 +285,8 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
           ? {}
           : { max_estimated_cost_microusd: preview.estimated_cost_microusd }),
       })
-      setJobId(result.job.id)
+      setSeasonJobs((current) => ({ ...current, [workspace.project.id]: result.job.id }))
+      setSubmittedDirection(authorDirection)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '季方案任务提交失败')
     } finally {
@@ -249,6 +327,29 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
     }
   }
 
+  async function reviseOutline() {
+    if (!selectedEpisode || !outlineVersion || !outlineDraft) return
+    setBusy(true)
+    setError(null)
+    try {
+      setWorkspace(await api.reviseComicOutline(selectedEpisode.id, {
+        expected_revision: selectedEpisode.outline_revision,
+        version_id: outlineVersion.id,
+        content: {
+          ...outlineDraft,
+          cast: outlineDraft.cast.map((item) => item.trim()).filter(Boolean),
+          locations: outlineDraft.locations.map((item) => item.trim()).filter(Boolean),
+          key_props: outlineDraft.key_props.map((item) => item.trim()).filter(Boolean),
+        },
+      }))
+      setOutlineDraft(null)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '重提失败，编辑内容仍保留，请重试')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function inspectEpisode() {
     if (!selectedEpisode) return
     setBusy(true)
@@ -277,7 +378,8 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
           ? {}
           : { max_estimated_cost_microusd: preview.estimated_cost_microusd }),
       })
-      setJobId(result.job.id)
+      setSeasonJobs((current) => ({ ...current, [result.comic_project_id]: result.job.id }))
+      setSubmittedDirection(authorDirection)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '单集剧本任务提交失败')
     } finally {
@@ -331,12 +433,26 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
               <button type="button" onClick={() => { void exportPackage('docx') }}>导出 DOCX</button>
             </>
           ) : null}
-          <button type="button" onClick={onOpenTaskCenter}>任务中心</button>
-          <button type="button" onClick={onBack}>返回写作</button>
+          <button type="button" disabled={busy} onClick={() => leave(onOpenTaskCenter)}>任务中心</button>
+          <button type="button" disabled={busy} onClick={() => leave(onBack)}>返回写作</button>
         </div>
       </header>
 
-      {error ? <p className="comic-error" role="alert">{error}</p> : null}
+      {projects.length > 0 ? (
+        <nav className="comic-season-switcher" aria-label="改编季管理">
+          <label>当前改编季<select disabled={busy} value={workspace?.project.id ?? ''} onChange={(event) => {
+            const target = projects.find((item) => item.id === event.target.value)
+            if (target) void openProject(target)
+          }}>
+            <option value="" disabled>新建改编季</option>
+            {projects.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
+          </select></label>
+          <button type="button" disabled={busy} onClick={startNextSeason}>新建下一季</button>
+          {workspace ? <button type="button" disabled={busy} onClick={() => { void openProject(workspace.project) }}>重新读取当前季</button> : null}
+        </nav>
+      ) : null}
+
+      {error ? <div className="comic-error" role="alert">{error}{/来源|源章节/.test(error) ? <p>小说正文已变化时，请新建改编季以冻结新的来源；当前季的历史版本仍保留。</p> : null}</div> : null}
       {busy ? <p className="comic-working" role="status">正在整理分镜稿纸…</p> : null}
 
       {!workspace ? (
@@ -349,13 +465,13 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
             <div className="comic-existing-projects">
               <h3>继续已有漫剧</h3>
               {projects.map((item) => (
-                <button type="button" key={item.id} onClick={() => { void openProject(item) }}>
-                  <strong>{item.title}</strong><span>{item.episode_target_count} 集 · {item.state}</span>
+                <button type="button" key={item.id} disabled={busy} onClick={() => { void openProject(item) }}>
+                  <strong>{item.title}</strong><span>{item.episode_target_count} 集 · {projectStateLabels[item.state]}</span>
                 </button>
               ))}
             </div>
           ) : null}
-          <div className="comic-create-grid">
+          <fieldset className="comic-create-grid" disabled={busy} onChange={() => setFormDirty(true)}>
             <label>季名<input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /></label>
             <label>起始章<select value={form.startIndex} onChange={(event) => setForm({ ...form, startIndex: Number(event.target.value), endIndex: Math.max(Number(event.target.value), form.endIndex) })}>{chapters.map((chapter, index) => <option key={chapter.id} value={index}>{chapter.chapter_number}. {chapter.title}</option>)}</select></label>
             <label>结束章<select value={form.endIndex} onChange={(event) => setForm({ ...form, endIndex: Number(event.target.value) })}>{chapters.map((chapter, index) => <option key={chapter.id} value={index} disabled={index < form.startIndex}>{chapter.chapter_number}. {chapter.title}</option>)}</select></label>
@@ -366,7 +482,7 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
             <label className="comic-wide">画风说明<textarea value={form.artStyle} onChange={(event) => setForm({ ...form, artStyle: event.target.value })} /></label>
             <label className="comic-wide">旁白倾向<textarea value={form.narration} onChange={(event) => setForm({ ...form, narration: event.target.value })} /></label>
             <label className="comic-wide">作者要求<textarea value={form.requirements} onChange={(event) => setForm({ ...form, requirements: event.target.value })} /></label>
-          </div>
+          </fieldset>
           <footer>
             <p>已选连续 {selectedSourceCount} 章；创建时冻结章节 revision 与正文 SHA-256。</p>
             <button type="button" disabled={busy || !form.title.trim() || selectedSourceCount < 1} onClick={() => { void createProject() }}>建立漫剧改编季</button>
@@ -381,7 +497,13 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
                 type="button"
                 key={episode.id}
                 data-active={episode.id === selectedEpisode?.id}
-                onClick={() => { setSelectedEpisodeId(episode.id); setPreview(null) }}
+                disabled={busy}
+                onClick={async () => {
+                  if (episode.id === selectedEpisode?.id || !await confirmDiscard()) return
+                  clearEditingState()
+                  setSelectedEpisodeIds((current) => ({ ...current, [workspace.project.id]: episode.id }))
+                  rememberSelection(workspace.project.id, episode.id)
+                }}
               >
                 <span>{String(episode.episode_number).padStart(2, '0')}</span>
                 <strong>{episode.title}</strong>
@@ -394,9 +516,9 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
           <section className="comic-stage">
             <header className="comic-stage-meta">
               <div><small>{workspace.project.aspect_ratio} · {workspace.project.episode_duration_seconds}s</small><h2>{selectedEpisode ? `第 ${selectedEpisode.episode_number} 集 · ${selectedEpisode.title}` : '季方案'}</h2></div>
-              <span data-state={workspace.project.state}>{workspace.project.state}</span>
+              <span data-state={workspace.project.state}>{projectStateLabels[workspace.project.state]}</span>
             </header>
-            <label className="comic-direction">本轮导演要求<textarea maxLength={1000} value={authorDirection} onChange={(event) => { setAuthorDirection(event.target.value); setPreview(null) }} /></label>
+            <label className="comic-direction">本轮导演要求<textarea disabled={busy} maxLength={1000} value={authorDirection} onChange={(event) => { setAuthorDirection(event.target.value); setPreview(null) }} /></label>
 
             {!seasonVersion ? (
               <section className="comic-empty-stage"><span>01</span><h3>把小说剧情压成一季可拍的节奏</h3><p>模型会生成季纲和完整分集候选，但不会自动批准任何一集。</p><button type="button" disabled={busy || Boolean(jobId)} onClick={() => { void inspectSeason() }}>预览季方案范围与费用</button></section>
@@ -405,10 +527,30 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
             ) : selectedEpisode && outlineVersion ? (
               <>
                 <OutlineCard version={outlineVersion} />
-                {selectedEpisode.outline_state === 'candidate' ? <div className="comic-approval-bar"><span>第一道批准门 · 仅确认本集大纲</span><button type="button" onClick={() => { void reviewOutline('reject') }}>退回大纲</button><button type="button" className="approve" onClick={() => { void reviewOutline('approve') }}>批准大纲</button></div> : null}
+                {selectedEpisode.outline_state === 'rejected' ? (
+                  outlineDraft ? (
+                    <OutlineEditor
+                      draft={outlineDraft}
+                      onChange={setOutlineDraft}
+                      busy={busy}
+                      changed={JSON.stringify(outlineDraft) !== JSON.stringify(outlineVersion.content)}
+                      onSave={() => { void reviseOutline() }}
+                      onCancel={async () => {
+                        if (await confirmOutlineDiscard()) setOutlineDraft(null)
+                      }}
+                    />
+                  ) : (
+                    <section className="comic-empty-stage compact">
+                      <h3>大纲已退回，可调整后重新确认</h3>
+                      <p>修改会保存为新的候选版本，不覆盖退回历史，不调用模型。</p>
+                      <button type="button" disabled={busy} onClick={() => setOutlineDraft(outlineVersion.content as ComicEpisodeOutlineDraft)}>调整并重提大纲</button>
+                    </section>
+                  )
+                ) : null}
+                {selectedEpisode.outline_state === 'candidate' ? <div className="comic-approval-bar"><span>第一道批准门 · 仅确认本集大纲</span><button type="button" disabled={busy} onClick={() => { void reviewOutline('reject') }}>退回大纲</button><button type="button" disabled={busy} className="approve" onClick={() => { void reviewOutline('approve') }}>批准大纲</button></div> : null}
                 {selectedEpisode.outline_state === 'approved' && (!scriptVersion || selectedEpisode.script_state === 'rejected') ? <section className="comic-empty-stage compact"><span>02</span><h3>{selectedEpisode.script_state === 'rejected' ? '剧本已退回，重新生成候选' : '大纲已锁定，生成完整单集剧本'}</h3><p>输出场次、可见动作、结构化对白、旁白、画面重点和资产需求。</p><button type="button" disabled={busy || Boolean(jobId)} onClick={() => { void inspectEpisode() }}>预览本集剧本范围与费用</button></section> : null}
                 {scriptVersion ? <ScriptCard version={scriptVersion} /> : null}
-                {selectedEpisode.script_state === 'candidate' && scriptVersion ? <div className="comic-approval-bar second"><span>第二道批准门 · 批准后才物化正式场次</span><button type="button" onClick={() => { void reviewScript('reject') }}>退回剧本</button><button type="button" className="approve" onClick={() => { void reviewScript('approve') }}>批准完整剧本</button></div> : null}
+                {selectedEpisode.script_state === 'candidate' && scriptVersion ? <div className="comic-approval-bar second"><span>第二道批准门 · 批准后才物化正式场次</span><button type="button" disabled={busy} onClick={() => { void reviewScript('reject') }}>退回剧本</button><button type="button" disabled={busy} className="approve" onClick={() => { void reviewScript('approve') }}>批准完整剧本</button></div> : null}
               </>
             ) : null}
 
@@ -434,6 +576,40 @@ function SeasonCard({ version, onAdopt, busy }: { version: ComicVersion; onAdopt
 function OutlineCard({ version }: { version: ComicVersion }) {
   const outline = version.content as ComicEpisodeOutlineDraft
   return <article className="comic-outline-card"><header><span>EPISODE OUTLINE / V{version.version_number}</span><strong data-state={version.state}>{approvalLabels[version.state]}</strong></header><h3>{outline.opening_hook}</h3><div className="comic-beat-line"><p><small>目标</small>{outline.episode_goal}</p><p><small>冲突</small>{outline.core_conflict}</p><p><small>反转</small>{outline.reversal}</p><p><small>兑现</small>{outline.emotional_payoff}</p><p><small>卡点</small>{outline.ending_cliffhanger}</p></div><footer><span>人物：{outline.cast.join('、') || '待定'}</span><span>地点：{outline.locations.join('、') || '待定'}</span></footer></article>
+}
+
+function OutlineEditor({ draft, onChange, busy, changed, onSave, onCancel }: {
+  draft: ComicEpisodeOutlineDraft
+  onChange: (draft: ComicEpisodeOutlineDraft) => void
+  busy: boolean
+  changed: boolean
+  onSave: () => void
+  onCancel: () => void
+}) {
+  const fields = [
+    ['title', '本集标题', 120], ['opening_hook', '开场钩子', 1000],
+    ['episode_goal', '本集目标', 1000], ['core_conflict', '核心冲突', 1200],
+    ['reversal', '剧情反转', 1000], ['emotional_payoff', '情绪兑现', 1000],
+    ['ending_cliffhanger', '结尾卡点', 1000], ['next_episode_promise', '下集承诺', 1000],
+  ] as const
+  return (
+    <form className="comic-outline-editor" onSubmit={(event) => { event.preventDefault(); onSave() }}>
+      <fieldset disabled={busy}>
+        <legend>调整第 {draft.episode_number} 集大纲</legend>
+        <p>来源章节与集号保持不变。保存后仍需单独批准大纲。</p>
+        {fields.map(([key, label, maxLength]) => (
+          <label key={key}>{label}<textarea required={key !== 'next_episode_promise'} maxLength={maxLength} value={draft[key]} onChange={(event) => onChange({ ...draft, [key]: event.target.value })} /></label>
+        ))}
+        {([['cast', '出场人物'], ['locations', '地点'], ['key_props', '关键道具']] as const).map(([key, label]) => (
+          <label key={key}>{label}（每行一项）<textarea value={draft[key].join('\n')} onChange={(event) => onChange({ ...draft, [key]: event.target.value.split('\n') })} /></label>
+        ))}
+        <div className="comic-approval-bar">
+          <button type="button" onClick={onCancel}>取消调整</button>
+          <button type="submit" disabled={!changed}>保存为新候选</button>
+        </div>
+      </fieldset>
+    </form>
+  )
 }
 
 function ScriptCard({ version }: { version: ComicVersion }) {
