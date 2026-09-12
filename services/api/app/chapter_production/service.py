@@ -6,7 +6,7 @@ from hashlib import sha256
 from typing import Protocol, cast, runtime_checkable
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.ai import (
     AiGateway,
@@ -30,7 +30,7 @@ from app.context import (
     CreativeContextSubjectKind,
 )
 from app.creative_safety import CreativeSafetyProvenance
-from app.jobs.models import AttemptState, ChunkState, Job, JobChunk, JobKind
+from app.jobs.models import AttemptState, ChunkState, Job, JobChunk, JobKind, JobState
 from app.jobs.repository import JobRepository
 from app.jobs.runtime import JobExecutionContext, JobExecutionError
 from app.models import Chapter, ChapterStatus, ReviewDimension, Workspace
@@ -444,6 +444,48 @@ class ChapterProductionService:
         )
 
     # ---- worker routing ---------------------------------------------------------------
+
+    def get_recoverable_job(self, production_id: str) -> Job | None:
+        """Read this round's task; never attach another round by chapter or timestamp."""
+        production = self.productions.get_production(production_id)
+        if production.state.value in {"adopted", "rejected"}:
+            return None
+        states = {
+            JobState.QUEUED, JobState.RUNNING, JobState.PAUSE_REQUESTED,
+            JobState.FAILED, JobState.INTERRUPTED, JobState.CANCELLED,
+        }
+        with self.jobs.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, input_json FROM jobs
+                WHERE project_id = ? AND chapter_id = ?
+                  AND workflow IN (?, ?, ?, ?)
+                  AND state IN (?, ?, ?, ?, ?, ?)
+                ORDER BY updated_at DESC, id DESC
+                """,
+                (production.project_id, production.chapter_id,
+                 OUTLINE_WORKFLOW, DRAFT_WORKFLOW, REWRITE_WORKFLOW, REVIEW_WORKFLOW,
+                 *sorted(states)),
+            )
+            for row in rows:
+                try:
+                    task = _JobInput.model_validate_json(row["input_json"])
+                except ValidationError:
+                    # Invalid legacy tasks remain in the task center, not this round.
+                    continue
+                if (
+                    task.production_id != production.id
+                    or task.project_id != production.project_id
+                    or task.chapter_id != production.chapter_id
+                    or task.base_chapter_revision != production.base_chapter_revision
+                    or task.base_chapter_content_sha256 != production.base_chapter_content_sha256
+                ):
+                    continue
+                job = self.jobs.get_job(str(row["id"]))
+                if (job.state in states and self.handles(job)
+                        and task.workflow == job.workflow and job.kind == self._kind(job.workflow)):
+                    return job
+        return None
 
     def handles(self, job: Job) -> bool:
         return job.workflow in {

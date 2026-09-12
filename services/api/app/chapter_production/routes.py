@@ -29,12 +29,14 @@ from .models import (
     MergeCandidatesRequest,
     MergeSource,
     OutlineCandidate,
+    OutlineCandidateVersion,
     OutlineGuard,
     PreflightCheck,
     ProductionEvent,
     ProductionSnapshot,
     RegenerateSelectionRequest,
     RejectCandidateRequest,
+    RestartProductionRequest,
     ReviewCandidateRequest,
     SubmitDraftJobRequest,
     SubmitOutlineJobRequest,
@@ -77,6 +79,10 @@ def _conflict(error: Exception) -> HTTPException:
         "production_closed": "本次单章生产已结束",
         "approved_chapter_immutable": "已批准章节不能由候选稿覆盖",
         "outline_candidate_changed": "章纲候选已更新，请刷新后继续",
+        "bound_outline_unavailable": "该候选没有唯一绑定章纲，请仅采用正文并单独确认正式章纲",
+        "bound_outline_incomplete": "绑定章纲不完整，请在绑定章纲预览中人工补全空项，或仅采用正文",
+        "bound_outline_field_too_long": "绑定章纲待填字段超过正式章纲300字上限，请在绑定章纲预览中人工精简空项，或仅采用正文",
+        "bound_outline_author_overwrite": "正式章纲已有作者内容，不能通过绑定章纲补全覆盖；请刷新预览后只填写空项",
         "candidate_changed": "正文候选已更新，请刷新后继续",
         "preflight_not_passed": "请先补齐读者承诺、开篇钩子、状态变化、情绪兑现和章末悬念",
         "selection_changed": "选区文本已变化，请重新选择",
@@ -159,6 +165,28 @@ def get_current_production(
     )
 
 
+@chapter_production_router.post(
+    "/api/chapter-productions/{production_id}/restart",
+    response_model=ProductionSnapshot,
+    status_code=status.HTTP_201_CREATED,
+)
+def restart_production(
+    production_id: UUID,
+    body: RestartProductionRequest,
+    service: Annotated[ChapterProductionService, Depends(_service)],
+) -> ProductionSnapshot:
+    def execute() -> ProductionSnapshot:
+        production = service.productions.restart_production(
+            production_id=str(production_id),
+            expected_production_revision=body.expected_production_revision,
+            expected_chapter_revision=body.expected_chapter_revision,
+            expected_chapter_content_sha256=body.expected_chapter_content_sha256,
+        )
+        return service.productions.get_snapshot(production.id)
+
+    return _run(execute)
+
+
 @chapter_production_router.get(
     "/api/chapter-productions/{production_id}", response_model=ProductionSnapshot
 )
@@ -167,6 +195,29 @@ def get_production(
     service: Annotated[ChapterProductionService, Depends(_service)],
 ) -> ProductionSnapshot:
     return _run(lambda: service.productions.get_snapshot(str(production_id)))
+
+
+@chapter_production_router.get(
+    "/api/chapter-productions/{production_id}/recoverable-job",
+    response_model=Job | None,
+)
+def get_recoverable_job(
+    production_id: UUID,
+    service: Annotated[ChapterProductionService, Depends(_service)],
+) -> Job | None:
+    return _run(lambda: service.get_recoverable_job(str(production_id)))
+
+
+@chapter_production_router.get(
+    "/api/chapter-productions/{production_id}/candidates/{candidate_id}/bound-outline",
+    response_model=OutlineCandidateVersion,
+)
+def get_bound_outline(
+    production_id: UUID,
+    candidate_id: UUID,
+    service: Annotated[ChapterProductionService, Depends(_service)],
+) -> OutlineCandidateVersion:
+    return _run(lambda: service.productions.get_bound_outline(str(production_id), str(candidate_id)))
 
 
 @chapter_production_router.get(

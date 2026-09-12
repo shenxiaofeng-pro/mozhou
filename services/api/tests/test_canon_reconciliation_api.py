@@ -658,7 +658,8 @@ def test_failed_canon_reconciliation_can_resume_after_transient_error(
 
 @pytest.mark.parametrize(
     "edit_path", [
-        "manuscript", "candidate", "undo", "ai_rewrite", "ai_rewrite_then_author", "merge",
+        "manuscript", "candidate", "bound_outline_candidate", "undo",
+        "ai_rewrite", "ai_rewrite_then_author", "merge",
     ],
 )
 def test_whole_ai_candidate_can_yield_confirmed_compact_preference(
@@ -811,6 +812,7 @@ def test_whole_ai_candidate_can_yield_confirmed_compact_preference(
                 expected_chapter_revision=chapter["revision"],
                 expected_chapter_content_sha256=_sha(chapter["content"]),
                 mode=AdoptionMode.WHOLE,
+                adopt_bound_outline=edit_path == "bound_outline_candidate",
                 idempotency_key="adopt-whole-for-preference",
             ),
         )
@@ -823,15 +825,22 @@ def test_whole_ai_candidate_can_yield_confirmed_compact_preference(
                     "expected_revision": outcome.final_chapter_revision,
                 },
             ).json()
-        chapter = client.patch(
-            f"/api/chapters/{chapter['id']}/brief",
-            json={
-                "opening_hook": "收起车票直奔老厂",
-                "state_change": "沈砚决定不再解释",
-                "ending_cliffhanger": "老厂提前关门",
-                "expected_revision": chapter["revision"],
-            },
-        ).json()
+        if edit_path == "bound_outline_candidate":
+            # M38 → M39: no manually prefilled or patched official brief can hide the gap.
+            assert chapter["opening_hook"] == outline.current_version.content.opening_hook
+            assert chapter["state_change"] == outline.current_version.content.state_change
+            assert chapter["ending_cliffhanger"] == outline.current_version.content.ending_cliffhanger
+            assert chapter["revision"] == outcome.final_chapter_revision
+        else:
+            chapter = client.patch(
+                f"/api/chapters/{chapter['id']}/brief",
+                json={
+                    "opening_hook": "收起车票直奔老厂",
+                    "state_change": "沈砚决定不再解释",
+                    "ending_cliffhanger": "老厂提前关门",
+                    "expected_revision": chapter["revision"],
+                },
+            ).json()
         chapter = client.post(
             f"/api/chapters/{chapter['id']}/transition",
             json={"target_status": "reviewing", "expected_revision": chapter["revision"]},

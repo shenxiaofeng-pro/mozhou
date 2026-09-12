@@ -51,6 +51,7 @@ import type {
   ComicProject,
   ComicSeasonSubmission,
   ComicWorkspace,
+  ReviseComicOutlineInput,
   CreateComicProjectInput,
   BookBlueprint,
   BookBlueprintField,
@@ -68,6 +69,8 @@ import type {
   CreateDirectoryNodeInput,
   CreateChapterInput,
   CreateChapterProductionInput,
+  RestartChapterProductionInput,
+  ChapterOutlineCandidateVersion,
   CreateBetaFeedbackInput,
   CreateSandboxBranchInput,
   CreateSandboxCandidateInput,
@@ -399,6 +402,12 @@ export const api = {
           ...(versionId ? { version_id: versionId } : {}),
         }),
       },
+    )
+  },
+  reviseComicOutline(episodeId: string, input: ReviseComicOutlineInput) {
+    return request<ComicWorkspace>(
+      `/api/comic-episodes/${encodeURIComponent(episodeId)}/outline/revise`,
+      { method: 'POST', body: JSON.stringify(input) },
     )
   },
   previewComicEpisode(episodeId: string, authorDirection = '') {
@@ -1066,6 +1075,22 @@ export const api = {
       `/api/chapter-productions/${encodeURIComponent(productionId)}`,
     )
   },
+  restartChapterProduction(productionId: string, input: RestartChapterProductionInput) {
+    return request<ChapterProductionSnapshot>(
+      `/api/chapter-productions/${encodeURIComponent(productionId)}/restart`,
+      { method: 'POST', body: JSON.stringify(input) },
+    )
+  },
+  getChapterProductionRecoverableJob(productionId: string) {
+    return request<Job | null>(
+      `/api/chapter-productions/${encodeURIComponent(productionId)}/recoverable-job`,
+    )
+  },
+  getChapterCandidateBoundOutline(productionId: string, candidateId: string) {
+    return request<ChapterOutlineCandidateVersion>(
+      `/api/chapter-productions/${encodeURIComponent(productionId)}/candidates/${encodeURIComponent(candidateId)}/bound-outline`,
+    )
+  },
   listChapterProductionEvents(productionId: string) {
     return request<ChapterProductionEvent[]>(
       `/api/chapter-productions/${encodeURIComponent(productionId)}/events`,
@@ -1497,7 +1522,7 @@ export const api = {
   listChapterAnnotations(chapterId: string) {
     return request<ChapterAnnotation[]>(`/api/chapters/${encodeURIComponent(chapterId)}/annotations`)
   },
-  createChapterAnnotation(chapterId: string, input: { comment: string; start_char: number; end_char: number; expected_chapter_revision: number }) {
+  createChapterAnnotation(chapterId: string, input: { comment: string; start_char: number; end_char: number; selected_text?: string; expected_chapter_revision: number }) {
     return request<ChapterAnnotation>(`/api/chapters/${encodeURIComponent(chapterId)}/annotations`, { method: 'POST', body: JSON.stringify(input) })
   },
   resolveChapterAnnotation(annotationId: string, expectedRevision: number) {

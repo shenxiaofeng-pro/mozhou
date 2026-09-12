@@ -316,6 +316,10 @@ class CreateProductionRequest(BaseModel):
     expected_chapter_content_sha256: str = Field(pattern=SHA256_PATTERN)
 
 
+class RestartProductionRequest(CreateProductionRequest):
+    expected_production_revision: int = Field(ge=0)
+
+
 class CandidateGuard(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -464,16 +468,43 @@ class SubmitReviewJobRequest(ReviewCandidateRequest, SubmitModelCall):
     pass
 
 
+class AuthorBoundOutlineFill(BaseModel):
+    """Explicit author text for blank formal fields, not an outline replacement."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+
+    reader_promise: str | None = Field(default=None, min_length=1, max_length=300)
+    opening_hook: str | None = Field(default=None, min_length=1, max_length=300)
+    state_change: str | None = Field(default=None, min_length=1, max_length=300)
+    emotional_payoff: str | None = Field(default=None, min_length=1, max_length=300)
+    ending_cliffhanger: str | None = Field(default=None, min_length=1, max_length=300)
+
+    @field_validator(*PREWRITE_FIELDS, mode="before")
+    @classmethod
+    def reject_explicit_null(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("作者补全项必须填写非空文本，未修改项请省略")
+        if isinstance(value, str) and "\x00" in value:
+            raise ValueError("作者补全章纲不能包含空字节")
+        return value
+
+
 class AdoptCandidateRequest(CandidateGuard):
     expected_chapter_revision: int = Field(ge=0)
     expected_chapter_content_sha256: str = Field(pattern=SHA256_PATTERN)
     mode: AdoptionMode = AdoptionMode.WHOLE
+    adopt_bound_outline: bool = False
+    author_bound_outline_fill: AuthorBoundOutlineFill | None = None
     candidate_selection: TextSelection | None = None
     chapter_selection: TextSelection | None = None
     idempotency_key: str = Field(min_length=8, max_length=160)
 
     @model_validator(mode="after")
     def validate_partial_selection(self) -> AdoptCandidateRequest:
+        if self.adopt_bound_outline and self.mode != AdoptionMode.WHOLE:
+            raise ValueError("只有整章采用可以同时补全绑定章纲")
+        if self.author_bound_outline_fill is not None and not self.adopt_bound_outline:
+            raise ValueError("作者补全章纲必须明确确认整章采用并补全绑定章纲")
         has_candidate = self.candidate_selection is not None
         has_chapter = self.chapter_selection is not None
         if self.mode == AdoptionMode.PARTIAL and not (has_candidate and has_chapter):

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.ai import AiGatewayManager
 from app.archive import ProjectArchiveService, canonical_json
@@ -13,6 +14,7 @@ from app.chapter_production.demo import DeterministicDemoChapterAdapter
 from app.chapter_production.models import (
     AdoptCandidateRequest,
     AdoptionMode,
+    AuthorBoundOutlineFill,
     CandidateVersionOperation,
     ChapterOutline,
     CreativeContextSnapshot,
@@ -37,6 +39,7 @@ from app.chapter_production.repository import (
     ChapterProductionConflictError,
     ChapterProductionRepository,
     LockedSelectionError,
+    canonical_sha256,
     text_sha256,
 )
 from app.chapter_production.service import ChapterProductionService
@@ -44,7 +47,14 @@ from app.context import ContextRepository, CreativeContextPurpose, CreativeConte
 from app.database import Database
 from app.jobs import JobKind, JobRepository, JobRuntime, JobState
 from app.main import create_app
-from app.models import CreateProjectRequest, Genre, UpdateChapterRequest
+from app.models import (
+    ChapterStatus,
+    CreateProjectRequest,
+    Genre,
+    TransitionChapterRequest,
+    UpdateChapterBriefRequest,
+    UpdateChapterRequest,
+)
 from app.providers import ModelProfileRepository
 from app.repository import ProjectRepository
 
@@ -185,6 +195,7 @@ def _create_ready_candidate(
     chapter_id: str,
     *,
     content: str = "甲乙丙丁戊己庚辛",
+    outline_content: ChapterOutline | None = None,
 ):  # type: ignore[no-untyped-def]
     chapter = next(
         item for item in projects.get_workspace(project_id).chapters if item.id == chapter_id
@@ -197,7 +208,7 @@ def _create_ready_candidate(
     )
     outline = productions.add_outline_candidate(
         production_id=production.id,
-        outline=_complete_outline(),
+        outline=outline_content or _complete_outline(),
         label="作者确认章纲",
         trace=_trace(CreativeContextPurpose.BRIEF),
     )
@@ -700,10 +711,71 @@ def test_api_create_and_get_are_idempotent_and_get_is_pure(tmp_path: Path) -> No
         )
         assert conflict.status_code == 409
         assert conflict.json()["detail"]["code"] == "chapter_changed"
+        updated = client.app.state.repository.update_chapter(
+            chapter["id"], UpdateChapterRequest(content="更新正文", expected_revision=chapter["revision"]),
+        )
+        restart_body = {
+            "expected_production_revision": created.json()["production"]["revision"],
+            "expected_chapter_revision": updated.revision,
+            "expected_chapter_content_sha256": text_sha256(updated.content),
+        }
+        restart_url = f"/api/chapter-productions/{production_id}/restart"
+        conflict = client.post(restart_url, json={**restart_body, "expected_production_revision": 99})
+        assert conflict.status_code == 409
+        assert conflict.json()["detail"]["code"] == "production_changed"
+        conflict = client.post(restart_url, json={**restart_body, "expected_chapter_revision": 99})
+        assert conflict.status_code == 409
+        assert conflict.json()["detail"]["code"] == "chapter_changed"
+        assert client.post(restart_url, json={**restart_body, "expected_chapter_revision": -1}).status_code == 422
+        restarted = client.post(restart_url, json=restart_body)
+        assert restarted.status_code == 201, restarted.text
+        assert restarted.json()["production"]["id"] != production_id
+        with client.app.state.repository.database.connect() as connection:
+            connection.execute("UPDATE chapters SET status = 'approved' WHERE id = ?", (chapter["id"],))
+        blocked = client.post(restart_url, json=restart_body)
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"]["code"] == "approved_chapter_immutable"
 
 
+def test_bound_outline_preview_returns_immutable_source_and_checks_ownership(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path / "bound-preview.db", defer_job_runtime=True)) as client:
+        workspace = client.post("/api/projects", json={
+            "title": "绑定章纲预览", "genre": "urban_rebirth",
+            "rebirth_year": 1998, "rebirth_location": "南平",
+        }).json()
+        projects = client.app.state.repository
+        productions = client.app.state.chapter_production_repository
+        production, outline, candidate, _chapter = _create_ready_candidate(
+            projects, productions, workspace["project"]["id"], workspace["chapters"][0]["id"],
+        )
+        productions.edit_outline_candidate(
+            production_id=production.id, candidate_id=outline.id,
+            expected_outline_revision=outline.current_version.revision,
+            expected_outline_content_sha256=outline.current_version.content_sha256,
+            outline=_complete_outline().model_copy(update={"opening_hook": "后来修改的章纲"}),
+        )
+        url = f"/api/chapter-productions/{production.id}/candidates/{candidate.id}/bound-outline"
+        before = productions.get_snapshot(production.id)
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == outline.current_version.id
+        assert response.json()["content"]["opening_hook"] == outline.current_version.content.opening_hook
+        assert productions.get_snapshot(production.id) == before
+        assert client.get(url.replace(production.id, "00000000-0000-4000-8000-000000000001")).status_code == 404
+        assert client.get(url.replace(candidate.id, "00000000-0000-4000-8000-000000000002")).status_code == 404
+        with projects.database.connect() as connection:
+            connection.execute(
+                "UPDATE chapter_draft_candidates SET source_outline_revision = 999 WHERE id = ?",
+                (candidate.id,),
+            )
+        mismatch = client.get(url)
+        assert mismatch.status_code == 409
+        assert mismatch.json()["detail"]["code"] == "outline_candidate_changed"
+
+
+@pytest.mark.parametrize("author_fill", [False, True])
 def test_archive_round_trip_preserves_candidate_lineage_and_canonical_version(
-    tmp_path: Path,
+    tmp_path: Path, author_fill: bool,
 ) -> None:
     (
         database,
@@ -732,6 +804,13 @@ def test_archive_round_trip_preserves_candidate_lineage_and_canonical_version(
     )
     assert runtime.run_once() is True
     outline = service.get_outline_result(production.id, outline_job.id)
+    if author_fill:
+        outline = productions.edit_outline_candidate(
+            production_id=production.id, candidate_id=outline.id,
+            expected_outline_revision=outline.current_version.revision,
+            expected_outline_content_sha256=outline.current_version.content_sha256,
+            outline=outline.current_version.content.model_copy(update={"ending_cliffhanger": "悬" * 301}),
+        )
     guard = OutlineGuard(
         outline_candidate_id=outline.id,
         expected_outline_revision=outline.current_version.revision,
@@ -760,6 +839,8 @@ def test_archive_round_trip_preserves_candidate_lineage_and_canonical_version(
             expected_chapter_content_sha256=text_sha256(chapter.content),
             mode=AdoptionMode.WHOLE,
             idempotency_key="archive-adopt-001",
+            adopt_bound_outline=author_fill,
+            author_bound_outline_fill=(AuthorBoundOutlineFill(ending_cliffhanger="😀" * 300) if author_fill else None),
         ),
     )
     archives = ProjectArchiveService(database)
@@ -796,3 +877,412 @@ def test_archive_round_trip_preserves_candidate_lineage_and_canonical_version(
         projects.get_workspace(restored_project_id).chapters[0].content
         == candidate.current_version.content
     )
+    if author_fill:
+        restored_chapter = projects.get_workspace(restored_project_id).chapters[0]
+        assert restored_chapter.ending_cliffhanger == "😀" * 300
+        restored_detail = restored_snapshot.outcomes[0].adoption_detail["bound_outline"]
+        assert restored_detail["author_fill"] == {"ending_cliffhanger": "😀" * 300}
+        assert restored_detail["author_filled_fields"] == ["ending_cliffhanger"]
+        assert restored_detail["outline_version_id"] == restored_snapshot.outcomes[0].source_outline_version_id
+
+
+@pytest.mark.parametrize("stage", ["empty", "outline", "candidate"])
+def test_restart_preserves_old_round_and_carries_outline_without_stale_checks(
+    tmp_path: Path, stage: str,
+) -> None:
+    database, projects, productions, service, runtime, _adapter, project_id, chapter_id = _system(
+        tmp_path / f"restart-{stage}.db"
+    )
+    chapter = projects.get_chapter(chapter_id)
+    production = productions.create_production(
+        project_id=project_id,
+        chapter_id=chapter_id,
+        expected_chapter_revision=chapter.revision,
+        expected_chapter_content_sha256=text_sha256(chapter.content),
+    )
+    if stage != "empty":
+        preview = service.preview_outline(production.id, GenerateOutlineRequest())
+        job = service.submit_outline(
+            production.id, SubmitOutlineJobRequest(
+                context_packet_id=preview.context_packet_id,
+                context_packet_sha256=preview.context_packet_sha256,
+            ),
+        )
+        assert runtime.run_once()
+        outline = service.get_outline_result(production.id, job.id)
+        if stage == "candidate":
+            guard = OutlineGuard(
+                outline_candidate_id=outline.id,
+                expected_outline_revision=outline.current_version.revision,
+                expected_outline_content_sha256=outline.current_version.content_sha256,
+            )
+            assert service.preflight(production.id, guard).passed
+            preview = service.preview_draft(production.id, GenerateDraftRequest(**guard.model_dump()))
+            job = service.submit_draft(
+                production.id, SubmitDraftJobRequest(
+                    **guard.model_dump(), context_packet_id=preview.context_packet_id,
+                    context_packet_sha256=preview.context_packet_sha256,
+                ),
+            )
+            assert runtime.run_once()
+    before = productions.get_snapshot(production.id)
+    chapter = projects.update_chapter(
+        chapter_id, UpdateChapterRequest(content="作者更新后的正文", expected_revision=chapter.revision),
+    )
+    request = {
+        "production_id": production.id,
+        "expected_production_revision": before.production.revision,
+        "expected_chapter_revision": chapter.revision,
+        "expected_chapter_content_sha256": text_sha256(chapter.content),
+    }
+    restarted = productions.restart_production(**request)
+    assert restarted.id != production.id
+    assert productions.restart_production(**request).id == restarted.id
+    assert productions.get_snapshot(production.id) == before
+    assert productions.get_current_production(project_id, chapter_id).id == restarted.id
+    current = productions.get_snapshot(restarted.id)
+    assert current.production.base_chapter_revision == chapter.revision
+    assert current.candidates == current.preflight_checks == current.reviews == []
+    if stage == "empty":
+        assert current.outlines == []
+    else:
+        assert current.outlines[0].current_version.content == before.outlines[0].current_version.content
+        assert current.outlines[0].current_version.parent_version_id == before.outlines[0].current_version.id
+        assert current.outlines[0].current_version.trace is None
+        with pytest.raises(ChapterProductionConflictError, match="chapter_changed"):
+            productions.edit_outline_candidate(
+                production_id=production.id, candidate_id=before.outlines[0].id,
+                expected_outline_revision=before.outlines[0].current_version.revision,
+                expected_outline_content_sha256=before.outlines[0].current_version.content_sha256,
+                outline=_complete_outline(),
+            )
+    assert projects.get_chapter(chapter_id).content == "作者更新后的正文"
+    archives = ProjectArchiveService(database)
+    archives.import_project(canonical_json(archives.export_project(project_id)))
+    with database.connect() as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize("existing_author_brief", [False, True])
+def test_explicit_bound_outline_adoption_fills_only_blanks_and_can_enter_review(
+    tmp_path: Path, confirmed: bool, existing_author_brief: bool,
+) -> None:
+    database, projects, productions, *_rest, project_id, chapter_id = _system(
+        tmp_path / f"bound-outline-{confirmed}.db"
+    )
+    if existing_author_brief:
+        projects.update_chapter_brief(
+            chapter_id, UpdateChapterBriefRequest(
+                expected_revision=0, title="作者标题", reader_promise="作者亲自确定的承诺",
+                opening_hook="", state_change="", emotional_payoff="", ending_cliffhanger="",
+            ),
+        )
+    production, outline, candidate, chapter = _create_ready_candidate(
+        projects, productions, project_id, chapter_id,
+    )
+    # Editing the current outline must not silently change the draft's bound version.
+    productions.edit_outline_candidate(
+        production_id=production.id, candidate_id=outline.id,
+        expected_outline_revision=0,
+        expected_outline_content_sha256=outline.current_version.content_sha256,
+        outline=_complete_outline().model_copy(update={"opening_hook": "另一条故事线的钩子"}),
+    )
+    request = AdoptCandidateRequest(
+        expected_candidate_revision=0,
+        expected_candidate_content_sha256=candidate.current_version.content_sha256,
+        expected_chapter_revision=chapter.revision,
+        expected_chapter_content_sha256=text_sha256(chapter.content),
+        adopt_bound_outline=confirmed,
+        idempotency_key="bound-outline-adopt",
+    )
+    outcome = productions.adopt_candidate(
+        production_id=production.id, candidate_id=candidate.id, request=request,
+    )
+    saved = projects.get_chapter(chapter_id)
+    assert saved.title == chapter.title
+    if existing_author_brief:
+        assert saved.reader_promise == "作者亲自确定的承诺"
+    else:
+        assert saved.reader_promise == (outline.current_version.content.reader_promise if confirmed else "")
+    assert saved.revision == chapter.revision + 1
+    assert saved.content == candidate.current_version.content
+    assert saved.opening_hook == (outline.current_version.content.opening_hook if confirmed else "")
+    if confirmed:
+        assert outcome.adoption_detail["bound_outline"]["preserved_fields"] == (
+            ["reader_promise"] if existing_author_brief else []
+        )
+        reviewed = projects.transition_chapter(
+            chapter_id, TransitionChapterRequest(
+                target_status=ChapterStatus.REVIEWING, expected_revision=saved.revision,
+            ),
+        )
+        assert reviewed.status == ChapterStatus.REVIEWING
+    assert productions.adopt_candidate(
+        production_id=production.id, candidate_id=candidate.id, request=request,
+    ).id == outcome.id
+    legacy_request = request.model_dump(mode="json", exclude={"author_bound_outline_fill"})
+    if not confirmed:
+        legacy_request.pop("adopt_bound_outline")
+    expected_digest = canonical_sha256({"candidate_id": candidate.id, "request": legacy_request})
+    with database.connect() as connection:
+        assert connection.execute(
+            "SELECT request_sha256 FROM chapter_writing_outcomes WHERE id = ?", (outcome.id,),
+        ).fetchone()[0] == expected_digest
+
+
+def test_oversized_bound_outline_does_not_partially_adopt_or_truncate(tmp_path: Path) -> None:
+    _database, projects, productions, *_rest, project_id, chapter_id = _system(
+        tmp_path / "oversized-bound-outline.db"
+    )
+    production, _outline, candidate, chapter = _create_ready_candidate(
+        projects, productions, project_id, chapter_id,
+        outline_content=_complete_outline().model_copy(update={"ending_cliffhanger": "悬" * 301}),
+    )
+    before = productions.get_snapshot(production.id)
+    with pytest.raises(ChapterProductionConflictError, match="bound_outline_field_too_long"):
+        productions.adopt_candidate(
+            production_id=production.id, candidate_id=candidate.id,
+            request=AdoptCandidateRequest(
+                expected_candidate_revision=0,
+                expected_candidate_content_sha256=candidate.current_version.content_sha256,
+                expected_chapter_revision=chapter.revision,
+                expected_chapter_content_sha256=text_sha256(chapter.content),
+                adopt_bound_outline=True, idempotency_key="too-long-bound-outline",
+            ),
+        )
+    assert projects.get_chapter(chapter_id) == chapter
+    assert productions.get_snapshot(production.id) == before
+
+
+def test_fragment_merge_uses_code_points_order_hashes_and_preserves_source_locks(tmp_path: Path) -> None:
+    _database, projects, productions, *_rest, project_id, chapter_id = _system(
+        tmp_path / "fragment-merge.db"
+    )
+    production, outline, first, chapter = _create_ready_candidate(
+        projects, productions, project_id, chapter_id, content="开场𠮷😀甲乙结尾",
+    )
+    second = productions.create_draft_candidate(
+        production_id=production.id, outline_candidate_id=outline.id,
+        expected_outline_revision=0,
+        expected_outline_content_sha256=outline.current_version.content_sha256,
+        content="另开头丙丁结尾", label="另一个候选", trace=_trace(CreativeContextPurpose.DRAFT),
+    )
+    productions.lock_selection(
+        production_id=production.id, candidate_id=first.id,
+        expected_candidate_revision=0,
+        expected_candidate_content_sha256=first.current_version.content_sha256,
+        selection=_selection(first.current_version.content, 4, 6),
+    )
+    before_first = productions.get_candidate(production.id, first.id)
+    sources = [
+        MergeSource(
+            candidate_id=item.id, candidate_version_id=item.current_version.id,
+            candidate_revision=0, candidate_content_sha256=item.current_version.content_sha256,
+            start_char=start, end_char=end,
+            selected_text_sha256=text_sha256(item.current_version.content[start:end]),
+        )
+        for item, start, end in ((second, 3, 5), (first, 2, 6))
+    ]
+    before = productions.get_snapshot(production.id)
+    for update, code in (
+        ({"selected_text_sha256": "0" * 64}, "selection_changed"),
+        ({"end_char": 99}, "selection_out_of_bounds"),
+        ({"candidate_revision": 99}, "candidate_changed"),
+    ):
+        with pytest.raises(ChapterProductionConflictError, match=code):
+            productions.merge_candidates(
+                production_id=production.id,
+                request=MergeCandidatesRequest(sources=[sources[0].model_copy(update=update), sources[1]]),
+            )
+        assert productions.get_snapshot(production.id) == before
+    merged = productions.merge_candidates(
+        production_id=production.id,
+        request=MergeCandidatesRequest(sources=sources, label="按作者顺序拼接片段"),
+    )
+    assert merged.current_version.content == "丙丁\n\n𠮷😀甲乙"
+    assert productions.list_merge_sources(production.id, merged.id) == sources
+    assert productions.get_candidate(production.id, first.id) == before_first
+    assert projects.get_chapter(chapter_id) == chapter
+    with pytest.raises(ChapterProductionConflictError, match="bound_outline_unavailable"):
+        productions.adopt_candidate(
+            production_id=production.id, candidate_id=merged.id,
+            request=AdoptCandidateRequest(
+                expected_candidate_revision=0,
+                expected_candidate_content_sha256=merged.current_version.content_sha256,
+                expected_chapter_revision=chapter.revision,
+                expected_chapter_content_sha256=text_sha256(chapter.content),
+                adopt_bound_outline=True, idempotency_key="merged-has-no-bound-outline",
+            ),
+        )
+    assert projects.get_chapter(chapter_id) == chapter
+    assert productions.get_candidate(production.id, merged.id).state.value == "available"
+
+
+@pytest.mark.parametrize("author_fill", [False, True])
+def test_bound_outline_adoption_rolls_back_all_writes_on_late_transaction_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, author_fill: bool,
+) -> None:
+    database, projects, productions, *_rest, project_id, chapter_id = _system(
+        tmp_path / "bound-outline-rollback.db"
+    )
+    production, _outline, candidate, chapter = _create_ready_candidate(
+        projects, productions, project_id, chapter_id,
+    )
+    before = productions.get_snapshot(production.id)
+    with database.connect() as connection:
+        version_count = connection.execute("SELECT COUNT(*) FROM chapter_versions").fetchone()[0]
+
+    def fail_after_outcome_insert(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("simulated late transaction failure")
+
+    monkeypatch.setattr(productions, "_transition", fail_after_outcome_insert)
+    with pytest.raises(RuntimeError, match="simulated late transaction failure"):
+        productions.adopt_candidate(
+            production_id=production.id, candidate_id=candidate.id,
+            request=AdoptCandidateRequest(
+                expected_candidate_revision=0,
+                expected_candidate_content_sha256=candidate.current_version.content_sha256,
+                expected_chapter_revision=chapter.revision,
+                expected_chapter_content_sha256=text_sha256(chapter.content),
+                adopt_bound_outline=True, idempotency_key="rollback-bound-outline",
+                author_bound_outline_fill=(
+                    AuthorBoundOutlineFill(ending_cliffhanger="作者填写的最终悬念")
+                    if author_fill else None
+                ),
+            ),
+        )
+    assert projects.get_chapter(chapter_id) == chapter
+    assert productions.get_snapshot(production.id) == before
+    with database.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM chapter_versions").fetchone()[0] == version_count
+
+
+@pytest.mark.parametrize("value", ["", " \n\t", "悬" * 301, 123, None, "悬\x00念"])
+def test_author_bound_outline_fill_rejects_invalid_text(value: object) -> None:
+    with pytest.raises(ValidationError):
+        AuthorBoundOutlineFill.model_validate({"ending_cliffhanger": value})
+    with pytest.raises(ValidationError):
+        AuthorBoundOutlineFill.model_validate({"unexpected_field": "不能越过白名单"})
+
+
+def test_author_bound_outline_fill_requires_explicit_whole_adoption() -> None:
+    base = {
+        "expected_candidate_revision": 0, "expected_candidate_content_sha256": "a" * 64,
+        "expected_chapter_revision": 0, "expected_chapter_content_sha256": "b" * 64,
+        "idempotency_key": "author-fill-guard",
+        "author_bound_outline_fill": {"ending_cliffhanger": " 作者精简的悬念 "},
+    }
+    for update in ({}, {"mode": "partial", "adopt_bound_outline": True}):
+        with pytest.raises(ValidationError):
+            AdoptCandidateRequest.model_validate({**base, **update})
+    request = AdoptCandidateRequest.model_validate({**base, "adopt_bound_outline": True})
+    assert request.author_bound_outline_fill is not None
+    assert request.author_bound_outline_fill.ending_cliffhanger == "作者精简的悬念"
+    assert AuthorBoundOutlineFill(ending_cliffhanger="😀" * 300).ending_cliffhanger == "😀" * 300
+
+
+@pytest.mark.parametrize("source_ending", ["", "悬" * 301])
+def test_author_bound_outline_fill_adopts_atomically_and_keeps_source_lineage(
+    tmp_path: Path, source_ending: str,
+) -> None:
+    _database, projects, productions, *_rest, project_id, chapter_id = _system(tmp_path / "author-fill.db")
+    production, outline, candidate, chapter = _create_ready_candidate(
+        projects, productions, project_id, chapter_id,
+        outline_content=_complete_outline().model_copy(update={"ending_cliffhanger": source_ending}),
+    )
+    request = AdoptCandidateRequest(
+        expected_candidate_revision=0,
+        expected_candidate_content_sha256=candidate.current_version.content_sha256,
+        expected_chapter_revision=chapter.revision,
+        expected_chapter_content_sha256=text_sha256(chapter.content),
+        adopt_bound_outline=True, idempotency_key="author-fill-adopt",
+        author_bound_outline_fill=AuthorBoundOutlineFill(ending_cliffhanger="😀" * 300),
+    )
+    outcome = productions.adopt_candidate(production_id=production.id, candidate_id=candidate.id, request=request)
+    saved = projects.get_chapter(chapter_id)
+    assert saved.content == candidate.current_version.content
+    assert saved.revision == chapter.revision + 1
+    assert saved.ending_cliffhanger == "😀" * 300
+    assert saved.opening_hook == outline.current_version.content.opening_hook
+    assert productions.get_bound_outline(production.id, candidate.id) == outline.current_version
+    assert outcome.source_outline_version_id == outline.current_version.id
+    assert outcome.source_outline_content_sha256 == outline.current_version.content_sha256
+    detail = outcome.adoption_detail["bound_outline"]
+    assert detail["outline_version_id"] == outline.current_version.id
+    assert detail["author_filled_fields"] == ["ending_cliffhanger"]
+    assert detail["author_fill"] == {"ending_cliffhanger": "😀" * 300}
+    assert productions.adopt_candidate(production_id=production.id, candidate_id=candidate.id, request=request).id == outcome.id
+    with pytest.raises(ChapterProductionConflictError, match="idempotency_key_reused"):
+        productions.adopt_candidate(
+            production_id=production.id, candidate_id=candidate.id,
+            request=request.model_copy(update={
+                "author_bound_outline_fill": AuthorBoundOutlineFill(ending_cliffhanger="另一个结局"),
+            }),
+        )
+    assert projects.transition_chapter(
+        chapter_id, TransitionChapterRequest(target_status=ChapterStatus.REVIEWING, expected_revision=saved.revision),
+    ).status == ChapterStatus.REVIEWING
+
+
+def test_author_bound_outline_fill_cannot_overwrite_existing_author_field(tmp_path: Path) -> None:
+    _database, projects, productions, *_rest, project_id, chapter_id = _system(tmp_path / "author-fill-overwrite.db")
+    projects.update_chapter_brief(chapter_id, UpdateChapterBriefRequest(
+        expected_revision=0, reader_promise="作者原本的承诺",
+        opening_hook="", state_change="", ending_cliffhanger="",
+    ))
+    production, _outline, candidate, chapter = _create_ready_candidate(projects, productions, project_id, chapter_id)
+    before = productions.get_snapshot(production.id)
+    with pytest.raises(ChapterProductionConflictError, match="bound_outline_author_overwrite"):
+        productions.adopt_candidate(
+            production_id=production.id, candidate_id=candidate.id,
+            request=AdoptCandidateRequest(
+                expected_candidate_revision=0,
+                expected_candidate_content_sha256=candidate.current_version.content_sha256,
+                expected_chapter_revision=chapter.revision,
+                expected_chapter_content_sha256=text_sha256(chapter.content),
+                adopt_bound_outline=True, idempotency_key="cannot-replace-author",
+                author_bound_outline_fill=AuthorBoundOutlineFill(
+                    reader_promise="不应覆盖", ending_cliffhanger="其他空项也不应部分写入",
+                ),
+            ),
+        )
+    assert projects.get_chapter(chapter_id) == chapter
+    assert productions.get_snapshot(production.id) == before
+
+
+def test_api_author_bound_outline_fill_validates_and_reports_existing_field_conflict(tmp_path: Path) -> None:
+    database_path = tmp_path / "author-fill-api.db"
+    _database, projects, productions, *_rest, project_id, chapter_id = _system(database_path)
+    projects.update_chapter_brief(chapter_id, UpdateChapterBriefRequest(
+        expected_revision=0, reader_promise="保留作者承诺",
+        opening_hook="", state_change="", ending_cliffhanger="",
+    ))
+    production, _outline, candidate, chapter = _create_ready_candidate(projects, productions, project_id, chapter_id)
+    body = {
+        "expected_candidate_revision": 0,
+        "expected_candidate_content_sha256": candidate.current_version.content_sha256,
+        "expected_chapter_revision": chapter.revision,
+        "expected_chapter_content_sha256": text_sha256(chapter.content),
+        "adopt_bound_outline": True, "idempotency_key": "api-author-fill",
+    }
+    url = f"/api/chapter-productions/{production.id}/candidates/{candidate.id}/adopt"
+    before = productions.get_snapshot(production.id)
+    with TestClient(create_app(database_path, defer_job_runtime=True)) as client:
+        for fill in ({"ending_cliffhanger": " \n"}, {"ending_cliffhanger": "悬" * 301}, {"unknown": "不能混入"}):
+            assert client.post(url, json={**body, "author_bound_outline_fill": fill}).status_code == 422
+        refused = client.post(url, json={
+            **body, "author_bound_outline_fill": {"reader_promise": "试图覆盖作者内容"},
+        })
+        assert refused.status_code == 409
+        assert refused.json()["detail"]["code"] == "bound_outline_author_overwrite"
+        assert "不能" in refused.json()["detail"]["message"]
+        assert projects.get_chapter(chapter_id) == chapter
+        assert productions.get_snapshot(production.id) == before
+        adopted = client.post(url, json={
+            **body, "author_bound_outline_fill": {"ending_cliffhanger": "作者精简的悬念"},
+        })
+        assert adopted.status_code == 200, adopted.text
+        assert adopted.json()["adoption_detail"]["bound_outline"]["author_filled_fields"] == ["ending_cliffhanger"]
+        assert projects.get_chapter(chapter_id).reader_promise == chapter.reader_promise
+        assert projects.get_chapter(chapter_id).ending_cliffhanger == "作者精简的悬念"

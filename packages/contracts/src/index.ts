@@ -3193,6 +3193,10 @@ export interface CreateChapterProductionInput {
   expected_chapter_content_sha256: string
 }
 
+export interface RestartChapterProductionInput extends CreateChapterProductionInput {
+  expected_production_revision: number
+}
+
 export interface GenerateChapterOutlineInput {
   author_intent: string
   token_budget: number
@@ -3302,10 +3306,20 @@ export interface ReviewChapterCandidateInput extends ChapterCandidateGuard {
 export interface SubmitChapterCandidateReviewJobInput
   extends ReviewChapterCandidateInput, ConfirmChapterProductionOutboundInput {}
 
+export interface AuthorBoundOutlineFill {
+  reader_promise?: string
+  opening_hook?: string
+  state_change?: string
+  emotional_payoff?: string
+  ending_cliffhanger?: string
+}
+
 export interface AdoptChapterProductionCandidateInput extends ChapterCandidateGuard {
   expected_chapter_revision: number
   expected_chapter_content_sha256: string
   mode: ChapterAdoptionMode
+  adopt_bound_outline?: boolean
+  author_bound_outline_fill?: AuthorBoundOutlineFill | null
   candidate_selection: ChapterTextSelection | null
   chapter_selection: ChapterTextSelection | null
   idempotency_key: string
@@ -3495,6 +3509,12 @@ export interface ComicSeasonDraft {
   adaptation_strategy: string
   character_recomposition: string[]
   episode_outlines: ComicEpisodeOutlineDraft[]
+}
+
+export interface ReviseComicOutlineInput {
+  expected_revision: number
+  version_id: string
+  content: ComicEpisodeOutlineDraft
 }
 
 export interface ComicEpisodeScriptDraft {
