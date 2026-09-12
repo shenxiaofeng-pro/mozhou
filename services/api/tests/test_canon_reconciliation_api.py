@@ -6,10 +6,19 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.canon_reconciliation.models import AuthorPreferenceCandidateDraft
+from app.canon_reconciliation.repository import (
+    CanonReconciliationConflictError,
+    CanonReconciliationRepository,
+)
 from app.chapter_production.models import (
     AdoptCandidateRequest,
     AdoptionMode,
+    CandidateVersionOperation,
     ChapterOutline,
+    EditableTextSelection,
+    MergeCandidatesRequest,
+    MergeSource,
     ModelTrace,
 )
 from app.context import CreativeContextPurpose
@@ -135,6 +144,61 @@ def test_wrong_approval_hash_rolls_back_every_side_effect(tmp_path: Path) -> Non
         assert connection.execute(
             "SELECT COUNT(*) FROM jobs WHERE workflow = 'canon_reconciliation_v1'"
         ).fetchone()[0] == 0
+
+
+def test_canon_uses_project_actors_and_never_materializes_unknown_subjects(tmp_path: Path) -> None:
+    database_path = tmp_path / "multiple-actors.db"
+    app = create_app(database_path, defer_job_runtime=True)
+    with TestClient(app) as client:
+        project_id, chapter = _reviewing_chapter(client)
+        entity = client.post(f"/api/projects/{project_id}/story-entities", json={
+            "kind": "character", "name": "阿尔忒弥斯",
+        })
+        assert entity.status_code == 201, entity.text
+        body = (
+            "沈砚获得十枚灵石。林雪获得一百金币。沈砚与林雪结盟。"
+            "沈砚离开青云城。林雪抵达白塔。阿尔忒弥斯进入银城。有人受伤。"
+        )
+        chapter = client.patch(f"/api/chapters/{chapter['id']}", json={
+            "content": body, "expected_revision": chapter["revision"],
+        }).json()
+        approved = client.post(f"/api/chapters/{chapter['id']}/transition", json={
+            "target_status": "approved", "expected_revision": chapter["revision"],
+            "expected_content_sha256": _sha(body),
+        })
+        assert approved.status_code == 200, approved.text
+        assert app.state.job_runtime.run_once()
+        snapshot = client.get(
+            f"/api/projects/{project_id}/chapters/{chapter['id']}/canon-reconciliation/latest"
+        ).json()
+        assert snapshot["reconciliation"]["state"] == "ready"
+        candidates = snapshot["canon_candidates"]
+        assert len([item for item in candidates if item["kind"] == "resource_state"]) == 2
+        assert len([item for item in candidates if item["kind"] == "location_state"]) == 3
+        assert any("主体待核对" in item["summary"] for item in candidates)
+        assert not any(item["kind"] == "character_state" for item in candidates)
+        with Database(database_path).connect() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM canon_records").fetchone()[0] == 0
+        decided = client.post(
+            f"/api/projects/{project_id}/canon-reconciliations/"
+            f"{snapshot['reconciliation']['id']}/decisions",
+            json={
+                "reconciliation_id": snapshot["reconciliation"]["id"],
+                "expected_reconciliation_revision": snapshot["reconciliation"]["revision"],
+                "idempotency_key": "author-confirms-real-actors-only",
+                "canon_decisions": [{
+                    "candidate_id": item["id"], "expected_revision": item["revision"],
+                    "action": "accept",
+                } for item in candidates],
+                "preference_decisions": [],
+            },
+        )
+        assert decided.status_code == 200, decided.text
+        with Database(database_path).connect() as connection:
+            names = {row[0] for row in connection.execute(
+                "SELECT name FROM story_entities WHERE kind = 'character'"
+            )}
+            assert names == {"阿尔忒弥斯", "沈砚", "林雪"}
 
 
 def test_reopened_chapter_stales_ready_reconciliation_before_any_canon_write(
@@ -592,7 +656,14 @@ def test_failed_canon_reconciliation_can_resume_after_transient_error(
         assert client.get(f"/api/jobs/{job_id}").json()["state"] == "succeeded"
 
 
-def test_whole_ai_candidate_can_yield_confirmed_compact_preference(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "edit_path", [
+        "manuscript", "candidate", "undo", "ai_rewrite", "ai_rewrite_then_author", "merge",
+    ],
+)
+def test_whole_ai_candidate_can_yield_confirmed_compact_preference(
+    tmp_path: Path, edit_path: str,
+) -> None:
     database_path = tmp_path / "preference.db"
     app = create_app(database_path, defer_job_runtime=True)
     with TestClient(app) as client:
@@ -656,6 +727,81 @@ def test_whole_ai_candidate_can_yield_confirmed_compact_preference(tmp_path: Pat
             label="AI 正文候选",
             trace=_trace(CreativeContextPurpose.DRAFT),
         )
+        model_version = candidate.current_version
+        other_version = productions.create_draft_candidate(
+            production_id=production.id, outline_candidate_id=outline.id,
+            expected_outline_revision=outline.current_version.revision,
+            expected_outline_content_sha256=outline.current_version.content_sha256,
+            content=ai_body, label="不可混用的另一份候选",
+            trace=_trace(CreativeContextPurpose.DRAFT),
+        ).current_version
+        baseline_body = ai_body
+        final_body = "沈砚收起车票，直奔南平老厂。"
+        if edit_path != "manuscript":
+            candidate = productions.replace_candidate_selection(
+                production_id=production.id,
+                candidate_id=candidate.id,
+                expected_candidate_revision=candidate.current_version.revision,
+                expected_candidate_content_sha256=candidate.current_version.content_sha256,
+                selection=EditableTextSelection(
+                    start_char=0, end_char=len(ai_body),
+                    selected_text_sha256=_sha(ai_body),
+                ),
+                replacement=final_body,
+                operation=CandidateVersionOperation.AUTHOR_EDIT,
+                instruction="作者压缩解释",
+            )
+        if edit_path == "undo":
+            candidate = productions.undo_candidate(
+                production_id=production.id, candidate_id=candidate.id,
+                expected_candidate_revision=candidate.current_version.revision,
+                expected_candidate_content_sha256=candidate.current_version.content_sha256,
+                target_version_id=model_version.id,
+            )
+            final_body = ai_body
+        if edit_path.startswith("ai_rewrite"):
+            baseline_body = "这是模型重新补写的背景。" * 10
+            candidate = productions.replace_candidate_selection(
+                production_id=production.id, candidate_id=candidate.id,
+                expected_candidate_revision=candidate.current_version.revision,
+                expected_candidate_content_sha256=candidate.current_version.content_sha256,
+                selection=EditableTextSelection(
+                    start_char=0, end_char=len(final_body),
+                    selected_text_sha256=_sha(final_body),
+                ),
+                replacement=baseline_body, operation=CandidateVersionOperation.LOCAL_REWRITE,
+                instruction="模型补足背景", trace=_trace(CreativeContextPurpose.DRAFT),
+            )
+            model_version = candidate.current_version
+            if edit_path == "ai_rewrite_then_author":
+                candidate = productions.replace_candidate_selection(
+                    production_id=production.id, candidate_id=candidate.id,
+                    expected_candidate_revision=candidate.current_version.revision,
+                    expected_candidate_content_sha256=candidate.current_version.content_sha256,
+                    selection=EditableTextSelection(
+                        start_char=0, end_char=len(baseline_body),
+                        selected_text_sha256=_sha(baseline_body),
+                    ),
+                    replacement=final_body, operation=CandidateVersionOperation.AUTHOR_EDIT,
+                    instruction="作者再次压缩",
+                )
+            else:
+                final_body = baseline_body
+        if edit_path == "merge":
+            candidate = productions.merge_candidates(
+                production_id=production.id,
+                request=MergeCandidatesRequest(sources=[
+                    MergeSource(
+                        candidate_id=version.candidate_id,
+                        candidate_version_id=version.id,
+                        candidate_revision=version.revision,
+                        candidate_content_sha256=version.content_sha256,
+                        start_char=0, end_char=len(version.content),
+                        selected_text_sha256=_sha(version.content),
+                    ) for version in (candidate.current_version, other_version)
+                ]),
+            )
+            final_body = candidate.current_version.content
         outcome = productions.adopt_candidate(
             production_id=production.id,
             candidate_id=candidate.id,
@@ -668,14 +814,15 @@ def test_whole_ai_candidate_can_yield_confirmed_compact_preference(tmp_path: Pat
                 idempotency_key="adopt-whole-for-preference",
             ),
         )
-        final_body = "沈砚收起车票，直奔南平老厂。"
-        chapter = client.patch(
-            f"/api/chapters/{chapter['id']}",
-            json={
-                "content": final_body,
-                "expected_revision": outcome.final_chapter_revision,
-            },
-        ).json()
+        chapter = client.get(f"/api/chapters/{chapter['id']}").json()
+        if edit_path == "manuscript":
+            chapter = client.patch(
+                f"/api/chapters/{chapter['id']}",
+                json={
+                    "content": final_body,
+                    "expected_revision": outcome.final_chapter_revision,
+                },
+            ).json()
         chapter = client.patch(
             f"/api/chapters/{chapter['id']}/brief",
             json={
@@ -706,10 +853,46 @@ def test_whole_ai_candidate_can_yield_confirmed_compact_preference(tmp_path: Pat
             "/canon-reconciliation/latest"
         )
         snapshot = client.get(latest_url).json()
+        assert snapshot["reconciliation"]["state"] == "ready"
+        if edit_path == "merge":
+            assert snapshot["preference_candidates"] == []
+            assert snapshot["reconciliation"]["preference_skip_reason"]
+            return
+        if edit_path in {"undo", "ai_rewrite"}:
+            assert snapshot["preference_candidates"] == []
+            assert snapshot["reconciliation"]["preference_skip_reason"] == "author_kept_ai_candidate"
+            assert client.get(f"/api/projects/{project_id}/author-preferences").json() == []
+            return
         assert snapshot["preference_candidates"]
         preference = snapshot["preference_candidates"][0]
         assert preference["dimension"] == "pacing"
+        assert preference["source_candidate_version_id"] == model_version.id
+        assert preference["candidate_content_sha256"] == model_version.content_sha256
+        assert preference["comparison_metrics"]["candidate_characters"] == len(baseline_body)
+        assert client.get(f"/api/projects/{project_id}/author-preferences").json() == []
         assert ai_body not in preference["compact_rule"]
+        if edit_path == "candidate":
+            draft = AuthorPreferenceCandidateDraft.model_validate({
+                key: preference[key] for key in AuthorPreferenceCandidateDraft.model_fields
+            })
+            with Database(database_path).connect() as connection:
+                approval = connection.execute(
+                    "SELECT * FROM chapter_approvals WHERE source_writing_outcome_id = ?",
+                    (outcome.id,),
+                ).fetchone()
+                assert approval is not None
+                for forged_version in (candidate.current_version, other_version):
+                    forged = draft.model_copy(update={
+                        "source_candidate_version_id": forged_version.id,
+                        "candidate_content_sha256": forged_version.content_sha256,
+                    })
+                    with pytest.raises(
+                        CanonReconciliationConflictError,
+                        match="preference_model_baseline_not_eligible",
+                    ):
+                        CanonReconciliationRepository._validate_preference_source(
+                            connection, approval, forged,
+                        )
 
         response = client.post(
             f"/api/projects/{project_id}/canon-reconciliations/"

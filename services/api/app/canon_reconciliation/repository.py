@@ -93,6 +93,40 @@ def canonical_sha256(value: object) -> str:
     return text_sha256(canonical_json(value))
 
 
+def model_preference_baseline(
+    connection: Connection, *, candidate_id: str, version_id: str,
+) -> Row | None:
+    """Resolve effective content ancestry, never learn AI rewrites or merged authorship."""
+    current_id: str | None = version_id
+    previous_revision: int | None = None
+    # Bound corrupt/very long histories without accepting an unverified source.
+    for _ in range(1_000):
+        row = connection.execute(
+            """
+            SELECT *, id AS candidate_version_id, content AS candidate_content,
+                   content_sha256 AS candidate_content_sha256
+            FROM chapter_draft_candidate_versions WHERE id = ? AND candidate_id = ?
+            """,
+            (current_id, candidate_id),
+        ).fetchone()
+        if row is None or text_sha256(str(row["content"])) != row["content_sha256"]:
+            return None
+        revision = int(row["revision"])
+        if previous_revision is not None and revision >= previous_revision:
+            return None
+        if row["operation"] in {"model_draft", "local_rewrite"}:
+            return row if row["provider"] is not None and row["model"] is not None else None
+        if row["operation"] not in {"author_edit", "undo"}:
+            return None
+        previous_revision = revision
+        current_id = row[
+            "restored_from_version_id" if row["operation"] == "undo" else "parent_version_id"
+        ]
+        if current_id is None:
+            return None
+    return None
+
+
 def _load_json_object(value: str) -> dict[str, object]:
     loaded = json.loads(value)
     if not isinstance(loaded, dict):
@@ -541,24 +575,34 @@ class CanonReconciliationRepository:
             JOIN chapter_productions production ON production.id = outcome.production_id
             JOIN chapter_draft_candidate_versions version
               ON version.id = outcome.candidate_version_id
-            WHERE outcome.id = ? AND outcome.candidate_version_id = ?
+            WHERE outcome.id = ?
             """,
             (
                 candidate.source_writing_outcome_id,
-                candidate.source_candidate_version_id,
             ),
         ).fetchone()
         if source is None:
             raise CanonReconciliationConflictError("preference_source_not_found")
         if (
             source["chapter_id"] != approval["chapter_id"]
+            or source["id"] != approval["source_writing_outcome_id"]
             or source["decision"] != "adopted"
             or source["adoption_mode"] != "whole"
-            or source["candidate_content_sha256"] != candidate.candidate_content_sha256
             or source["source_version_content_sha256"]
-            != candidate.candidate_content_sha256
+            != source["candidate_content_sha256"]
+            or source["final_chapter_content_sha256"] != source["candidate_content_sha256"]
         ):
             raise CanonReconciliationConflictError("preference_source_not_eligible")
+        baseline = model_preference_baseline(
+            connection, candidate_id=str(source["candidate_id"]),
+            version_id=str(source["candidate_version_id"]),
+        )
+        if (
+            baseline is None
+            or baseline["id"] != candidate.source_candidate_version_id
+            or baseline["content_sha256"] != candidate.candidate_content_sha256
+        ):
+            raise CanonReconciliationConflictError("preference_model_baseline_not_eligible")
         ancestry = connection.execute(
             """
             WITH RECURSIVE ancestry(id, parent_version_id) AS (

@@ -16,7 +16,7 @@ from app.context import (
 from app.jobs.models import Job
 from app.jobs.repository import JobRepository
 from app.jobs.runtime import JobExecutionContext, JobExecutionError
-from app.models import ChapterStatus, DirectorSceneBeat, RollingChapterPlanContent
+from app.models import ChapterStatus, DirectorSceneBeat, RollingChapterPlanContent, StoryEntityKind
 from app.repository import ProjectRepository
 
 from .extractor import (
@@ -46,6 +46,7 @@ from .repository import (
     CanonReconciliationRepository,
     CanonReconciliationSourceChangedError,
     canonical_sha256,
+    model_preference_baseline,
 )
 
 
@@ -149,6 +150,10 @@ class CanonReconciliationService:
                 approved_body=approved_body,
                 approved_sha256=approval.chapter_content_sha256,
                 default_event_year=workspace.project.rebirth_year,
+                character_names=[
+                    entity.name for entity in workspace.story_entities
+                    if entity.kind == StoryEntityKind.CHARACTER
+                ],
             )
             preferences, skip_reason = self._preference_candidates(
                 approval_id=approval.id,
@@ -471,6 +476,7 @@ class CanonReconciliationService:
         approved_body: str,
         approved_sha256: str,
         default_event_year: int | None,
+        character_names: list[str],
     ) -> list[CanonDeltaCandidateDraft]:
         existing = {
             (record.kind, record.subject_key.casefold()): record
@@ -480,6 +486,7 @@ class CanonReconciliationService:
         for extracted in extract_canon_candidates(
             approved_body,
             default_event_year=default_event_year,
+            character_names=character_names,
         ):
             kind = CanonKind(extracted.kind)
             record = existing.get((kind, extracted.subject_key.casefold()))
@@ -607,4 +614,10 @@ class CanonReconciliationService:
                 """,
                 (row["approval_version_id"], row["chapter_version_id"]),
             ).fetchone()
-        return row if ancestry is not None else None
+            if ancestry is None:
+                return None
+            return model_preference_baseline(
+                connection,
+                candidate_id=str(row["candidate_id"]),
+                version_id=str(row["candidate_version_id"]),
+            )

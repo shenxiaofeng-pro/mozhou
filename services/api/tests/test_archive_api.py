@@ -7,10 +7,15 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+import app.canon_reconciliation.repository as canon_repository
+import app.canon_reconciliation.service as canon_service
+from app.archive import _m39_preference_baseline_is_valid
 from app.chapter_production.models import (
     AdoptCandidateRequest,
     AdoptionMode,
+    CandidateVersionOperation,
     ChapterOutline,
+    EditableTextSelection,
     ModelTrace,
 )
 from app.context import (
@@ -331,6 +336,7 @@ def _m34_trace(
 
 def _m34_preference_archive(
     client: TestClient,
+    *, edit_in_candidate: bool = False,
 ) -> tuple[dict[str, object], dict[str, str]]:
     workspace = client.post(
         "/api/projects",
@@ -405,6 +411,18 @@ def _m34_preference_archive(
             purpose=CreativeContextPurpose.DRAFT,
         ),
     )
+    if edit_in_candidate:
+        candidate = productions.replace_candidate_selection(
+            production_id=production.id, candidate_id=candidate.id,
+            expected_candidate_revision=candidate.current_version.revision,
+            expected_candidate_content_sha256=candidate.current_version.content_sha256,
+            selection=EditableTextSelection(
+                start_char=0, end_char=len(ai_body),
+                selected_text_sha256=hashlib.sha256(ai_body.encode()).hexdigest(),
+            ),
+            replacement="沈砚收起车票，在候车室里回忆老厂的往事，几次起身后又犹豫着坐下。",
+            operation=CandidateVersionOperation.AUTHOR_EDIT, instruction="作者压缩候选",
+        )
     outcome = productions.adopt_candidate(
         production_id=production.id,
         candidate_id=candidate.id,
@@ -1623,12 +1641,13 @@ def test_m34_archive_round_trip_accepts_author_edited_canon_candidate(
     assert restored.status_code == 201, restored.text
 
 
+@pytest.mark.parametrize("edit_in_candidate", [False, True])
 def test_m34_archive_round_trip_rebinds_confirmed_preference_sources(
-    tmp_path: Path,
+    tmp_path: Path, edit_in_candidate: bool,
 ) -> None:
     database_path = tmp_path / "m34-preference-round-trip.db"
     with TestClient(create_app(database_path, defer_job_runtime=True)) as client:
-        archive, old_ids = _m34_preference_archive(client)
+        archive, old_ids = _m34_preference_archive(client, edit_in_candidate=edit_in_candidate)
         restored = client.post(
             "/api/project-imports",
             content=canonical_json(archive),
@@ -1701,6 +1720,68 @@ def test_m34_archive_round_trip_rebinds_confirmed_preference_sources(
     ).hexdigest()
     response = json.loads(decision["response_json"])
     assert response["confirmed_preference_ids"] == [preference["id"]]
+
+
+def test_legacy_candidate_edit_preference_archive_remains_importable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def legacy_baseline(
+        connection: sqlite3.Connection, *, candidate_id: str, version_id: str,
+    ) -> sqlite3.Row | None:
+        return connection.execute(
+            """
+            SELECT *, id AS candidate_version_id, content AS candidate_content,
+                   content_sha256 AS candidate_content_sha256
+            FROM chapter_draft_candidate_versions WHERE id = ? AND candidate_id = ?
+            """, (version_id, candidate_id),
+        ).fetchone()
+
+    with TestClient(create_app(tmp_path / "legacy-edit.db", defer_job_runtime=True)) as client:
+        with monkeypatch.context() as legacy:
+            legacy.setattr(canon_repository, "model_preference_baseline", legacy_baseline)
+            legacy.setattr(canon_service, "model_preference_baseline", legacy_baseline)
+            archive, _ids = _m34_preference_archive(client, edit_in_candidate=True)
+        restored = client.post(
+            "/api/project-imports", content=canonical_json(archive),
+            headers={"Content-Type": "application/json"},
+        )
+        assert restored.status_code == 201, restored.text
+
+
+def test_archive_model_baseline_rejects_siblings_and_respects_undo_and_ai_boundary() -> None:
+    def version(
+        revision: int, operation: str, parent: str | None = None,
+        *, restored: str | None = None, candidate_id: str = "candidate",
+    ) -> dict[str, object]:
+        return {
+            "candidate_id": candidate_id, "revision": revision, "operation": operation,
+            "parent_version_id": parent, "restored_from_version_id": restored,
+            "provider": "test", "model": "fixture", "content_sha256": "a" * 64,
+        }
+
+    versions = {
+        "model": version(0, "model_draft"),
+        "edit": version(1, "author_edit", "model"),
+        "rewrite": version(2, "local_rewrite", "edit"),
+        "final_edit": version(3, "author_edit", "rewrite"),
+        "undo": version(4, "undo", "final_edit", restored="edit"),
+        "sibling": version(0, "model_draft", candidate_id="other"),
+        "merge": version(5, "merge"),
+    }
+    outcome = {
+        "candidate_id": "candidate", "candidate_version_id": "final_edit",
+        "candidate_content_sha256": "a" * 64,
+    }
+    assert _m39_preference_baseline_is_valid(versions, outcome, "rewrite")
+    assert not _m39_preference_baseline_is_valid(versions, outcome, "model")
+    assert not _m39_preference_baseline_is_valid(versions, outcome, "sibling")
+    # Legacy direct author-edit baselines remain valid without widening the ancestry path.
+    assert _m39_preference_baseline_is_valid(versions, outcome, "final_edit")
+    outcome["candidate_version_id"] = "undo"
+    assert _m39_preference_baseline_is_valid(versions, outcome, "model")
+    assert not _m39_preference_baseline_is_valid(versions, outcome, "rewrite")
+    outcome["candidate_version_id"] = "merge"
+    assert not _m39_preference_baseline_is_valid(versions, outcome, "model")
 
 
 def test_m34_archive_restore_interrupts_pending_canon_work(tmp_path: Path) -> None:

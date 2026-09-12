@@ -926,6 +926,7 @@ export function ChapterFeedbackPanel({
       {activeSnapshot?.reconciliation.state === 'ready' ? (
         <p className="chapter-feedback-status" role="status">
           已生成 {activeSnapshot.canon_candidates.length} 条事实与 {activeSnapshot.preference_candidates.length} 条偏好候选。
+          <small>本地规则可能遗漏事实；每类最多 12 条、总计最多 100 条，同一对象的重复状态以最后一次为准，请对照正文确认。</small>
         </p>
       ) : null}
 

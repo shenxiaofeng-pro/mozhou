@@ -2621,6 +2621,44 @@ def _validate_m33_archive_rows(tables: dict[str, Any]) -> None:
                 raise InvalidProjectArchiveError("invalid_chapter_writing_outcome_version")
 
 
+def _m39_preference_baseline_is_valid(
+    versions: dict[str, dict[str, Any]],
+    outcome: dict[str, Any],
+    source_version_id: str,
+) -> bool:
+    """Accept legacy adopted baselines or the effective model ancestor, never a sibling."""
+    current_id = str(outcome["candidate_version_id"])
+    source = versions.get(source_version_id)
+    if source is None or source["candidate_id"] != outcome["candidate_id"]:
+        return False
+    if current_id == source_version_id:
+        # Historical archives used the adopted version even after candidate-side edits.
+        return bool(source["content_sha256"] == outcome["candidate_content_sha256"])
+    previous_revision: int | None = None
+    for _ in range(1_000):
+        row = versions.get(current_id)
+        if row is None or row["candidate_id"] != outcome["candidate_id"]:
+            return False
+        revision = int(row["revision"])
+        if previous_revision is not None and revision >= previous_revision:
+            return False
+        if row["operation"] in {"model_draft", "local_rewrite"}:
+            return (
+                current_id == source_version_id
+                and row["provider"] is not None and row["model"] is not None
+            )
+        if row["operation"] not in {"author_edit", "undo"}:
+            return False
+        previous_revision = revision
+        next_id = row[
+            "restored_from_version_id" if row["operation"] == "undo" else "parent_version_id"
+        ]
+        if next_id is None:
+            return False
+        current_id = str(next_id)
+    return False
+
+
 def _m34_scope_is_valid(
     row: dict[str, Any],
     *,
@@ -3059,10 +3097,14 @@ def _validate_m34_archive_rows(tables: dict[str, Any]) -> None:
                 != preference_approval_row["chapter_id"]
                 or candidate_outcome_row["decision"] != "adopted"
                 or candidate_outcome_row["adoption_mode"] != "whole"
-                or candidate_outcome_row["candidate_version_id"]
-                != preference_candidate_model.source_candidate_version_id
-                or candidate_outcome_row["candidate_content_sha256"]
-                != preference_candidate_model.candidate_content_sha256
+                or preference_approval_row["source_writing_outcome_id"]
+                != candidate_outcome_row["id"]
+                or candidate_outcome_row["final_chapter_content_sha256"]
+                != candidate_outcome_row["candidate_content_sha256"]
+                or not _m39_preference_baseline_is_valid(
+                    draft_versions, candidate_outcome_row,
+                    preference_candidate_model.source_candidate_version_id,
+                )
                 or source_draft_version_row["content_sha256"]
                 != preference_candidate_model.candidate_content_sha256
                 or preference_candidate_model.final_content_sha256

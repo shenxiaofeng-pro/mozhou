@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Literal
 
@@ -50,7 +51,22 @@ class ExtractedPreferenceCandidate:
 
 
 _SENTENCE_PATTERN = re.compile(r"[^。！？!?；;\n]+[。！？!?；;]?")
-_NAME_PATTERN = re.compile(r"[\u3400-\u9fffA-Za-z·]{2,12}")
+_ACTOR_ACTIONS = (
+    "与", "和", "同", "受伤", "死亡", "失踪", "成为", "决定", "苏醒",
+    "获得", "得到", "失去", "耗尽", "花费", "来到", "抵达", "进入", "离开",
+    "占领", "搬到", "逃出", "得知", "发现", "知晓", "明白", "意识到",
+    "记得", "重生", "突破", "晋升", "结盟", "决裂", "背叛", "信任",
+    "敌对", "订婚", "联手",
+)
+_ACTOR_PATTERN = re.compile(
+    r"^([\u3400-\u9fff]{2,4}?)(?=" + "|".join(_ACTOR_ACTIONS) + r")"
+)
+_UNKNOWN_ACTORS = {
+    "有人", "众人", "大家", "他们", "她们", "我们", "你们", "自己", "对方",
+    "主角", "那人", "此人", "少年", "少女", "男子", "女子", "年轻人",
+    "明天", "今天", "昨天", "突然", "终于", "随后", "当时",
+}
+MAX_CANDIDATES_PER_KIND = 12
 _YEAR_PATTERN = re.compile(r"(?<!\d)((?:18|19|20|21)\d{2})(?!\d)")
 
 _KEYWORDS: dict[CanonKindValue, tuple[str, ...]] = {
@@ -98,24 +114,27 @@ def sentence_spans(body: str, *, max_excerpt_characters: int = 1_200) -> list[Te
     return spans
 
 
-def _first_name(text: str, *, fallback: str = "主角") -> str:
-    match = _NAME_PATTERN.search(text)
-    if match is None:
-        return fallback
-    value = match.group(0)
+def _first_name(text: str, character_names: tuple[str, ...]) -> str | None:
+    value = text.lstrip("，, \t\n")
     for prefix in ("当年", "此时", "随后", "然而", "终于", "突然", "原来"):
-        if value.startswith(prefix) and len(value) > len(prefix) + 1:
-            value = value[len(prefix) :]
-    return value[:12] or fallback
+        if value.startswith(prefix):
+            value = value[len(prefix):].lstrip("，, ")
+    for name in character_names:
+        if value.startswith(name) and value[len(name):].startswith(_ACTOR_ACTIONS):
+            return name
+    match = _ACTOR_PATTERN.match(value)
+    if match is None or match.group(1) in _UNKNOWN_ACTORS:
+        return None
+    return match.group(1)
 
 
-def _two_names(text: str) -> tuple[str, str]:
-    names = [match.group(0)[:12] for match in _NAME_PATTERN.finditer(text)]
-    if len(names) >= 2:
-        return names[0], names[1]
-    if names:
-        return names[0], "对方"
-    return "主角", "对方"
+def _two_names(text: str, character_names: tuple[str, ...]) -> tuple[str, str] | None:
+    source = _first_name(text, character_names)
+    pair = re.search(r"(?:与|和|同)([^，。！？!?；;\n]+)", text)
+    target = _first_name(pair.group(1), character_names) if pair else None
+    if not source or not target or source == target:
+        return None
+    return source, target
 
 
 def _keyword(text: str, kind: CanonKindValue, fallback: str) -> str:
@@ -127,13 +146,20 @@ def _payload(
     text: str,
     *,
     default_event_year: int | None,
-) -> tuple[str, dict[str, object]]:
-    character = _first_name(text)
+    character_names: tuple[str, ...],
+) -> tuple[str, dict[str, object]] | None:
+    character = _first_name(text, character_names)
+    if not character and kind not in {"timeline_event", "story_thread"}:
+        return None
+    character = character or ""
     if kind == "character_state":
         state = _keyword(text, kind, "状态改变")
         return character, {"character_name": character, "state": state, "change": text}
     if kind == "relationship":
-        source, target = _two_names(text)
+        names = _two_names(text, character_names)
+        if names is None:
+            return None
+        source, target = names
         relation = _keyword(text, kind, "关系改变")
         return f"{source}→{target}", {
             "source_name": source,
@@ -200,37 +226,68 @@ def extract_canon_candidates(
     body: str,
     *,
     default_event_year: int | None = None,
+    character_names: Sequence[str] = (),
 ) -> list[ExtractedCanonCandidate]:
     """Conservative deterministic extraction; every result remains author-gated."""
 
-    spans = sentence_spans(body)
+    # The narrowest typed payload is future knowledge (500 code points).
+    # Keep an exact bounded excerpt rather than producing an invalid job result.
+    spans = sentence_spans(body, max_excerpt_characters=500)
     if not spans:
         return []
     results: list[ExtractedCanonCandidate] = []
+    names = tuple(sorted(set(character_names), key=lambda name: (-len(name), name)))
+    unknown_spans: set[int] = set()
     for kind, keywords in _KEYWORDS.items():
-        span = spans[0] if kind == "timeline_event" else next(
-            (
-                item
-                for item in spans
-                if any(keyword in item.excerpt for keyword in keywords)
-            ),
-            None,
-        )
-        if span is None:
-            continue
-        subject_key, payload = _payload(
-            kind,
-            span.excerpt,
-            default_event_year=default_event_year,
-        )
-        results.append(
-            ExtractedCanonCandidate(
+        by_subject: dict[str, ExtractedCanonCandidate] = {}
+        capped = False
+        for span in spans:
+            if kind != "timeline_event" and not any(
+                keyword in span.excerpt for keyword in keywords
+            ):
+                continue
+            extracted = _payload(
+                kind,
+                span.excerpt,
+                default_event_year=default_event_year,
+                character_names=names,
+            )
+            if extracted is None:
+                unknown_spans.add(span.start_char)
+                continue
+            subject_key, payload = extracted
+            identity = subject_key.casefold()
+            if identity not in by_subject and len(by_subject) >= MAX_CANDIDATES_PER_KIND:
+                capped = True
+                continue
+            notices = []
+            if identity in by_subject:
+                notices.append("同一对象仅保留最后一次变化，请核对前序事件")
+            if kind == "timeline_event" and span.start_char in unknown_spans:
+                notices.append("主体待核对，未生成对应人物事实")
+            summary = "；".join([*notices, span.excerpt])[:1_200]
+            by_subject[identity] = ExtractedCanonCandidate(
                 kind=kind,
                 subject_key=subject_key,
-                summary=span.excerpt,
+                summary=summary,
                 payload=payload,
                 evidence=span,
             )
+        items = list(by_subject.values())
+        if capped and items:
+            items[-1] = replace(
+                items[-1],
+                summary=(
+                    f"本类已达 {MAX_CANDIDATES_PER_KIND} 条上限，仍可能遗漏；"
+                    + items[-1].summary
+                )[:1_200],
+            )
+        results.extend(items)
+    if len(results) > 100:
+        results = results[:100]
+        results[-1] = replace(
+            results[-1],
+            summary=("已达事实候选总计上限 100 条，仍可能遗漏；" + results[-1].summary)[:1_200],
         )
     return results
 

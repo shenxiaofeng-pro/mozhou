@@ -63,3 +63,73 @@ def test_identical_ai_candidate_does_not_invent_author_preference() -> None:
     body = "风从旧站台吹过。"
 
     assert extract_preference_candidates(body, body) == []
+
+
+def test_chinese_actors_and_multiple_resources_and_locations() -> None:
+    body = (
+        "沈砚获得十枚灵石。林雪获得一百金币。沈砚与林雪结盟。"
+        "沈砚离开青云城。林雪抵达白塔。"
+    )
+
+    candidates = extract_canon_candidates(body)
+
+    resources = [item for item in candidates if item.kind == "resource_state"]
+    assert [(item.payload["owner_name"], item.payload["resource_name"]) for item in resources] == [
+        ("沈砚", "灵石"), ("林雪", "金币"),
+    ]
+    locations = [item for item in candidates if item.kind == "location_state"]
+    assert [(item.payload["subject_name"], item.payload["location"]) for item in locations] == [
+        ("沈砚", "青云城"), ("林雪", "白塔"),
+    ]
+    relation = next(item for item in candidates if item.kind == "relationship")
+    assert (relation.payload["source_name"], relation.payload["target_name"]) == ("沈砚", "林雪")
+
+
+def test_confirmed_actor_precedes_heuristics_and_unknown_actor_is_not_invented() -> None:
+    candidates = extract_canon_candidates(
+        "阿尔忒弥斯进入白塔。有人决定留下。众人受伤。",
+        character_names=["阿尔忒弥斯"],
+    )
+
+    location = next(item for item in candidates if item.kind == "location_state")
+    assert location.payload["subject_name"] == "阿尔忒弥斯"
+    assert not any(item.kind == "character_state" for item in candidates)
+    assert any("主体待核对" in item.summary for item in candidates)
+    assert all("主角" not in item.payload.values() for item in candidates)
+
+
+def test_same_actor_uses_last_state_and_each_kind_is_bounded_with_notice() -> None:
+    names = [f"角色{index}" for index in range(14)]
+    body = "沈砚进入青云城。沈砚抵达白塔。" + "".join(
+        f"{name}获得灵石。" for name in names
+    )
+
+    candidates = extract_canon_candidates(body, character_names=names)
+
+    locations = [item for item in candidates if item.kind == "location_state"]
+    assert len(locations) == 1
+    assert locations[0].payload["location"] == "白塔"
+    assert "最后一次" in locations[0].summary
+    resources = [item for item in candidates if item.kind == "resource_state"]
+    assert len(resources) == 12
+    assert any("上限" in item.summary for item in resources)
+    for item in candidates:
+        evidence = item.evidence
+        assert body[evidence.start_char:evidence.end_char] == evidence.excerpt
+
+
+def test_extraction_limits_fit_reconciliation_and_payload_contracts() -> None:
+    names = [f"角色{index}" for index in range(14)]
+    body = "".join(
+        f"{name}受伤，与林雪结盟，获得灵石，抵达白塔，发现未来秘密，记得前世突破。"
+        for name in names
+    ) + "".join(f"沈砚发现{word}。" for word in (
+        "谜团", "追查", "尚未", "伏笔", "暗示", "真相",
+    ))
+    candidates = extract_canon_candidates(body, character_names=names)
+
+    assert len(candidates) <= 100
+    assert any("总计上限" in item.summary for item in candidates)
+    long_candidates = extract_canon_candidates("沈砚记得前世，" + "旧事" * 700 + "。")
+    future = next(item for item in long_candidates if item.kind == "future_knowledge")
+    assert len(str(future.payload["knowledge"])) <= 500
