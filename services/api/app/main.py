@@ -263,6 +263,8 @@ from app.models import (
 )
 from app.pattern_adaptation.routes import pattern_adaptation_router
 from app.pattern_adaptation.service import PatternAdaptationService
+from app.project_trash.routes import project_trash_router
+from app.project_visibility import TRASH_ERROR, TRASH_MESSAGE, require_visible_project
 from app.providers import (
     ActivateModelProfileRequest,
     AiOutboundPreview,
@@ -579,6 +581,7 @@ def create_app(
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
+        dependencies=[Depends(require_visible_project)],
     )
     application.include_router(writing_pattern_router)
     application.include_router(pattern_adaptation_router)
@@ -586,6 +589,7 @@ def create_app(
     application.include_router(plan_rebase_router)
     application.include_router(chapter_production_router)
     application.include_router(canon_reconciliation_router)
+    application.include_router(project_trash_router)
 
     @application.exception_handler(OriginalityGateBlockedError)
     async def creative_safety_gate_error(
@@ -627,6 +631,10 @@ def create_app(
         _request: Request,
         _error: sqlite3.DatabaseError,
     ) -> JSONResponse:
+        if isinstance(_error, sqlite3.IntegrityError) and str(_error) == TRASH_ERROR:
+            return JSONResponse(
+                status_code=409, content={"detail": TRASH_MESSAGE, "code": TRASH_ERROR}
+            )
         diagnostics.events.system_event(
             event="database_operation_failed",
             level="error",

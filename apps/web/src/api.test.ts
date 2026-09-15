@@ -14,6 +14,42 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it('sends project trash confirmation tokens only in explicit lifecycle requests', async () => {
+  vi.mocked(isTauri).mockReturnValue(false)
+  vi.stubEnv('VITE_API_BASE_URL', 'http://127.0.0.1:8765')
+  const request = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}', { status: 200 })))
+  vi.stubGlobal('fetch', request)
+  const confirmation = { expected_impact_sha256: 'hash', confirm_title: '测试作品' }
+  await api.getProjectTrashImpact('project/id')
+  await api.moveProjectToTrash('project/id', confirmation)
+  await api.listProjectTrash()
+  await api.restoreTrashedProject('project/id', 'token')
+  await api.deleteTrashedProject('project/id', { ...confirmation, expected_trash_token: 'token' })
+  expect(request.mock.calls.map(([url]) => url)).toEqual([
+    'http://127.0.0.1:8765/api/projects/project%2Fid/trash-impact',
+    'http://127.0.0.1:8765/api/projects/project%2Fid/trash',
+    'http://127.0.0.1:8765/api/project-trash',
+    'http://127.0.0.1:8765/api/project-trash/project%2Fid/restore',
+    'http://127.0.0.1:8765/api/project-trash/project%2Fid',
+  ])
+  expect(request.mock.calls[1][1]).toMatchObject({ method: 'POST', body: JSON.stringify(confirmation) })
+  expect(request.mock.calls[3][1]).toMatchObject({ method: 'POST', body: JSON.stringify({ expected_trash_token: 'token' }) })
+  expect(request.mock.calls[4][1]).toMatchObject({ method: 'DELETE', body: JSON.stringify({ ...confirmation, expected_trash_token: 'token' }) })
+})
+
+it('interrupts legacy project records only through the separate fingerprint-confirmed endpoint', async () => {
+  vi.mocked(isTauri).mockReturnValue(false)
+  vi.stubEnv('VITE_API_BASE_URL', 'http://127.0.0.1:8765')
+  const request = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }))
+  vi.stubGlobal('fetch', request)
+  const confirmation = { expected_impact_sha256: 'preview-hash', confirm_title: '遗留记录测试作品' }
+  await api.interruptLegacyProjectRuns('project/id', confirmation)
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    'http://127.0.0.1:8765/api/projects/project%2Fid/trash-interrupt-legacy',
+    expect.objectContaining({ method: 'POST', body: JSON.stringify(confirmation) }),
+  )
+})
+
 it('uses the loopback sidecar address and in-memory session token returned by Tauri', async () => {
   const sessionToken = 'a'.repeat(64)
   vi.stubEnv('VITE_API_BASE_URL', 'http://127.0.0.1:8765')

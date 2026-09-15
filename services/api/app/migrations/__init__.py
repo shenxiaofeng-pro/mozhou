@@ -34,6 +34,7 @@ from app.migrations import (
     v29,
     v30,
     v31,
+    v32,
 )
 
 MigrationUpgrade = Callable[[Connection, str], None]
@@ -114,6 +115,7 @@ MIGRATIONS = (
         name="canon_reconciliation_and_author_preferences",
         upgrade=v31.upgrade,
     ),
+    Migration(version=32, name="project_trash", upgrade=v32.upgrade),
 )
 
 if tuple(migration.version for migration in MIGRATIONS) != tuple(

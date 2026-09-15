@@ -1113,6 +1113,13 @@ def test_v18_migration_blocks_legacy_application_until_scene_check_runs(
             "UPDATE originality_reports SET acknowledged_at = NULL WHERE id = ?",
             (application["latest_report_id"],),
         )
+        # A v17 fixture cannot retain write guards installed by schema v32.
+        assert connection.execute("SELECT COUNT(*) FROM project_trash").fetchone()[0] == 0
+        for (trigger_name,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'project_trash_*'"
+        ).fetchall():
+            connection.execute(f'DROP TRIGGER "{trigger_name}"')
+        connection.execute("DROP TABLE project_trash")
         connection.execute("DELETE FROM schema_migrations WHERE version >= 18")
         connection.execute("PRAGMA user_version=17")
         connection.commit()

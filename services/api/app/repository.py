@@ -87,6 +87,7 @@ from app.models import (
     WorkspaceSummary,
 )
 from app.originality_guard import assess_blueprint
+from app.project_visibility import visible_project_clause
 from app.reference_lab import ReferenceAnalysisInput, segment_reference_text
 from app.review.repository import ReviewRepository
 from app.safe_import import ParsedReferenceFile
@@ -299,14 +300,18 @@ class ProjectRepository:
     def list_projects(self) -> list[Project]:
         with self.database.connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM projects ORDER BY updated_at DESC, id DESC"
+                f"SELECT * FROM projects WHERE {visible_project_clause(connection)} "
+                "ORDER BY updated_at DESC, id DESC"
             ).fetchall()
         return [self._project(row) for row in rows]
 
     def project_exists(self, project_id: str) -> bool:
         with self.database.connect() as connection:
             return (
-                connection.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone()
+                connection.execute(
+                    f"SELECT 1 FROM projects WHERE id = ? AND {visible_project_clause(connection)}",
+                    (project_id,),
+                ).fetchone()
                 is not None
             )
 
@@ -327,7 +332,7 @@ class ProjectRepository:
     ) -> Workspace | WorkspaceSummary:
         with self.database.connect() as connection:
             project_row = connection.execute(
-                "SELECT * FROM projects WHERE id = ?",
+                f"SELECT * FROM projects WHERE id = ? AND {visible_project_clause(connection)}",
                 (project_id,),
             ).fetchone()
             if project_row is None:

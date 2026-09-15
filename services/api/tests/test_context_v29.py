@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
+import app.database as database_module
 from app.context.models import (
     ContextDependencyRef,
     ContextDependencySnapshot,
@@ -23,6 +24,7 @@ from app.context.models import (
 )
 from app.context.repository import ContextRepository
 from app.database import Database
+from app.migrations import MIGRATIONS
 from app.models import CreateProjectRequest, Genre
 from app.repository import ProjectRepository
 
@@ -382,10 +384,14 @@ def test_creative_context_contract_has_all_seven_purposes_and_safe_request_defau
 
 def test_v29_preserves_legacy_packet_and_upgrades_it_to_typed_dependencies(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database_path = tmp_path / "context-v28.db"
     database = Database(database_path)
-    database.initialize()
+    with monkeypatch.context() as migration_patch:
+        migration_patch.setattr(database_module, "MIGRATIONS", MIGRATIONS[:31])
+        migration_patch.setattr(database_module, "CURRENT_SCHEMA_VERSION", 31)
+        database.initialize()
     workspace = ProjectRepository(database).create_project(
         CreateProjectRequest(
             title="旧上下文升级",
@@ -445,7 +451,7 @@ def test_v29_preserves_legacy_packet_and_upgrades_it_to_typed_dependencies(
             legacy["source_fingerprint_sha256"],
             legacy["rendered_context"],
         )
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 31
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 32
         assert (
             connection.execute(
                 "SELECT COUNT(*) FROM schema_migrations WHERE version = 29"

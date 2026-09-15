@@ -301,7 +301,9 @@ class AuthorProductivityService:
     def list_ideas(self, project_id: str | None) -> list[AuthorIdea]:
         with self.database.connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM author_ideas WHERE project_id IS NULL OR project_id=? ORDER BY updated_at DESC",
+                "SELECT * FROM author_ideas WHERE (project_id IS NULL OR project_id=?) "
+                "AND NOT EXISTS (SELECT 1 FROM project_trash WHERE project_id=author_ideas.project_id) "
+                "ORDER BY updated_at DESC",
                 (project_id,),
             ).fetchall()
         return [self._idea(row) for row in rows]

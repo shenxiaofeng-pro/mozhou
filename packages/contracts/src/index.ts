@@ -236,6 +236,39 @@ export interface CreateProjectInput {
   topic_seed: string
 }
 
+export interface ProjectTrashCounts {
+  chapter_count: number
+  chapter_version_count: number
+  recovery_point_count: number
+  comic_project_count: number
+}
+
+export interface ProjectTrashImpact extends ProjectTrashCounts {
+  project_id: string
+  title: string
+  in_trash: boolean
+  trash_token: string | null
+  active_job_count: number
+  legacy_active_job_count: number
+  blocker_reasons: string[]
+  impact_sha256: string
+}
+
+export interface ProjectTrashEntry extends ProjectTrashCounts {
+  project: Project
+  trashed_at: string
+  trash_token: string
+}
+
+export interface MoveProjectToTrashInput {
+  expected_impact_sha256: string
+  confirm_title: string
+}
+
+export interface DeleteTrashedProjectInput extends MoveProjectToTrashInput {
+  expected_trash_token: string
+}
+
 export interface Project {
   id: string
   title: string

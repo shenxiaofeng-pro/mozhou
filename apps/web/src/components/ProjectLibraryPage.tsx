@@ -1,11 +1,13 @@
 import type { Project, RecoveryPointSummary, Workspace } from '@mozhou/contracts'
-import { type ChangeEvent, useState } from 'react'
+import { type ChangeEvent, useRef, useState } from 'react'
 
 import { api } from '../api'
 import { genreLabels } from '../genre'
 import { BetaEvaluationDialog } from './BetaEvaluationDialog'
 import { ManuscriptImportDialog } from './ManuscriptImportDialog'
 import { NarrativeSandboxDialog } from './NarrativeSandboxDialog'
+import { ProjectTrashConfirmDialog } from './ProjectTrashConfirmDialog'
+import { ProjectTrashDialog } from './ProjectTrashDialog'
 import { SystemDiagnosticsDialog } from './SystemDiagnosticsDialog'
 
 interface ProjectLibraryPageProps {
@@ -16,6 +18,8 @@ interface ProjectLibraryPageProps {
   onCreate: () => void
   onOpenGlobalLibrary: () => void
   onProjectAdded: (workspace: Workspace) => void
+  onProjectTrashed: (projectId: string) => void
+  onProjectRestored: (project: Project) => void
   initialNotice?: string | null
 }
 
@@ -42,6 +46,8 @@ export function ProjectLibraryPage({
   onCreate,
   onOpenGlobalLibrary,
   onProjectAdded,
+  onProjectTrashed,
+  onProjectRestored,
   initialNotice = null,
 }: ProjectLibraryPageProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null)
@@ -52,6 +58,9 @@ export function ProjectLibraryPage({
   const [recoveryLabel, setRecoveryLabel] = useState('')
   const [isManuscriptImportOpen, setIsManuscriptImportOpen] = useState(false)
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false)
+  const [isTrashOpen, setIsTrashOpen] = useState(false)
+  const [trashTarget, setTrashTarget] = useState<Project | null>(null)
+  const trashButton = useRef<HTMLButtonElement>(null)
   const [betaProject, setBetaProject] = useState<Project | null>(null)
   const [sandboxProject, setSandboxProject] = useState<Project | null>(null)
   const [exportFormats, setExportFormats] = useState<Record<string, 'markdown' | 'docx' | 'epub'>>({})
@@ -208,6 +217,8 @@ export function ProjectLibraryPage({
         <div className="project-library-system-status">
           <p><i aria-hidden="true" />作品保存在这台设备上</p>
           <button type="button" onClick={() => setIsDiagnosticsOpen(true)}>系统诊断</button>
+          <button ref={trashButton} type="button" disabled={busyAction !== null || openingProjectId !== null}
+            onClick={() => setIsTrashOpen(true)}>作品回收站</button>
         </div>
       </header>
 
@@ -240,6 +251,7 @@ export function ProjectLibraryPage({
       {notice ? <p className="project-library-notice" role="status">{notice}</p> : null}
 
       <section className="project-shelf" aria-label="已有作品">
+        {projects.length === 0 ? <p className="project-library-empty">书架暂时没有作品。可以新建故事，也可以从回收站恢复。</p> : null}
         {projects.map((project, index) => (
           <article className="project-volume" key={project.id}>
             <span className="project-volume-index" aria-hidden="true">
@@ -318,6 +330,9 @@ export function ProjectLibraryPage({
               >
                 剧情沙盘
               </button>
+              <button type="button" aria-label={`将《${project.title}》移入回收站`}
+                disabled={busyAction !== null || openingProjectId !== null}
+                onClick={() => setTrashTarget(project)}>移入回收站</button>
             </div>
             {openRecoveryProjectId === project.id ? (
               <section className="project-recovery-drawer" aria-label={`《${project.title}》恢复点`}>
@@ -397,6 +412,15 @@ export function ProjectLibraryPage({
       {sandboxProject ? (
         <NarrativeSandboxDialog project={sandboxProject} onClose={() => setSandboxProject(null)} />
       ) : null}
+      {trashTarget ? <ProjectTrashConfirmDialog key={trashTarget.id} projectId={trashTarget.id} title={trashTarget.title}
+        onClose={() => setTrashTarget(null)} onDone={(projectId, title) => {
+          setTrashTarget(null)
+          setOpenRecoveryProjectId((current) => current === projectId ? null : current)
+          setNotice(`《${title}》已移入回收站，可随时恢复。`)
+          onProjectTrashed(projectId)
+          requestAnimationFrame(() => trashButton.current?.focus())
+        }} /> : null}
+      {isTrashOpen ? <ProjectTrashDialog onClose={() => setIsTrashOpen(false)} onRestored={onProjectRestored} /> : null}
     </main>
   )
 }

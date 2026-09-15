@@ -114,6 +114,10 @@ import type {
   PlanRebaseCandidate,
   Project,
   ProjectArchive,
+  ProjectTrashImpact,
+  ProjectTrashEntry,
+  MoveProjectToTrashInput,
+  DeleteTrashedProjectInput,
   ReferenceWork,
   RollingChapterPlan,
   ReferenceWorkImpact,
@@ -586,6 +590,32 @@ export const api = {
   },
   listProjects() {
     return request<Project[]>('/api/projects')
+  },
+  getProjectTrashImpact(projectId: string) {
+    return request<ProjectTrashImpact>(`/api/projects/${encodeURIComponent(projectId)}/trash-impact`)
+  },
+  interruptLegacyProjectRuns(projectId: string, input: MoveProjectToTrashInput) {
+    return request<ProjectTrashImpact>(`/api/projects/${encodeURIComponent(projectId)}/trash-interrupt-legacy`, {
+      method: 'POST', body: JSON.stringify(input),
+    })
+  },
+  moveProjectToTrash(projectId: string, input: MoveProjectToTrashInput) {
+    return request<ProjectTrashEntry>(`/api/projects/${encodeURIComponent(projectId)}/trash`, {
+      method: 'POST', body: JSON.stringify(input),
+    })
+  },
+  listProjectTrash() {
+    return request<ProjectTrashEntry[]>('/api/project-trash')
+  },
+  restoreTrashedProject(projectId: string, expectedTrashToken: string) {
+    return request<Project>(`/api/project-trash/${encodeURIComponent(projectId)}/restore`, {
+      method: 'POST', body: JSON.stringify({ expected_trash_token: expectedTrashToken }),
+    })
+  },
+  deleteTrashedProject(projectId: string, input: DeleteTrashedProjectInput) {
+    return request<{ project_id: string; deleted: true }>(`/api/project-trash/${encodeURIComponent(projectId)}`, {
+      method: 'DELETE', body: JSON.stringify(input),
+    })
   },
   listJobs(projectId: string) {
     return request<Job[]>(`/api/projects/${encodeURIComponent(projectId)}/jobs`)

@@ -360,6 +360,76 @@ afterEach(() => {
 })
 
 describe('App', () => {
+  it.each([false, true])('preserves unfinished new-project inputs when restoring from trash with an existing shelf: %s', async (hasExistingProject) => {
+    vi.mocked(api.listProjects).mockResolvedValue(hasExistingProject ? [workspace.project] : [])
+    const restoredProject = { ...workspace.project, id: 'restored-original-project', title: '从回收站恢复的作品' }
+    vi.spyOn(api, 'listProjectTrash').mockResolvedValue([{
+      project: restoredProject, trashed_at: '2026-09-15T00:00:00Z', trash_token: 'trash-token',
+      chapter_count: 1, chapter_version_count: 2, recovery_point_count: 0, comic_project_count: 0,
+    }])
+    vi.spyOn(api, 'restoreTrashedProject').mockResolvedValue(restoredProject)
+    const user = userEvent.setup()
+    render(<App />)
+    if (hasExistingProject) await user.click(await screen.findByRole('button', { name: '新建一部作品' }))
+    await user.type(await screen.findByLabelText('作品名'), '尚未提交的新故事')
+    await user.type(screen.getByLabelText('一句话选题（可稍后完善）'), '这个创意不能因恢复旧作而消失。')
+    await user.click(screen.getByRole('button', { name: '作品回收站' }))
+    await user.click(await screen.findByRole('button', { name: `恢复《${restoredProject.title}》` }))
+    expect(screen.getByRole('dialog', { name: '作品回收站' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '返回新建作品' }))
+    expect(screen.getByLabelText('作品名')).toHaveValue('尚未提交的新故事')
+    expect(screen.getByLabelText('一句话选题（可稍后完善）')).toHaveValue('这个创意不能因恢复旧作而消失。')
+    await user.click(screen.getByRole('button', { name: '返回作品书架' }))
+    expect(screen.getByRole('button', { name: `打开《${restoredProject.title}》` })).toBeEnabled()
+    expect(api.restoreTrashedProject).toHaveBeenCalledExactlyOnceWith(restoredProject.id, 'trash-token')
+  })
+
+  it('keeps the recycle bin reachable with no active projects and restores the original project onto the shelf', async () => {
+    const entry = {
+      project: workspace.project, trashed_at: '2026-09-15T00:00:00Z', trash_token: 'trash-token',
+      chapter_count: 1, chapter_version_count: 2, recovery_point_count: 0, comic_project_count: 0,
+    }
+    vi.spyOn(api, 'listProjectTrash').mockResolvedValue([entry])
+    vi.spyOn(api, 'restoreTrashedProject').mockResolvedValue(workspace.project)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('button', { name: '作品回收站' }))
+    await user.click(await screen.findByRole('button', { name: `恢复《${workspace.project.title}》` }))
+    expect(screen.getByRole('dialog', { name: '作品回收站' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '返回新建作品' }))
+    await user.click(screen.getByRole('button', { name: '返回作品书架' }))
+    expect(await screen.findByRole('heading', { name: '你的作品，都在这里' })).toBeVisible()
+    expect(screen.getByRole('button', { name: `打开《${workspace.project.title}》` })).toBeEnabled()
+    expect(api.restoreTrashedProject).toHaveBeenCalledWith(workspace.project.id, 'trash-token')
+  })
+
+  it('keeps the last-project trash action on an empty shelf and allows restoring it without a refresh', async () => {
+    vi.mocked(api.listProjects).mockResolvedValue([workspace.project])
+    const entry = {
+      project: workspace.project, trashed_at: '2026-09-15T00:00:00Z', trash_token: 'trash-token',
+      chapter_count: 1, chapter_version_count: 2, recovery_point_count: 0, comic_project_count: 0,
+    }
+    vi.spyOn(api, 'getProjectTrashImpact').mockResolvedValue({
+      ...entry, project_id: workspace.project.id, title: workspace.project.title, in_trash: false,
+      trash_token: null, active_job_count: 0, legacy_active_job_count: 0, blocker_reasons: [], impact_sha256: 'preview-hash',
+    })
+    vi.spyOn(api, 'moveProjectToTrash').mockResolvedValue(entry)
+    vi.spyOn(api, 'listProjectTrash').mockResolvedValue([entry])
+    vi.spyOn(api, 'restoreTrashedProject').mockResolvedValue(workspace.project)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('button', { name: `将《${workspace.project.title}》移入回收站` }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '确认移入回收站' })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: '确认移入回收站' }))
+    expect(await screen.findByText(/书架暂时没有作品/)).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('已移入回收站')
+    await user.click(screen.getByRole('button', { name: '作品回收站' }))
+    await user.click(await screen.findByRole('button', { name: `恢复《${workspace.project.title}》` }))
+    await user.click(screen.getByRole('button', { name: '返回书架' }))
+    expect(screen.getByRole('button', { name: `打开《${workspace.project.title}》` })).toBeEnabled()
+    expect(screen.queryByText(/书架暂时没有作品/)).not.toBeInTheDocument()
+  })
+
   it('restores a deep-linked project, chapter and author stage from the URL', async () => {
     const secondChapter: Chapter = {
       ...workspace.chapters[0],

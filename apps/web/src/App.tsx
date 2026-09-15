@@ -11,6 +11,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api'
 import { CreateProjectForm } from './components/CreateProjectForm'
 import { ProjectLibraryPage } from './components/ProjectLibraryPage'
+import { ProjectTrashDialog } from './components/ProjectTrashDialog'
 import { WorkspaceShell } from './components/WorkspaceShell'
 import { clearActiveProjectId, loadActiveProjectId, saveActiveProjectId } from './storage'
 import {
@@ -130,6 +131,8 @@ export function App() {
   const [isLoading, setIsLoading] = useState(true)
   const [openingProjectId, setOpeningProjectId] = useState<string | null>(null)
   const [isCreatingProject, setIsCreatingProject] = useState(false)
+  const [keepEmptyShelf, setKeepEmptyShelf] = useState(false)
+  const [isEmptyShelfTrashOpen, setIsEmptyShelfTrashOpen] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [libraryNotice, setLibraryNotice] = useState<string | null>(null)
   const [activeView, setActiveView] = useState<WorkspaceView>(initialRoute.view ?? 'writing')
@@ -423,6 +426,16 @@ export function App() {
     setLibraryNotice(`《${added.project.title}》已恢复为新副本。`)
   }, [])
 
+  const handleProjectTrashed = useCallback((projectId: string) => {
+    setProjects((current) => current.filter((project) => project.id !== projectId))
+    setKeepEmptyShelf(true)
+  }, [])
+
+  const handleProjectRestored = useCallback((project: Project) => {
+    setProjects((current) => [project, ...current.filter((item) => item.id !== project.id)])
+    setLibraryNotice(`《${project.title}》已恢复到书架。`)
+  }, [])
+
   const handleOpenProject = useCallback(async (projectId: string) => {
     const generation = ++navigationGenerationRef.current
     setOpeningProjectId(projectId)
@@ -567,7 +580,7 @@ export function App() {
   }
 
   if (!workspace || !initialChapter) {
-    if (projects.length > 0 && !isCreatingProject) {
+    if ((projects.length > 0 || keepEmptyShelf) && !isCreatingProject) {
       return (
         <ProjectLibraryPage
           projects={projects}
@@ -577,6 +590,8 @@ export function App() {
           onCreate={() => beginShelfDestination('create')}
           onOpenGlobalLibrary={() => beginShelfDestination('global-library')}
           onProjectAdded={handleProjectAdded}
+          onProjectTrashed={handleProjectTrashed}
+          onProjectRestored={handleProjectRestored}
           initialNotice={libraryNotice}
         />
       )
@@ -584,11 +599,17 @@ export function App() {
     return (
       <>
         {loadError ? <p className="load-notice" role="status">{loadError}，可以新建作品继续。</p> : null}
+        <div className="empty-library-tools"><button type="button" onClick={() => {
+          setIsCreatingProject(true)
+          setIsEmptyShelfTrashOpen(true)
+        }}>作品回收站</button></div>
         <CreateProjectForm
           onCreated={handleCreated}
           onImported={handleProjectAdded}
-          onCancel={projects.length > 0 ? () => { navigationGenerationRef.current += 1; setIsCreatingProject(false) } : undefined}
+          onCancel={projects.length > 0 || keepEmptyShelf ? () => { navigationGenerationRef.current += 1; setIsCreatingProject(false) } : undefined}
         />
+        {isEmptyShelfTrashOpen ? <ProjectTrashDialog closeLabel="返回新建作品"
+          onClose={() => setIsEmptyShelfTrashOpen(false)} onRestored={handleProjectRestored} /> : null}
       </>
     )
   }
