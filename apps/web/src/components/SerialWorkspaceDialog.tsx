@@ -2,6 +2,7 @@ import type { SerialDashboard, WorkspaceSearchResult } from '@mozhou/contracts'
 import { useEffect, useRef, useState } from 'react'
 
 import { api } from '../api'
+import { useDialogFocus } from '../hooks/useDialogFocus'
 
 interface SerialWorkspaceDialogProps {
   projectId: string
@@ -16,6 +17,8 @@ const searchKindLabels: Record<WorkspaceSearchResult['kind'], string> = {
   character: '人物',
   resource: '资源',
   thread: '伏笔',
+  idea: '灵感',
+  annotation: '批注',
 }
 
 export function SerialWorkspaceDialog({
@@ -26,6 +29,7 @@ export function SerialWorkspaceDialog({
 }: SerialWorkspaceDialogProps) {
   const searchRef = useRef<HTMLInputElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
+  const dialogRef = useRef<HTMLElement>(null)
   const [mode, setMode] = useState(initialMode)
   const [dashboard, setDashboard] = useState<SerialDashboard | null>(null)
   const [target, setTarget] = useState(0)
@@ -33,6 +37,7 @@ export function SerialWorkspaceDialog({
   const [results, setResults] = useState<WorkspaceSearchResult[]>([])
   const [isBusy, setIsBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  useDialogFocus(dialogRef, () => { if (!isBusy) onClose() }, initialMode === 'search' ? searchRef : closeRef)
 
   useEffect(() => {
     let active = true
@@ -52,14 +57,6 @@ export function SerialWorkspaceDialog({
     if (mode === 'search') searchRef.current?.focus()
     else closeRef.current?.focus()
   }, [mode])
-
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
 
   async function saveGoal() {
     if (!dashboard) return
@@ -105,10 +102,10 @@ export function SerialWorkspaceDialog({
     <div className="serial-dialog-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget && !isBusy) onClose()
     }}>
-      <section className="serial-dialog" role="dialog" aria-modal="true" aria-labelledby="serial-dialog-title">
+      <section ref={dialogRef} tabIndex={-1} className="serial-dialog" role="dialog" aria-modal="true" aria-labelledby="serial-dialog-title">
         <header>
-          <div><p>SERIAL DESK / 连载驾驶舱</p><h2 id="serial-dialog-title">今天写多少，下一章到哪里</h2></div>
-          <button ref={closeRef} type="button" aria-label="关闭连载工作台" onClick={onClose}>×</button>
+          <div><p>连载驾驶舱</p><h2 id="serial-dialog-title">今天写多少，下一章到哪里</h2></div>
+          <button ref={closeRef} type="button" aria-label="关闭连载工作台" disabled={isBusy && dashboard !== null} onClick={onClose}>×</button>
         </header>
         <nav aria-label="连载工作台页面">
           <button type="button" aria-current={mode === 'dashboard' ? 'page' : undefined} onClick={() => setMode('dashboard')}>日更看板</button>
@@ -120,18 +117,18 @@ export function SerialWorkspaceDialog({
             {dashboard ? (
               <>
                 <section className="serial-today">
-                  <div><span>{dashboard.goal.goal_date}</span><strong>{dashboard.goal.actual_characters.toLocaleString('zh-CN')} / {dashboard.goal.target_characters.toLocaleString('zh-CN')}</strong><small>今日新增字符</small></div>
+                  <div><span>{dashboard.goal.goal_date}</span><strong>{dashboard.goal.actual_characters.toLocaleString('zh-CN')} / {dashboard.goal.target_characters.toLocaleString('zh-CN')} 字</strong><small>今日新增</small></div>
                   <div className="serial-progress" aria-label={`今日日更完成 ${progress}%`}><span style={{ width: `${progress}%` }} /></div>
                   <label><span>今日目标</span><input type="number" min="0" max="100000" step="100" value={target} onChange={(event) => setTarget(Number(event.target.value))} /></label>
                   <button type="button" disabled={isBusy || target === dashboard.goal.target_characters} onClick={() => { void saveGoal() }}>保存目标</button>
                 </section>
                 <dl className="serial-metrics">
-                  <div><dt>全书正文</dt><dd>{dashboard.total_characters.toLocaleString('zh-CN')}</dd><small>{dashboard.chapter_count} 章</small></div>
+                  <div><dt>全书正文</dt><dd>{dashboard.total_characters.toLocaleString('zh-CN')} 字</dd><small>{dashboard.chapter_count} 章</small></div>
                   <div><dt>存稿</dt><dd>{dashboard.stockpile_chapters}</dd><small>有正文的章节</small></div>
                   <div><dt>待审校</dt><dd>{dashboard.pending_review_chapters}</dd><small>草稿状态</small></div>
                   <div><dt>审校中</dt><dd>{dashboard.reviewing_chapters}</dd><small>等待定稿</small></div>
                   <div><dt>已定稿</dt><dd>{dashboard.approved_chapters}</dd><small>锁定正文</small></div>
-                  <div><dt>可发布</dt><dd>{dashboard.ready_to_publish_chapters}</dd><small>已通过批准门</small></div>
+                  <div><dt>可发布</dt><dd>{dashboard.ready_to_publish_chapters}</dd><small>已定稿，可以导出</small></div>
                 </dl>
               </>
             ) : <p role="status">正在汇总连载状态…</p>}

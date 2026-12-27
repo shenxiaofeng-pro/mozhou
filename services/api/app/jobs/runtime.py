@@ -14,11 +14,22 @@ class JobCancellationRequested(RuntimeError):
     pass
 
 
+class JobRequeued(RuntimeError):
+    """The handler has atomically released its lease and scheduled a continuation."""
+
+
 class JobExecutionError(RuntimeError):
-    def __init__(self, code: str, safe_message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        safe_message: str,
+        *,
+        interrupt_job: bool = False,
+    ) -> None:
         super().__init__(safe_message)
         self.code = code
         self.safe_message = safe_message
+        self.interrupt_job = interrupt_job
 
 
 class JobExecutionContext:
@@ -35,11 +46,12 @@ class JobExecutionContext:
         self.lease_duration = lease_duration
 
     def checkpoint(self) -> Job:
-        self.repository.heartbeat(
+        if not self.repository.heartbeat(
             self.job_id,
             self.owner,
             lease_duration=self.lease_duration,
-        )
+        ):
+            raise RuntimeError("任务租约已失效")
         job = self.repository.get_job(self.job_id)
         if job.state == JobState.PAUSE_REQUESTED:
             raise JobCancellationRequested
@@ -149,6 +161,9 @@ class JobRuntime:
                     JobState.CANCELLED,
                     event_type="cancelled",
                 )
+        except JobRequeued:
+            # A new worker may already own this job. Do not checkpoint or finish it.
+            pass
         except JobCancellationRequested:
             current = self.repository.get_job(job.id)
             if current.state == JobState.PAUSE_REQUESTED:
@@ -159,22 +174,33 @@ class JobRuntime:
                 )
         except Exception as error:  # noqa: BLE001 - worker boundary persists failures
             current = self.repository.get_job(job.id)
-            if current.state == JobState.RUNNING:
+            if current.state == JobState.RUNNING and current.lease_owner == self.owner:
                 error_code = error.code if isinstance(error, JobExecutionError) else type(error).__name__
                 error_message = (
                     error.safe_message
                     if isinstance(error, JobExecutionError)
                     else "任务执行失败，可重试并保留已完成结果"
                 )
-                self.repository.fail_open_attempts(
-                    job.id,
-                    error_code=error_code,
-                    error_message=error_message,
+                interrupted = (
+                    isinstance(error, JobExecutionError)
+                    and error.interrupt_job
                 )
+                if interrupted:
+                    self.repository.interrupt_open_attempts(
+                        job.id,
+                        error_code=error_code,
+                        error_message=error_message,
+                    )
+                else:
+                    self.repository.fail_open_attempts(
+                        job.id,
+                        error_code=error_code,
+                        error_message=error_message,
+                    )
                 self.repository.transition_job(
                     job.id,
-                    JobState.FAILED,
-                    event_type="failed",
+                    JobState.INTERRUPTED if interrupted else JobState.FAILED,
+                    event_type="interrupted" if interrupted else "failed",
                     error_code=error_code,
                     error_message=error_message,
                 )

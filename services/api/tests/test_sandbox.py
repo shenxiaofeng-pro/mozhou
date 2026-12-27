@@ -333,6 +333,20 @@ def test_branches_are_isolated_and_same_seed_replays_identically(tmp_path: Path)
     assert [item.actions for item in original_rounds] == [item.actions for item in replay_rounds]
 
 
+def test_report_names_actions_resources_and_boolean_assumptions(tmp_path: Path) -> None:
+    _, service, project_id, _ = _service(tmp_path)
+    _, branch_id = _snapshot_and_branch(service, project_id, variables={"降价": False})
+    run = service.create_run(branch_id, CreateSandboxRunRequest(requested_rounds=3, action_budget=15))
+    _complete(service, run.id)
+    conclusions = service.report(run.id).conclusions
+    assert "变量“降价”设为“不发生”" in conclusions[0].assumptions
+    assert any("资金减少" in item.statement for item in conclusions)
+    for item in conclusions:
+        assert "改变了可用资源" not in item.statement
+        assert not any(c.isascii() and c.isalpha() for c in "".join(item.impact_chain))
+        assert item.impact_chain[1] in item.statement
+
+
 def test_snapshot_tampering_is_detected_before_simulation(tmp_path: Path) -> None:
     database, service, project_id, _ = _service(tmp_path)
     snapshot_id, branch_id = _snapshot_and_branch(service, project_id)
@@ -456,7 +470,10 @@ def test_sandbox_api_runs_fixed_urban_scenario_and_keeps_project_archive_clean(
     assert {item["id"] for item in templates.json()} == {
         "historical-factions",
         "urban-business",
+        "eastern-sect-conflict",
+        "western-kingdom-crisis",
     }
+    assert all(item["genres"] for item in templates.json())
     assert snapshot.status_code == 201
     assert branch.status_code == 201
     assert run.status_code == 201

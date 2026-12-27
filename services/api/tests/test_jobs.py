@@ -12,11 +12,16 @@ from app.jobs import (
     AttemptState,
     JobKind,
     JobRepository,
+    JobRequiresNewPreflightError,
     JobRuntime,
     JobState,
 )
 from app.jobs.models import ChunkState
-from app.jobs.runtime import JobCancellationRequested, JobExecutionContext
+from app.jobs.runtime import (
+    JobCancellationRequested,
+    JobExecutionContext,
+    JobExecutionError,
+)
 from app.jobs.state_machine import (
     LEGAL_JOB_TRANSITIONS,
     InvalidJobTransitionError,
@@ -75,6 +80,64 @@ def test_repeated_job_submission_returns_the_same_job(
     assert second_created is False
     assert second.id == first.id
     assert len(jobs.get_job_detail(first.id).events) == 1
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    ["profile_changed", "craft_source_changed", "preflight_cache_changed"],
+)
+def test_craft_job_retry_requires_fresh_preflight_when_snapshot_is_stale(
+    job_setup: tuple[Database, JobRepository, str, str],
+    error_code: str,
+) -> None:
+    _, jobs, project_id, _ = job_setup
+    job, _ = jobs.create_job(
+        project_id=project_id,
+        kind=JobKind.REFERENCE_FUSION,
+        workflow="craft_pattern_analysis_v2",
+        idempotency_key=f"stale-craft-{error_code}",
+        input_payload={},
+        provider="openai_compatible",
+        model="test-model",
+    )
+    jobs.transition_job(job.id, JobState.RUNNING, event_type="leased")
+    jobs.transition_job(
+        job.id,
+        JobState.FAILED,
+        event_type="failed",
+        error_code=error_code,
+        error_message="预览快照已失效",
+    )
+
+    with pytest.raises(JobRequiresNewPreflightError):
+        jobs.retry_job(job.id)
+
+    assert jobs.get_job(job.id).state == JobState.FAILED
+
+
+def test_craft_job_retry_still_resumes_a_transient_provider_failure(
+    job_setup: tuple[Database, JobRepository, str, str],
+) -> None:
+    _, jobs, project_id, _ = job_setup
+    job, _ = jobs.create_job(
+        project_id=project_id,
+        kind=JobKind.REFERENCE_FUSION,
+        workflow="craft_pattern_analysis_v2",
+        idempotency_key="recoverable-craft-provider-failure",
+        input_payload={},
+        provider="openai_compatible",
+        model="test-model",
+    )
+    jobs.transition_job(job.id, JobState.RUNNING, event_type="leased")
+    jobs.transition_job(
+        job.id,
+        JobState.FAILED,
+        event_type="failed",
+        error_code="provider_error",
+        error_message="临时线路失败",
+    )
+
+    assert jobs.retry_job(job.id).state == JobState.QUEUED
 
 
 def test_artifacts_are_immutable_and_idempotent(
@@ -413,6 +476,93 @@ def test_runtime_persists_sanitized_failure_and_closes_open_attempt(
     assert "sensitive" not in detail.model_dump_json()
     assert detail.attempts[0].state == AttemptState.FAILED
     assert detail.completed_calls == 1
+
+
+def test_runtime_marks_missing_model_credentials_as_interrupted(
+    job_setup: tuple[Database, JobRepository, str, str],
+) -> None:
+    _, jobs, project_id, _ = job_setup
+    job, _ = jobs.create_job(
+        project_id=project_id,
+        kind=JobKind.REFERENCE_FUSION,
+        workflow="craft_pattern_analysis_v2",
+        idempotency_key="inactive-model-route",
+        input_payload={},
+        provider="openai_compatible",
+        model="test-model",
+        estimated_calls=1,
+    )
+
+    def wait_for_model(
+        context: JobExecutionContext,
+        leased_job: object,
+    ) -> None:
+        del context, leased_job
+        jobs.start_attempt(job.id, provider="openai_compatible", model="test-model")
+        raise JobExecutionError(
+            "profile_not_active",
+            "模型线路未激活；重新连接后可从已完成的断点继续",
+            interrupt_job=True,
+        )
+
+    runtime = JobRuntime(jobs, {JobKind.REFERENCE_FUSION: wait_for_model})
+
+    assert runtime.run_once() is True
+    detail = jobs.get_job_detail(job.id)
+    assert detail.state == JobState.INTERRUPTED
+    assert detail.error_code == "profile_not_active"
+    assert detail.attempts[0].state == AttemptState.INTERRUPTED
+    assert detail.events[-1].event_type == "interrupted"
+
+
+def test_retry_api_keeps_inactive_model_job_out_of_queue(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path / "inactive-retry.db", defer_job_runtime=True)) as client:
+        workspace = client.post(
+            "/api/projects",
+            json={
+                "title": "未连接模型的拆书任务",
+                "genre": "urban_rebirth",
+                "rebirth_year": 1998,
+                "rebirth_location": "福建南平",
+            },
+        ).json()
+        profile = client.post(
+            "/api/ai/profiles",
+            json={
+                "name": "未连接的拆书线路",
+                "provider": "openai_compatible",
+                "base_url": "https://models.example.com/v1",
+                "model": "writer-model",
+            },
+        ).json()
+        jobs: JobRepository = client.app.state.job_repository
+        job, _ = jobs.create_job(
+            project_id=workspace["project"]["id"],
+            kind=JobKind.REFERENCE_FUSION,
+            workflow="craft_pattern_analysis_v2",
+            idempotency_key="retry-without-credential",
+            input_payload={},
+            provider="openai_compatible",
+            provider_profile_id=profile["id"],
+            model="writer-model",
+        )
+        jobs.transition_job(job.id, JobState.RUNNING, event_type="leased")
+        jobs.transition_job(
+            job.id,
+            JobState.INTERRUPTED,
+            event_type="interrupted",
+            error_code="profile_not_active",
+            error_message="模型线路未激活",
+        )
+
+        response = client.post(f"/api/jobs/{job.id}/retry")
+        unchanged = jobs.get_job_detail(job.id)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "模型线路尚未激活，请先重新连接后再继续"
+    assert unchanged.state == JobState.INTERRUPTED
+    assert unchanged.error_code == "profile_not_active"
+    assert unchanged.events[-1].event_type == "interrupted"
 
 
 def test_job_api_lists_details_artifacts_cancel_and_retry(tmp_path: Path) -> None:

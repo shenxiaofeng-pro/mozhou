@@ -1,0 +1,76 @@
+.project-trash-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgb(23 33 38 / 55%);
+}
+.project-trash-dialog {
+  width: min(100%, 48rem);
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  color: var(--ink);
+  background: var(--paper);
+  box-shadow: 0 1.25rem 4rem rgb(0 0 0 / 24%);
+}
+.project-trash-confirm { width: min(100%, 34rem); }
+.project-trash-dialog > header, .project-trash-dialog > footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 1.25rem 1.5rem;
+  border-bottom: 1px solid var(--line);
+}
+.project-trash-dialog > footer { justify-content: flex-end; border-top: 1px solid var(--line); border-bottom: 0; }
+.project-trash-dialog h2 { margin: 0; font-family: "Songti SC", "STSong", serif; font-size: 1.5rem; }
+.project-trash-kicker { margin: 0 0 0.45rem; color: var(--rust); font-size: 0.75rem; font-weight: 750; }
+.project-trash-content { padding: 1.25rem 1.5rem; line-height: 1.7; }
+.project-trash-content > p:first-child, .project-trash-book-title { margin-top: 0; }
+.project-trash-book-title { overflow-wrap: anywhere; font-size: 1.25rem; }
+.project-trash-dialog button {
+  min-height: 2.6rem;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  color: var(--ink);
+  background: transparent;
+  font: inherit;
+}
+.project-trash-dialog button:focus-visible, .project-trash-dialog input:focus-visible {
+  outline: 3px solid var(--rust-light);
+  outline-offset: 3px;
+}
+.project-trash-dialog button:disabled { opacity: 0.5; cursor: not-allowed; }
+.project-trash-dialog .project-trash-primary { color: var(--paper); background: var(--ink); border-color: var(--ink); }
+.project-trash-dialog .project-trash-danger { color: var(--danger); border-color: var(--danger); }
+.project-trash-note { color: var(--slate); font-size: 0.85rem; }
+.project-trash-error { color: var(--danger); }
+.project-trash-legacy { padding: 0.85rem; margin: 1rem 0; border: 1px solid var(--line); border-radius: 0.4rem; background: var(--mist); }
+.project-trash-legacy p:first-child { margin-top: 0; }
+.project-trash-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.5rem; margin: 1.25rem 0; }
+.project-trash-counts div { padding: 0.65rem; background: var(--mist); border-radius: 0.35rem; }
+.project-trash-counts dt { font-size: var(--text-xs); color: var(--slate); }
+.project-trash-counts dd { margin: 0.15rem 0 0; font-size: 1.25rem; font-weight: 750; }
+.project-trash-title-input { display: grid; gap: 0.4rem; margin: 1rem 0; }
+.project-trash-title-input input { width: 100%; min-width: 0; border: 1px solid var(--line); padding: 0.7rem; background: var(--paper); color: var(--ink); font: inherit; }
+.project-trash-title-input small { color: var(--slate); overflow-wrap: anywhere; }
+.project-trash-list { display: grid; gap: 0.8rem; list-style: none; padding: 0; margin: 1.25rem 0 0; }
+.project-trash-list li { padding: 1rem; border: 1px solid var(--line); border-radius: 0.4rem; }
+.project-trash-list h3 { margin: 0; overflow-wrap: anywhere; }
+.project-trash-list time { color: var(--slate); font-size: 0.8rem; }
+.project-trash-list p { margin: 0.5rem 0; font-size: 0.85rem; }
+.project-trash-row-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 0.6rem; }
+.project-trash-empty { padding: 1.5rem 0; text-align: center; color: var(--slate); }
+.project-library-empty { grid-column: 1 / -1; padding: 2rem; color: var(--slate); text-align: center; }
+.empty-library-tools { position: relative; z-index: 1; display: flex; justify-content: flex-end; padding: 1rem 1.5rem 0; }
+.empty-library-tools button { border: 1px solid var(--line); background: var(--paper); color: var(--ink); padding: 0.6rem 1rem; border-radius: 0.4rem; }
+@media (max-width: 520px) {
+  .project-trash-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .project-trash-content, .project-trash-dialog > header, .project-trash-dialog > footer { padding: 1rem; }
+}

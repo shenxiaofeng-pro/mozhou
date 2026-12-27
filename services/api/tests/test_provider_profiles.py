@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -73,6 +74,51 @@ def test_compatible_profile_starts_with_conservative_capabilities(tmp_path: Path
         "streaming": False,
         "server_cancellation": False,
         "usage": False,
+    }
+
+
+def test_official_deepseek_profile_exposes_documented_json_capability(
+    tmp_path: Path,
+) -> None:
+    database_path = tmp_path / "deepseek.db"
+    with TestClient(create_app(database_path)) as client:
+        created = client.post(
+            "/api/ai/profiles",
+            json={
+                "name": "DeepSeek 拆书",
+                "provider": "openai_compatible",
+                "base_url": "https://api.deepseek.com/",
+                "model": "deepseek-v4-pro",
+            },
+        )
+        profile = created.json()
+        # Simulate a profile persisted by an older build before the endpoint's
+        # documented JSON capability was known.
+        with client.app.state.repository.database.connect() as connection:
+            connection.execute(
+                "UPDATE ai_provider_profiles SET capabilities_json = ? WHERE id = ?",
+                (
+                    json.dumps(
+                        {
+                            "server_cancellation": False,
+                            "streaming": False,
+                            "structured_output": False,
+                            "usage": False,
+                        },
+                        separators=(",", ":"),
+                    ),
+                    profile["id"],
+                ),
+            )
+        restored = client.get("/api/ai/profiles").json()[0]
+
+    assert created.status_code == 201
+    assert restored["revision"] == 0
+    assert restored["capabilities"] == {
+        "structured_output": True,
+        "streaming": False,
+        "server_cancellation": False,
+        "usage": True,
     }
 
 

@@ -8,10 +8,11 @@ from app.providers.models import (
     AiTaskType,
     CreateModelProfileRequest,
     ModelProfile,
+    ProviderKind,
     UpdateAiTaskDefaultRequest,
     UpdateModelProfileRequest,
 )
-from app.providers.validation import default_capabilities
+from app.providers.validation import default_capabilities, resolved_capabilities
 from app.repository import now_iso
 
 
@@ -161,7 +162,7 @@ class ModelProfileRepository:
                         request.base_url,
                         request.model,
                         json.dumps(
-                            default_capabilities(request.provider),
+                            default_capabilities(request.provider, request.base_url),
                             sort_keys=True,
                             separators=(",", ":"),
                         ),
@@ -199,7 +200,7 @@ class ModelProfileRepository:
                         request.base_url,
                         request.model,
                         json.dumps(
-                            default_capabilities(request.provider),
+                            default_capabilities(request.provider, request.base_url),
                             sort_keys=True,
                             separators=(",", ":"),
                         ),
@@ -239,9 +240,14 @@ class ModelProfileRepository:
 
     @staticmethod
     def _profile(row: Row) -> ModelProfile:
+        provider = ProviderKind(str(row["provider"]))
         return ModelProfile.model_validate({
             **dict(row),
-            "capabilities": json.loads(row["capabilities_json"]),
+            "capabilities": resolved_capabilities(
+                provider,
+                str(row["base_url"]),
+                json.loads(row["capabilities_json"]),
+            ),
         })
 
     @staticmethod

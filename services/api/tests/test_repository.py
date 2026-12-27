@@ -1,3 +1,4 @@
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -56,6 +57,7 @@ def test_create_project_also_creates_first_chapter(repository: ProjectRepository
     assert workspace.project.title == "南平旧事"
     assert workspace.chapters[0].title == "第一章 未命名"
     assert workspace.chapters[0].revision == 0
+    assert repository.list_projects()[0].last_written_chapter is None
 
 
 def test_project_title_is_stored_as_data(repository: ProjectRepository) -> None:
@@ -92,6 +94,7 @@ def test_chapter_update_uses_optimistic_revision(repository: ProjectRepository) 
 
     assert updated.revision == 1
     assert updated.content == "雨落在站前路。"
+    assert repository.list_projects()[0].last_written_chapter == 1
     with pytest.raises(StaleRevisionError):
         repository.update_chapter(
             chapter.id,
@@ -198,7 +201,15 @@ def test_chapter_state_machine_records_events_and_locks_approved_text(
     ):
         chapter = repository.transition_chapter(
             chapter.id,
-            TransitionChapterRequest(target_status=target, expected_revision=chapter.revision),
+            TransitionChapterRequest(
+                target_status=target,
+                expected_revision=chapter.revision,
+                expected_content_sha256=(
+                    sha256(chapter.content.encode()).hexdigest()
+                    if target == ChapterStatus.APPROVED
+                    else None
+                ),
+            ),
         )
 
     assert chapter.status == ChapterStatus.APPROVED
@@ -253,7 +264,15 @@ def approve_first_chapter(repository: ProjectRepository):
     ):
         chapter = repository.transition_chapter(
             chapter.id,
-            TransitionChapterRequest(target_status=target, expected_revision=chapter.revision),
+            TransitionChapterRequest(
+                target_status=target,
+                expected_revision=chapter.revision,
+                expected_content_sha256=(
+                    sha256(chapter.content.encode()).hexdigest()
+                    if target == ChapterStatus.APPROVED
+                    else None
+                ),
+            ),
         )
     return workspace.project, chapter
 

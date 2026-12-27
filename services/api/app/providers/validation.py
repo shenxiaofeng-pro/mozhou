@@ -44,7 +44,39 @@ def _is_loopback(hostname: str) -> bool:
         return False
 
 
-def default_capabilities(provider: ProviderKind) -> dict[str, bool]:
+def is_official_deepseek_endpoint(provider: ProviderKind, base_url: str) -> bool:
+    if provider != ProviderKind.OPENAI_COMPATIBLE:
+        return False
+    try:
+        parsed = urlsplit(base_url)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").casefold() == "api.deepseek.com"
+    )
+
+
+def resolved_capabilities(
+    provider: ProviderKind,
+    base_url: str,
+    declared: dict[str, bool],
+) -> dict[str, bool]:
+    resolved = dict(declared)
+    if is_official_deepseek_endpoint(provider, base_url):
+        # DeepSeek's official Chat Completions API documents JSON Output and
+        # usage accounting. Treat these as endpoint guarantees so profiles
+        # created before this knowledge was added also recover without a
+        # revision change that would invalidate resumable jobs.
+        resolved["structured_output"] = True
+        resolved["usage"] = True
+    return resolved
+
+
+def default_capabilities(
+    provider: ProviderKind,
+    base_url: str = "",
+) -> dict[str, bool]:
     if provider == ProviderKind.OPENAI:
         return {
             "structured_output": True,
@@ -52,9 +84,13 @@ def default_capabilities(provider: ProviderKind) -> dict[str, bool]:
             "server_cancellation": False,
             "usage": True,
         }
-    return {
-        "structured_output": False,
-        "streaming": False,
-        "server_cancellation": False,
-        "usage": False,
-    }
+    return resolved_capabilities(
+        provider,
+        base_url,
+        {
+            "structured_output": False,
+            "streaming": False,
+            "server_cancellation": False,
+            "usage": False,
+        },
+    )

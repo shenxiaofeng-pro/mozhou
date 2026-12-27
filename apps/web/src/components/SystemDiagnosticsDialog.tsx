@@ -1,7 +1,8 @@
 import type { DiagnosticSummary } from '@mozhou/contracts'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { api } from '../api'
+import { useDialogFocus } from '../hooks/useDialogFocus'
 
 interface SystemDiagnosticsDialogProps {
   onClose: () => void
@@ -25,13 +26,8 @@ export function SystemDiagnosticsDialog({ onClose }: SystemDiagnosticsDialogProp
   const [error, setError] = useState<string | null>(null)
   const [isExporting, setIsExporting] = useState(false)
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [onClose])
+  const dialogRef = useRef<HTMLElement>(null)
+  useDialogFocus(dialogRef, () => { if (!isExporting) onClose() })
 
   useEffect(() => {
     let active = true
@@ -71,16 +67,17 @@ export function SystemDiagnosticsDialog({ onClose }: SystemDiagnosticsDialogProp
     <div className="diagnostics-dialog-backdrop" role="presentation">
       <section
         className="diagnostics-dialog"
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="diagnostics-dialog-title"
       >
         <header>
           <div>
-            <p>SYSTEM HEALTH / 本机体检</p>
+            <p>本机体检</p>
             <h2 id="diagnostics-dialog-title">创作数据是否安稳</h2>
           </div>
-          <button type="button" aria-label="关闭系统诊断" onClick={onClose}>×</button>
+          <button type="button" aria-label="关闭系统诊断" disabled={isExporting} onClick={onClose}>×</button>
         </header>
 
         {error ? <p className="diagnostics-error" role="alert">{error}</p> : null}
@@ -93,7 +90,7 @@ export function SystemDiagnosticsDialog({ onClose }: SystemDiagnosticsDialogProp
                 <li key={check.key} data-status={check.status}>
                   <span aria-hidden="true">{check.status === 'ok' ? '✓' : '!'}</span>
                   <div>
-                    <strong>{checkLabels[check.key] ?? check.key}</strong>
+                    <strong>{checkLabels[check.key] ?? '未知状态'}</strong>
                     <p>{check.message}</p>
                   </div>
                 </li>
@@ -117,7 +114,7 @@ export function SystemDiagnosticsDialog({ onClose }: SystemDiagnosticsDialogProp
         )}
 
         <footer>
-          <button type="button" onClick={onClose}>返回书架</button>
+          <button type="button" disabled={isExporting} onClick={onClose}>返回书架</button>
           <button type="button" disabled={!summary || isExporting} onClick={() => { void exportBundle() }}>
             {isExporting ? '正在封装…' : '导出脱敏诊断包'}
           </button>

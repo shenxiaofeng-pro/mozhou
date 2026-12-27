@@ -1,3 +1,4 @@
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from time import sleep
@@ -5,30 +6,44 @@ from time import sleep
 import pytest
 
 from app.ai import AiGatewayManager, AiProviderError
+from app.continuity import RHYTHM_FIELDS, build_continuity_issues
 from app.database import Database
 from app.jobs import JobKind, JobRepository, JobRuntime
 from app.models import (
     AiProvider,
     AiStatus,
     ApplyTextChangeSetRequest,
+    Chapter,
+    ChapterStatus,
     CreateChapterRequest,
+    CreateFutureKnowledgeRequest,
     CreateProjectRequest,
+    CreateSourceCardRequest,
+    CreateStoryEntityRequest,
+    CreateStoryThreadRequest,
     CreateTextChangeSetRequest,
     Genre,
+    KnowledgeStatus,
     ReviewChapterRequest,
     ReviewDimension,
     ReviewEvidence,
     ReviewEvidenceKind,
     ReviewFindingDraft,
     ReviewFindingDraftSet,
+    ReviewFindingState,
     ReviewSeverity,
     RollbackChapterVersionRequest,
+    SourceKind,
+    StoryEntityKind,
+    TimelineEvent,
+    TimelineLayer,
+    TransitionChapterRequest,
     UpdateChapterBriefRequest,
     UpdateChapterRequest,
 )
 from app.repository import ProjectRepository
 from app.review.repository import ReviewRepository, StaleReviewRevisionError
-from app.review.rules import make_finding
+from app.review.rules import build_local_findings, make_finding
 from app.review.service import ReviewService
 
 
@@ -147,6 +162,26 @@ def _review_fixture(tmp_path: Path) -> tuple[
     return repository, reviews, jobs, service, runtime, gateway, chapter.id
 
 
+def _approve_review_fixture(repository: ProjectRepository, chapter_id: str) -> Chapter:
+    chapter = repository.get_chapter(chapter_id)
+    for target in (ChapterStatus.DRAFTED, ChapterStatus.REVIEWING):
+        chapter = repository.transition_chapter(
+            chapter.id,
+            TransitionChapterRequest(
+                target_status=target,
+                expected_revision=chapter.revision,
+            ),
+        )
+    return repository.transition_chapter(
+        chapter.id,
+        TransitionChapterRequest(
+            target_status=ChapterStatus.APPROVED,
+            expected_revision=chapter.revision,
+            expected_content_sha256=sha256(chapter.content.encode()).hexdigest(),
+        ),
+    )
+
+
 def test_seven_dimension_review_keeps_successes_and_reruns_one_failure(
     tmp_path: Path,
 ) -> None:
@@ -219,6 +254,172 @@ def test_seven_dimension_review_keeps_successes_and_reruns_one_failure(
     }
 
 
+def test_middle_chapter_review_stays_local_as_book_grows(tmp_path: Path) -> None:
+    projects, *_, cid = _review_fixture(tmp_path)
+    workspace = projects.get_workspace_for_chapter(cid)
+    first = workspace.chapters[0]
+    chapters = [
+        first.model_copy(update={"chapter_number": n, "title": f"旧厂来信{n}", "id": str(n)})
+        for n in range(1, 121)
+    ]
+    target = chapters[29]
+    keys = []
+    for size in (60, 120):
+        book = workspace.model_copy(update={"chapters": chapters[:size]})
+        panel = build_continuity_issues(book)
+        assert len(panel) == (size - 1) * 4
+        findings = build_local_findings(
+            book, target, chapters[27:30], ReviewDimension.SERIAL_RHYTHM, f"job-{size}",
+        )
+        pairs = [f for f in findings if f.code == "repeated_beat"]
+        assert len(pairs) == 2
+        for finding, left in zip(pairs, (29, 30), strict=True):
+            for number in (left, left + 1):
+                assert f"第 {number} 章" in finding.title
+                assert chapters[number - 1].title in finding.title
+            for field, label in RHYTHM_FIELDS:
+                assert label in finding.explanation
+                assert getattr(target, field) in finding.explanation
+            assert finding.explanation.endswith("。")
+        assert len(findings) == len({f.dedupe_key for f in findings}) == 3
+        assert findings[-1].code == "three_chapter_same_cliffhanger"
+        keys.append([f.dedupe_key for f in findings])
+        assert build_continuity_issues(book) == panel
+    assert keys[0] == keys[1]
+
+
+def test_local_continuity_requires_chapter_evidence_and_avoids_duplicate_leaks(tmp_path: Path) -> None:
+    projects, *_, cid = _review_fixture(tmp_path)
+    first = projects.get_chapter(cid)
+    pid = first.project_id
+    for number in range(2, 7):
+        projects.create_chapter(pid, CreateChapterRequest(expected_last_chapter_number=number - 1))
+    for number in (1, 2):
+        projects.create_story_thread(pid, CreateStoryThreadRequest(
+            title=f"密信{number}", planted_chapter_number=number,
+        ))
+    for name in ("老陈", "林叔"):
+        projects.create_story_entity(pid, CreateStoryEntityRequest(
+            kind=StoryEntityKind.CHARACTER, name=name,
+        ))
+    for title in ("客运时刻表", "厂内工价表"):
+        projects.create_source_card(pid, CreateSourceCardRequest(
+            source_kind=SourceKind.NEWS, title=title, source_reference="旧报",
+            applicable_year_start=2000, applicable_year_end=2001,
+        ))
+    projects.create_future_knowledge(pid, CreateFutureKnowledgeRequest(
+        future_year=2001, content="旧厂会迁往省城",
+    ))
+    workspace = projects.get_workspace(pid)
+    for card in workspace.source_cards:
+        card.confirmed = True
+    for knowledge in workspace.future_knowledge:
+        knowledge.status = KnowledgeStatus.CANDIDATE_INVALID
+    target = first.model_copy(update={"state_change": "拿到厂内工价表"})
+    findings = build_local_findings(workspace, target, [target], ReviewDimension.CONTINUITY, "job")
+    assert sorted(f.code for f in findings) == [
+        "entity_state_gap", "overdue_thread", "source_year_mismatch",
+    ]
+    details = " ".join(f.title + f.explanation for f in findings)
+    assert all(value in details for value in ("老陈", "密信1", "厂内工价表"))
+    assert all(value not in details for value in ("林叔", "密信2", "客运时刻表"))
+    for finding in findings:
+        assert "第 1 章" in finding.title + finding.explanation
+    other = workspace.chapters[4]
+    assert build_local_findings(workspace, other, [other], ReviewDimension.CONTINUITY, "job") == []
+    other.content = "发现密信2"
+    linked = build_local_findings(workspace, other, [other], ReviewDimension.CONTINUITY, "job")
+    assert [f.code for f in linked] == ["overdue_thread"]
+    other.content = "旧厂会迁往省城"
+    leaked = build_local_findings(workspace, other, [other], ReviewDimension.CONTINUITY, "job")
+    assert [f.code for f in leaked] == ["invalid_future_knowledge_leak"]
+    other.content = ""
+    other.reader_promise = "旧厂会迁往省城"
+    linked = build_local_findings(workspace, other, [other], ReviewDimension.CONTINUITY, "job")
+    assert [f.code for f in linked] == ["future_knowledge_review"]
+    other.reader_promise = ""
+    workspace.timeline_events.append(TimelineEvent(
+        id="divergence", project_id=pid, source_chapter_id=other.id, layer=TimelineLayer.NOVEL,
+        title="主角保住了旧厂", summary="", event_year=1998, created_at=first.updated_at,
+    ))
+    workspace.future_knowledge[0].divergence_event_id = "divergence"
+    linked = build_local_findings(workspace, other, [other], ReviewDimension.CONTINUITY, "job")
+    assert [f.code for f in linked] == ["future_knowledge_review"]
+
+
+def test_review_workspace_only_reports_target_gaps_and_its_one_neighbor(tmp_path: Path) -> None:
+    projects, reviews, _, service, runtime, gateway, cid = _review_fixture(tmp_path)
+    first = projects.get_chapter(cid)
+    for number in range(2, 5):
+        projects.create_chapter(first.project_id, CreateChapterRequest(
+            expected_last_chapter_number=number - 1, title=f"旧厂来信{number}",
+            **{field: getattr(first, field) for field, _ in RHYTHM_FIELDS},
+        ))
+    chapter = projects.update_chapter_brief(cid, UpdateChapterBriefRequest(
+        expected_revision=first.revision, reader_promise=first.reader_promise,
+        opening_hook=first.opening_hook, ending_cliffhanger=first.ending_cliffhanger,
+        state_change=first.state_change, emotional_payoff="",
+    ))
+    job = service.submit(cid, ReviewChapterRequest(
+        expected_revision=chapter.revision, dimensions=[ReviewDimension.SERIAL_RHYTHM],
+    ))
+    assert runtime.run_once()
+    findings = service.get_result(job.id).findings
+    assert sorted(item.code for item in findings) == ["repeated_beat", "rhythm_gap"]
+    assert all("第 1 章" in f.title for f in findings)
+    assert {f.id for f in reviews.list_findings(cid)} == {f.id for f in findings}
+    assert gateway.calls == []
+
+
+def test_local_rerun_replaces_old_scope_without_losing_history_or_decisions(tmp_path: Path) -> None:
+    projects, reviews, _, service, runtime, gateway, cid = _review_fixture(tmp_path)
+    first = projects.get_chapter(cid)
+    second = projects.create_chapter(first.project_id, CreateChapterRequest(
+        expected_last_chapter_number=1, title="旧厂来信", reader_promise=first.reader_promise,
+    ))
+    projects.create_chapter(first.project_id, CreateChapterRequest(
+        expected_last_chapter_number=2, title="追单", reader_promise=first.reader_promise,
+    ))
+    workspace = projects.get_workspace_for_chapter(cid)
+    old = [
+        make_finding(
+            job_id="legacy", project_id=first.project_id, chapter_id=cid,
+            chapter_revision=first.revision, dimension=ReviewDimension.SERIAL_RHYTHM,
+            severity=ReviewSeverity.WARNING, code=issue.kind.value, title=issue.title,
+            evidence=[ReviewEvidence(
+                kind=ReviewEvidenceKind.STRUCTURED, source_type="continuity_issue",
+                source_id=issue.id, label="；".join(issue.source_labels),
+            )],
+            explanation=issue.detail, suggestion="请核对", confidence=0.95,
+        ).model_copy(update={"review_job_id": None})
+        for issue in build_continuity_issues(workspace)
+    ]
+    assert len(old) == 2
+    old[0].state = ReviewFindingState.REJECTED
+    reviews.save_findings(old)
+    assert {item.id for item in reviews.list_findings(cid)} == {item.id for item in old}
+    request = ReviewChapterRequest(
+        expected_revision=first.revision, dimensions=[ReviewDimension.SERIAL_RHYTHM],
+    )
+    job = service.submit(cid, request)
+    assert runtime.run_once()
+    current, = reviews.list_findings(cid, chapter_revision=first.revision)
+    assert current.dedupe_key == old[0].dedupe_key
+    assert current.state == ReviewFindingState.REJECTED
+    assert second.title in current.explanation and first.title in current.explanation
+    assert service.get_result(job.id).findings == [current]
+    projects.update_chapter_brief(second.id, UpdateChapterBriefRequest(
+        expected_revision=second.revision, reader_promise="已换成新承诺", opening_hook="开头",
+        ending_cliffhanger="结尾", state_change="拿到钥匙",
+    ))
+    rerun = service.submit(cid, request.model_copy(update={"parent_job_id": job.id}))
+    assert runtime.run_once()
+    assert not service.get_result(rerun.id).findings
+    assert not reviews.list_findings(cid, chapter_revision=first.revision)
+    assert reviews.list_findings_for_job(job.id) == [current]
+    assert gateway.calls == []
+
+
 def test_three_and_ten_chapter_windows_freeze_exact_scope(tmp_path: Path) -> None:
     repository, _reviews, jobs, service, _runtime, _gateway, chapter_id = (
         _review_fixture(tmp_path)
@@ -271,6 +472,49 @@ def test_three_and_ten_chapter_windows_freeze_exact_scope(tmp_path: Path) -> Non
     for number in range(8, 11):
         assert f"第{number}章独有正文标记" in three_context.payload
     assert "第7章独有正文标记" not in three_context.payload
+
+
+def test_review_worker_rejects_prior_window_change_before_provider_call(
+    tmp_path: Path,
+) -> None:
+    repository, _reviews, jobs, service, runtime, gateway, chapter_id = _review_fixture(
+        tmp_path
+    )
+    first = repository.get_chapter(chapter_id)
+    target = repository.create_chapter(
+        first.project_id,
+        CreateChapterRequest(expected_last_chapter_number=1, title="第二章 窗口门禁"),
+    )
+    target = repository.update_chapter(
+        target.id,
+        UpdateChapterRequest(
+            content="老陈突然改口叫他沈总。",
+            expected_revision=target.revision,
+        ),
+    )
+    job = service.submit(
+        target.id,
+        ReviewChapterRequest(
+            expected_revision=target.revision,
+            window_size=2,
+            dimensions=[ReviewDimension.CHARACTER],
+            confirm_external_processing=True,
+        ),
+    )
+    repository.update_chapter(
+        first.id,
+        UpdateChapterRequest(
+            content=first.content + "\n作者在提交后改写了前置正文。",
+            expected_revision=first.revision,
+        ),
+    )
+
+    assert runtime.run_once()
+
+    failed = jobs.get_job(job.id)
+    assert failed.state.value == "failed"
+    assert failed.error_code == "creative_context_changed"
+    assert gateway.calls == []
 
 
 def test_partial_change_set_and_rollback_create_new_versions(tmp_path: Path) -> None:
@@ -378,3 +622,98 @@ def test_partial_change_set_and_rollback_create_new_versions(tmp_path: Path) -> 
         "change_set_apply",
         "rollback",
     }
+
+
+def test_change_set_created_after_approval_still_requires_reopening_chapter(
+    tmp_path: Path,
+) -> None:
+    repository, reviews, _jobs, _service, _runtime, _gateway, chapter_id = (
+        _review_fixture(tmp_path)
+    )
+    approved = _approve_review_fixture(repository, chapter_id)
+    evidence_text = "老陈突然改口叫他沈总。"
+    start = approved.content.index(evidence_text)
+    finding = make_finding(
+        job_id="approved-change-set-fixture",
+        project_id=approved.project_id,
+        chapter_id=approved.id,
+        chapter_revision=approved.revision,
+        dimension=ReviewDimension.CHARACTER,
+        severity=ReviewSeverity.WARNING,
+        code="approved_title_mismatch",
+        title="称谓突变",
+        evidence=[
+            ReviewEvidence(
+                kind=ReviewEvidenceKind.BODY,
+                chapter_id=approved.id,
+                start_char=start,
+                end_char=start + len(evidence_text),
+                excerpt=evidence_text,
+                label="第 1 章正文",
+            )
+        ],
+        explanation="称谓没有关系变化支撑。",
+        suggestion="改回此前称谓。",
+        suggested_replacement="老陈仍旧叫他小沈。",
+        confidence=0.96,
+    ).model_copy(update={"review_job_id": None})
+    reviews.save_findings([finding])
+    change_set = reviews.create_text_change_set(
+        approved.id,
+        CreateTextChangeSetRequest(finding_ids=[finding.id]),
+    )
+
+    with pytest.raises(StaleReviewRevisionError):
+        reviews.apply_text_change_set(
+            change_set.id,
+            ApplyTextChangeSetRequest(
+                selected_change_ids=[change_set.changes[0].id],
+                expected_set_revision=change_set.revision,
+                expected_chapter_revision=approved.revision,
+            ),
+        )
+
+    unchanged = repository.get_chapter(approved.id)
+    assert unchanged.content == approved.content
+    assert unchanged.status == ChapterStatus.APPROVED
+    assert unchanged.revision == approved.revision
+    assert reviews.get_text_change_set(change_set.id).state.value == "candidate"
+
+
+def test_approved_chapter_must_be_reopened_before_version_rollback(
+    tmp_path: Path,
+) -> None:
+    repository, reviews, _jobs, _service, _runtime, _gateway, chapter_id = (
+        _review_fixture(tmp_path)
+    )
+    approved = _approve_review_fixture(repository, chapter_id)
+    target = next(
+        version
+        for version in reviews.list_chapter_versions(approved.id)
+        if version.source.value == "initial"
+    )
+
+    with pytest.raises(StaleReviewRevisionError):
+        reviews.rollback_chapter_version(
+            approved.id,
+            target.id,
+            RollbackChapterVersionRequest(expected_revision=approved.revision),
+        )
+
+    unchanged = repository.get_chapter(approved.id)
+    assert unchanged.status == ChapterStatus.APPROVED
+    assert unchanged.content == approved.content
+    reopened = repository.transition_chapter(
+        approved.id,
+        TransitionChapterRequest(
+            target_status=ChapterStatus.DRAFTED,
+            expected_revision=approved.revision,
+        ),
+    )
+    rolled_back = reviews.rollback_chapter_version(
+        reopened.id,
+        target.id,
+        RollbackChapterVersionRequest(expected_revision=reopened.revision),
+    )
+    assert rolled_back.status == ChapterStatus.DRAFTED
+    assert rolled_back.content == target.content

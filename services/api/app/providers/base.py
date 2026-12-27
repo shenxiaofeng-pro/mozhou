@@ -45,12 +45,16 @@ class ProviderCallError(RuntimeError):
         *,
         retryable: bool,
         duration_ms: int | None = None,
+        usage: ProviderUsage | None = None,
+        status_code: int | None = None,
     ) -> None:
         super().__init__(safe_message)
         self.category = category
         self.safe_message = safe_message
         self.retryable = retryable
         self.duration_ms = duration_ms
+        self.usage = usage
+        self.status_code = status_code
 
 
 class ProviderAdapter(Protocol):
@@ -71,6 +75,7 @@ class ProviderAdapter(Protocol):
         instructions: str,
         input_text: str,
         output_model: type[StructuredOutput],
+        max_output_tokens: int | None = None,
     ) -> ProviderResult[StructuredOutput]: ...
 
 

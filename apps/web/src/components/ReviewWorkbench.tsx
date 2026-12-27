@@ -1,3 +1,4 @@
+import { formatCost, jobLabel, reviewDimensions as dimensionLabels, reviewCounts, severityLabels } from './authorLabels'
 import type {
   Chapter,
   ChapterVersion,
@@ -9,9 +10,12 @@ import type {
   ReviewOutboundPreview,
   TextChangeSet,
 } from '@mozhou/contracts'
-import { useEffect, useMemo, useState } from 'react'
+import { creativeContextCanSubmit } from '@mozhou/contracts'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
+import { ModelAction } from './ModelAction'
 import { api } from '../api'
+import { ContextPacketPanel } from './ContextPacketPanel'
 
 interface ReviewWorkbenchProps {
   chapter: Chapter
@@ -19,25 +23,9 @@ interface ReviewWorkbenchProps {
   onChapterUpdated: (chapter: Chapter) => void
 }
 
-const dimensions: Array<{ id: ReviewDimension; label: string; local: boolean }> = [
-  { id: 'continuity', label: '连续性', local: true },
-  { id: 'serial_rhythm', label: '连载节奏', local: true },
-  { id: 'character', label: '人物', local: false },
-  { id: 'realism', label: '现实性', local: false },
-  { id: 'rebirth_logic', label: '重生逻辑', local: false },
-  { id: 'style', label: '文风', local: false },
-  { id: 'format', label: '格式', local: false },
-]
-
-const dimensionLabels = Object.fromEntries(
-  dimensions.map((dimension) => [dimension.id, dimension.label]),
-) as Record<ReviewDimension, string>
-
-const severityLabels = {
-  critical: '严重',
-  warning: '警告',
-  info: '提示',
-} as const
+const dimensions = (Object.keys(dimensionLabels) as ReviewDimension[]).map((id) => ({
+  id, label: dimensionLabels[id], local: id === 'continuity' || id === 'serial_rhythm',
+}))
 
 const versionSourceLabels = {
   initial: '初始版本',
@@ -50,8 +38,13 @@ const versionSourceLabels = {
 
 const terminalStates = new Set(['succeeded', 'failed', 'cancelled', 'interrupted'])
 
-function money(microusd: number | null): string {
-  return microusd === null ? '价格未知' : `$${(microusd / 1_000_000).toFixed(4)}`
+function reviewStatus(job: Job, result: ReviewJobResult | null) {
+  if (!terminalStates.has(job.state)) return '七维审校进行中'
+  if (job.state === 'cancelled') return '本轮审校已取消'
+  if (job.state === 'interrupted') return '本轮审校已中断'
+  const failed = result?.outcomes.filter((outcome) => outcome.state === 'failed').length ?? 0
+  if (failed && result && failed < result.outcomes.length) return '本轮审校部分失败'
+  return job.state === 'failed' || failed ? '本轮审校失败' : '本轮审校已完成'
 }
 
 export function ReviewWorkbench({
@@ -65,9 +58,16 @@ export function ReviewWorkbench({
   )
   const [windowSize, setWindowSize] = useState<3 | 10>(3)
   const [preview, setPreview] = useState<ReviewOutboundPreview | null>(null)
+  const previewRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!preview || previewRef.current?.closest('[inert]')) return
+    previewRef.current?.focus({ preventScroll: true })
+    previewRef.current?.scrollIntoView?.({ block: 'start' })
+  }, [preview])
   const [job, setJob] = useState<Job | null>(null)
   const [result, setResult] = useState<ReviewJobResult | null>(null)
-  const [findings, setFindings] = useState<ReviewFinding[]>([])
+  const [history, setFindings] = useState<ReviewFinding[]>([])
+  const findings = result?.findings ?? history
   const [versions, setVersions] = useState<ChapterVersion[]>([])
   const [changeSets, setChangeSets] = useState<TextChangeSet[]>([])
   const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([])
@@ -108,10 +108,18 @@ export function ReviewWorkbench({
         const current = await api.getJob(jobId)
         if (!active) return
         if (terminalStates.has(current.state)) {
-          const reviewResult = await api.getChapterReviewJobResult(current.id)
-          if (!active) return
-          setJob(current)
-          setResult(reviewResult)
+          if (current.state === 'cancelled' || current.state === 'interrupted') {
+            setJob(current)
+            await loadHistory()
+            return
+          }
+          try {
+            const reviewResult = await api.getChapterReviewJobResult(current.id)
+            if (!active) return
+            setResult(reviewResult)
+          } finally {
+            if (active) setJob(current)
+          }
           await loadHistory()
           return
         }
@@ -190,10 +198,14 @@ export function ReviewWorkbench({
 
   async function startReview() {
     if (!preview) return
+    const contextPacket = preview.context_packet
+    if (contextPacket && !creativeContextCanSubmit(contextPacket)) return
     setBusy(true)
     setError(null)
     try {
       const queued = await api.startChapterReviewJob(chapter.id, input(true))
+      setPreview(null)
+      setSelectedFindingIds([])
       setJob(queued)
       setResult(null)
     } catch (caught) {
@@ -254,6 +266,10 @@ export function ReviewWorkbench({
       current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
     ))
   }
+
+  const previewContextPacket = preview
+    ? preview.context_packet
+    : null
 
   async function applyChangeSet() {
     if (!activeChangeSet || !selectedChangeIds.length) return
@@ -329,7 +345,8 @@ export function ReviewWorkbench({
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
       >
-        <span><small>多 Agent 审校</small><strong>七维审校 · 局部改稿 · 版本回滚</strong></span>
+        <span><small>本章问题与修改</small><strong>七维审校 · 局部改稿 · 版本回滚</strong>
+          {result || findings.length ? <small>{reviewCounts(findings)}</small> : null}</span>
         <b aria-hidden="true">{open ? '−' : '＋'}</b>
       </button>
       {open ? (
@@ -365,95 +382,99 @@ export function ReviewWorkbench({
           </div>
 
           {!preview ? (
-            <button
+            <ModelAction task="review" local={!dimensions.some((item) => !item.local && selectedDimensions.includes(item.id))}
               className="review-primary"
               type="button"
               disabled={!canReview || busy || running || selectedDimensions.length === 0}
               onClick={() => { void createPreview() }}
-            >查看审校范围与费用</button>
+            >查看审校范围与费用</ModelAction>
           ) : (
-            <div className="review-preview">
+            <div className="review-preview" ref={previewRef} tabIndex={-1} aria-label="审校发送前确认">
               <div><strong>{preview.profile_name}</strong><span>{preview.model}</span></div>
               <p>{preview.content_scope}</p>
               <dl>
                 <div>
-                  <dt>{preview.external_dimensions.length ? '外发字符' : '本地上下文'}</dt>
+                  <dt>{preview.external_dimensions.length ? '发送字数' : '本地上下文'}</dt>
                   <dd>{preview.character_count.toLocaleString('zh-CN')}</dd>
                 </div>
                 <div><dt>模型调用</dt><dd>{preview.estimated_calls}</dd></div>
                 <div>
                   <dt>预计费用</dt>
-                  <dd>{preview.external_dimensions.length ? money(preview.estimated_cost_microusd) : '不产生费用'}</dd>
+                  <dd>{preview.external_dimensions.length ? formatCost(preview.estimated_cost_microusd) : '不产生费用'}</dd>
                 </div>
               </dl>
               <small>
                 本地：{preview.local_dimensions.map((item) => dimensionLabels[item]).join('、') || '无'}；
                 外发：{preview.external_dimensions.map((item) => dimensionLabels[item]).join('、') || '无'}。
-                审校只生成问题与候选修改，不直接改正文或 Canon。
+                审校只生成问题与候选修改，不直接改正文或故事事实。
               </small>
               <div className="review-actions">
-                <button type="button" onClick={() => setPreview(null)}>返回调整</button>
-                <button className="review-primary" type="button" disabled={busy || running} onClick={() => { void startReview() }}>
+                <button className="secondary-control" type="button" onClick={() => setPreview(null)}>返回调整</button>
+                <ModelAction task="review" local={preview.external_dimensions.length === 0}
+                  className="review-primary"
+                  type="button"
+                  disabled={!canReview || busy || running || Boolean(previewContextPacket && !creativeContextCanSubmit(previewContextPacket))}
+                  onClick={() => { void startReview() }}
+                >
                   确认范围并开始审校
-                </button>
+                </ModelAction>
               </div>
+              {previewContextPacket ? <ContextPacketPanel packet={previewContextPacket} /> : null}
             </div>
           )}
 
           {job ? (
             <div className="review-job" role="status">
-              <div><strong>{running ? '七维审校进行中' : '本轮审校已停止'}</strong><span>{job.progress_current}/{job.progress_total}</span></div>
-              <progress value={job.progress_current} max={Math.max(job.progress_total, 1)} />
-              <p>{job.current_step || (job.error_message ?? '等待任务运行')}</p>
+              <div><strong>{reviewStatus(job, result)}</strong><span>{job.progress_current}/{job.progress_total}</span></div>
+              {running ? <progress value={job.progress_current} max={Math.max(job.progress_total, 1)} /> : null}
+              {running ? <p>{jobLabel(job)}</p> : job.error_message ? <p>{job.error_message}</p> : null}
               {running ? <button type="button" disabled={busy} onClick={() => { void stopReview() }}>停止后续审校</button> : null}
             </div>
           ) : null}
 
-          {result ? (
-            <div className="review-outcomes">
-              {result.outcomes.map((outcome) => (
-                <div key={outcome.dimension} data-state={outcome.state}>
-                  <span>{dimensionLabels[outcome.dimension]}</span>
-                  <strong>{outcome.state === 'succeeded' ? `${outcome.finding_count} 项` : '失败'}</strong>
-                  {outcome.state === 'failed' ? (
-                    <button type="button" onClick={() => prepareDimensionRerun(outcome.dimension)}>准备单独重跑</button>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          {findings.length ? (
+          {result || findings.length ? (
             <div className="review-findings">
               <div className="review-section-heading"><strong>有证据的问题</strong><span>{findings.length} 项</span></div>
-              {findings.map((finding) => {
-                const applicable = applicableFindings.some((item) => item.id === finding.id)
-                return (
-                  <article key={finding.id} data-severity={finding.severity}>
-                    <header>
-                      <span>{dimensionLabels[finding.dimension]} · {severityLabels[finding.severity]}</span>
-                      <strong>{finding.title}</strong>
-                      <small>置信度 {Math.round(finding.confidence * 100)}%</small>
-                    </header>
-                    {finding.evidence.map((evidence, index) => (
-                      <blockquote key={`${finding.id}:${index}`}>
-                        {evidence.excerpt ?? evidence.label}
-                        <cite>{evidence.label}</cite>
-                      </blockquote>
-                    ))}
-                    <p>{finding.explanation}</p>
-                    <div className="review-suggestion"><span>建议</span>{finding.suggestion}</div>
-                    {applicable ? (
-                      <label className="review-select-finding">
-                        <input
-                          type="checkbox"
-                          checked={selectedFindingIds.includes(finding.id)}
-                          onChange={() => toggleFinding(finding.id)}
-                        />加入局部变更集
-                      </label>
-                    ) : <small>该问题只提供判断依据，不具备安全的局部替换。</small>}
-                  </article>
-                )
+              {dimensions.map(({ id, label }) => {
+                const group = findings.filter((item) => item.dimension === id)
+                const outcome = result?.outcomes.find((item) => item.dimension === id)
+                return <section className="review-group" key={id} aria-label={label + '审校结果'}>
+                  <h4>{label} {group.length || outcome?.state === 'succeeded' ? <span>{group.length} 项</span> : null}</h4>
+                  {outcome?.state === 'failed' ? (
+                    <div><p>{outcome.error_message || '本项审校失败'}</p>
+                      <button type="button" onClick={() => prepareDimensionRerun(id)}>准备单独重跑</button>
+                    </div>
+                  ) : !group.length ? <p>{outcome ? '未发现问题' : result ? '本轮未检查' : '暂无记录'}</p> : null}
+                  {group.map((finding) => {
+                    const applicable = applicableFindings.some((item) => item.id === finding.id)
+                    return (
+                      <article key={finding.id} data-severity={finding.severity}>
+                        <header>
+                          <span>{dimensionLabels[finding.dimension]} · {severityLabels[finding.severity]}</span>
+                          <strong>{finding.title}</strong>
+                          <small>置信度 {Math.round(finding.confidence * 100)}%</small>
+                        </header>
+                        {finding.evidence.map((evidence, index) => (
+                          <blockquote key={`${finding.id}:${index}`}>
+                            {evidence.excerpt ?? evidence.label}
+                            <cite>{evidence.label}</cite>
+                          </blockquote>
+                        ))}
+                        <p>{finding.explanation}</p>
+                        <div className="review-suggestion"><span>建议</span>{finding.suggestion}</div>
+                        {applicable ? (
+                          <label className="review-select-finding">
+                            <input
+                              type="checkbox"
+                              checked={selectedFindingIds.includes(finding.id)}
+                              onChange={() => toggleFinding(finding.id)}
+                            />加入局部变更集
+                          </label>
+                        ) : <small>该问题只提供判断依据，不具备安全的局部替换。</small>}
+                      </article>
+                    )
+                  })}
+                </section>
               })}
               <button className="review-primary" type="button" disabled={busy || !selectedFindingIds.length} onClick={() => { void createChangeSet() }}>
                 生成局部变更集
@@ -463,7 +484,7 @@ export function ReviewWorkbench({
 
           {activeChangeSet ? (
             <div className="review-change-set">
-              <div className="review-section-heading"><strong>{activeChangeSet.title}</strong><span>基于 revision {activeChangeSet.base_chapter_revision}</span></div>
+              <div className="review-section-heading"><strong>{activeChangeSet.title}</strong><span>基于正文版本 {activeChangeSet.base_chapter_revision}</span></div>
               {activeChangeSet.changes.map((change) => (
                 <article key={change.id}>
                   <label>
@@ -493,7 +514,7 @@ export function ReviewWorkbench({
             {versions.slice(0, 12).map((version) => (
               <article key={version.id} data-candidate={version.is_candidate}>
                 <div>
-                  <strong>V{version.version_number} · {versionSourceLabels[version.source]}</strong>
+                  <strong>版本 {version.version_number} · {versionSourceLabels[version.source] ?? '未知状态'}</strong>
                   <small>revision {version.chapter_revision} · {version.content.length.toLocaleString('zh-CN')} 字</small>
                 </div>
                 <p>{version.content.slice(0, 90) || '空白初始稿'}{version.content.length > 90 ? '…' : ''}</p>

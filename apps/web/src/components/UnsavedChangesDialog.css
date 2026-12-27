@@ -1,0 +1,31 @@
+.unsaved-changes-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  place-items: center;
+  padding: 1.25rem;
+  background: rgb(23 33 38 / 55%);
+}
+
+.unsaved-changes-dialog {
+  width: min(100%, 29rem);
+  max-height: 85vh;
+  overflow: auto;
+  padding: 1.65rem;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--rust);
+  border-radius: 0.75rem;
+  color: var(--ink);
+  background: var(--paper);
+  box-shadow: 0 1.25rem 4rem rgb(0 0 0 / 24%);
+}
+
+.unsaved-changes-kicker { margin: 0 0 0.75rem; color: var(--rust); font-size: 0.78rem; font-weight: 700; }
+.unsaved-changes-dialog h2 { margin: 0 0 0.75rem; font-size: 1.25rem; line-height: 1.4; }
+.unsaved-changes-dialog > p:last-of-type { margin: 0; color: var(--ink-soft); line-height: 1.7; }
+.unsaved-changes-dialog footer { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.4rem; }
+.unsaved-changes-dialog button { min-height: 2.7rem; flex: 1 1 9rem; border-radius: 0.4rem; padding: 0.55rem 0.9rem; font: inherit; }
+.unsaved-changes-keep { color: var(--paper); background: var(--ink); border: 1px solid var(--ink); }
+.unsaved-changes-discard { color: var(--danger); background: transparent; border: 1px solid var(--line); }
+.unsaved-changes-dialog button:focus-visible { outline: 3px solid var(--rust-light); outline-offset: 3px; }

@@ -1,5 +1,6 @@
 import type { SerialDashboard } from '@mozhou/contracts'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '../api'
@@ -27,7 +28,30 @@ const dashboard: SerialDashboard = {
 }
 
 describe('SerialWorkspaceDialog', () => {
-  afterEach(() => vi.restoreAllMocks())
+  afterEach(() => { cleanup(); vi.restoreAllMocks() })
+
+  it('traps keyboard focus and restores the opener after Escape', async () => {
+    vi.spyOn(api, 'getSerialDashboard').mockResolvedValue(dashboard)
+    const user = userEvent.setup()
+    const opener = document.createElement('button')
+    opener.textContent = '连载入口'
+    document.body.append(opener)
+    opener.focus()
+    const close = vi.fn()
+    const view = render(<SerialWorkspaceDialog projectId="project-1" initialMode="dashboard" onClose={close} onOpenChapter={vi.fn()} />)
+    await screen.findByLabelText('今日目标')
+    expect(opener).toHaveAttribute('inert')
+    await user.tab({ shift: true })
+    expect(screen.getByLabelText('今日目标')).toHaveFocus()
+    await user.tab()
+    expect(screen.getByRole('button', { name: '关闭连载工作台' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(close).toHaveBeenCalledOnce()
+    view.unmount()
+    expect(opener).toHaveFocus()
+    expect(opener).not.toHaveAttribute('inert')
+    opener.remove()
+  })
 
   it('focuses global search and opens a matching chapter', async () => {
     vi.spyOn(api, 'getSerialDashboard').mockResolvedValue(dashboard)

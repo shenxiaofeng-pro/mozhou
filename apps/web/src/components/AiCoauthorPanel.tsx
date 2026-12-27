@@ -1,7 +1,7 @@
+import { formatCost, jobLabel } from './authorLabels'
 import type {
   AiChapterBriefProposal,
   AiOutboundPreview,
-  AiStatus,
   Chapter,
   ContextDirective,
   ContextDirectiveAction,
@@ -9,12 +9,13 @@ import type {
   GenerationRun,
   Job,
 } from '@mozhou/contracts'
-import type { MouseEvent } from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { creativeContextCanSubmit } from '@mozhou/contracts'
+import { useEffect, useState } from 'react'
 
+import { ModelAction } from './ModelAction'
 import { aiCredentialStore, api } from '../api'
 import { ContextPacketPanel } from './ContextPacketPanel'
-import { ModelSettingsPanel } from './ModelSettingsPanel'
+import { publishAiStatus, useAiStatus } from '../hooks/useAiStatus'
 
 interface AiCoauthorPanelProps {
   chapter: Chapter
@@ -22,6 +23,7 @@ interface AiCoauthorPanelProps {
   canGenerateDraft: boolean
   onAdoptProposal: (proposal: AiChapterBriefProposal) => void
   onDraftGenerated: (run: GenerationRun) => void
+  onOpenChapterProduction?: () => void
 }
 
 export function AiCoauthorPanel({
@@ -30,9 +32,9 @@ export function AiCoauthorPanel({
   canGenerateDraft,
   onAdoptProposal,
   onDraftGenerated,
+  onOpenChapterProduction,
 }: AiCoauthorPanelProps) {
-  const [status, setStatus] = useState<AiStatus | null>(null)
-  const [settingsOpen, setSettingsOpen] = useState(false)
+  const status = useAiStatus()
   const [authorIntent, setAuthorIntent] = useState('')
   const [proposal, setProposal] = useState<AiChapterBriefProposal | null>(null)
   const [outboundPreview, setOutboundPreview] = useState<AiOutboundPreview | null>(null)
@@ -43,25 +45,8 @@ export function AiCoauthorPanel({
   const [activity, setActivity] = useState<'brief' | 'draft' | null>(null)
   const [activeJob, setActiveJob] = useState<Job | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const settingsTrigger = useRef<HTMLButtonElement | null>(null)
   const activeJobId = activeJob?.id
   const activeJobState = activeJob?.state
-
-  useEffect(() => {
-    let active = true
-    api.getAiStatus()
-      .then((result) => {
-        if (active) {
-          setStatus(result)
-        }
-      })
-      .catch((caught: unknown) => {
-        if (active) setError(caught instanceof Error ? caught.message : '无法读取 AI 状态')
-      })
-    return () => {
-      active = false
-    }
-  }, [])
 
   useEffect(() => {
     if (!activeJobId || !activeJobState) return undefined
@@ -112,7 +97,7 @@ export function AiCoauthorPanel({
   }, [activeJobId, activeJobState, onDraftGenerated])
 
   async function generateBrief() {
-    if (!status?.configured || activity || previewing || !canUseAi) return
+    if (!(status?.task_routes?.chapter_brief ?? status)?.configured || activity || previewing || !canUseAi) return
     setPreviewing('brief')
     setError(null)
     try {
@@ -131,7 +116,7 @@ export function AiCoauthorPanel({
   }
 
   async function generateDraft() {
-    if (!status?.configured || activity || previewing || !canGenerateDraft) return
+    if (!(status?.task_routes?.chapter_draft ?? status)?.configured || activity || previewing || !canGenerateDraft) return
     setPreviewing('draft')
     setError(null)
     try {
@@ -150,14 +135,15 @@ export function AiCoauthorPanel({
   }
 
   async function confirmOutbound() {
-    if (!outboundPreview || activity) return
+    if (!outboundPreview || activity || !creativeContextCanSubmit(outboundPreview.context_packet)) return
     const kind = outboundPreview.task_type === 'chapter_brief' ? 'brief' : 'draft'
     setActivity(kind)
     setError(null)
     try {
-      if (outboundPreview.profile_id && outboundPreview.profile_id !== status?.profile_id) {
+      const route = status?.task_routes?.[outboundPreview.task_type] ?? status
+      if (outboundPreview.profile_id && (!route?.configured || outboundPreview.profile_id !== route.profile_id)) {
         await aiCredentialStore.activateSaved(outboundPreview.profile_id)
-        setStatus(await api.getAiStatus())
+        publishAiStatus(await api.getAiStatus())
       }
       const input = {
         expected_revision: chapter.revision,
@@ -264,41 +250,30 @@ export function AiCoauthorPanel({
     setProposal(null)
   }
 
-  function openModelSettings(event: MouseEvent<HTMLButtonElement>) {
-    settingsTrigger.current = event.currentTarget
-    setSettingsOpen(true)
-  }
-
-  function closeModelSettings() {
-    setSettingsOpen(false)
-    window.setTimeout(() => settingsTrigger.current?.focus(), 0)
-  }
-
   const configured = status?.configured === true
 
   return (
     <section className="ai-coauthor" aria-labelledby="ai-coauthor-title">
       <header>
         <div>
-          <p>AI 共创</p>
-          <h3 id="ai-coauthor-title">说一句想法，让 AI 完成章纲和初稿</h3>
+          <p>{onOpenChapterProduction ? '模型线路' : 'AI 共创'}</p>
+          <h3 id="ai-coauthor-title">{onOpenChapterProduction ? '管理本章使用的 AI 线路' : '说一句想法，让 AI 完成章纲和初稿'}</h3>
         </div>
         <div className="ai-route-status">
           <span data-ready={configured}>
-            {status === null
+            {status === undefined
               ? '读取中'
               : configured
-                ? `${status.profile_name ?? status.provider} · ${status.model}`
-                : '未配置'}
+                ? `${status?.profile_name ?? '当前线路'} · ${status?.model}`
+                : '未连接'}
           </span>
-          <button type="button" onClick={openModelSettings}>模型设置</button>
+          <ModelAction task="settings">模型设置</ModelAction>
         </div>
       </header>
 
-      {!configured ? (
-        <div className="ai-setup">
-          <p>先建立一条模型线路。桌面版会把 API Key 放进 macOS 系统凭据库，作品数据库和导出包都不保存密钥。</p>
-          <button type="button" onClick={openModelSettings}>打开模型线路台</button>
+      {onOpenChapterProduction ? (
+        <div className="ai-setup chapter-production-route-note">
+          <button type="button" onClick={onOpenChapterProduction}>去单章生产台拟章纲、写正文</button>
         </div>
       ) : (
         <div className="ai-command-deck">
@@ -333,17 +308,17 @@ export function AiCoauthorPanel({
             </select>
           </label>
           <div>
-            <button type="button" onClick={generateBrief} disabled={activity !== null || previewing !== null || !canUseAi}>
+            <ModelAction task="chapter_brief" type="button" onClick={generateBrief} disabled={activity !== null || previewing !== null || !canUseAi}>
               {previewing === 'brief' ? '正在核算外发内容…' : activity === 'brief' ? '正在设计章纲…' : 'AI 设计本章'}
-            </button>
-            <button
+            </ModelAction>
+            <ModelAction task="chapter_draft"
               type="button"
               className="ai-draft-action"
               onClick={generateDraft}
               disabled={activity !== null || previewing !== null || !canGenerateDraft}
             >
               {previewing === 'draft' ? '正在核算外发内容…' : activity === 'draft' ? '正在写完整章节…' : 'AI 写完整章节'}
-            </button>
+            </ModelAction>
           </div>
           <p className="ai-privacy-note">
             点击生成后先展示外发清单、目标线路与费用估算；只有再次确认才会调用模型。未确认资料和 API Key 不会进入提示词。
@@ -352,14 +327,12 @@ export function AiCoauthorPanel({
           {activeJob ? (
             <div className="ai-job-progress" role="status" aria-live="polite">
               <div>
-                <strong>{activeJob.current_step || '任务已进入本地队列'}</strong>
+                <strong>{jobLabel(activeJob)}</strong>
                 <span>{activeJob.progress_current} / {activeJob.progress_total}</span>
               </div>
-              <progress
-                aria-label="AI 章节任务进度"
-                value={activeJob.progress_current}
-                max={Math.max(activeJob.progress_total, 1)}
-              />
+              {['queued', 'running', 'pause_requested'].includes(activeJob.state) ? (
+                <progress aria-label="AI 章节任务进度" value={activeJob.progress_current} max={Math.max(activeJob.progress_total, 1)} />
+              ) : null}
               {['queued', 'running', 'pause_requested'].includes(activeJob.state) ? (
                 <button type="button" onClick={cancelActiveJob}>停止任务</button>
               ) : (
@@ -370,10 +343,10 @@ export function AiCoauthorPanel({
         </div>
       )}
 
-      {outboundPreview ? (
+      {outboundPreview && !onOpenChapterProduction ? (
         <article className="ai-outbound-preview" aria-labelledby="ai-outbound-preview-title">
           <header>
-            <div><small>OUTBOUND CHECK</small><h4 id="ai-outbound-preview-title">发送前确认</h4></div>
+            <div><small>外发范围与费用</small><h4 id="ai-outbound-preview-title">发送前确认</h4></div>
             <strong>{outboundPreview.profile_name} · {outboundPreview.model}</strong>
           </header>
           <p>{outboundPreview.content_scope}</p>
@@ -381,10 +354,10 @@ export function AiCoauthorPanel({
             {outboundPreview.data_types.map((item) => <li key={item}>{item}</li>)}
           </ul>
           <dl>
-            <div><dt>上下文字符</dt><dd>{outboundPreview.character_count.toLocaleString('zh-CN')}</dd></div>
+            <div><dt>上下文字数</dt><dd>{outboundPreview.character_count.toLocaleString('zh-CN')}</dd></div>
             <div><dt>预计输入</dt><dd>{outboundPreview.estimated_input_tokens.toLocaleString('zh-CN')} Token</dd></div>
             <div><dt>预计输出</dt><dd>{outboundPreview.estimated_output_tokens.toLocaleString('zh-CN')} Token</dd></div>
-            <div><dt>预计费用</dt><dd>{outboundPreview.estimated_cost_microusd === null ? '线路未填写价格' : `约 $${(outboundPreview.estimated_cost_microusd / 1_000_000).toFixed(4)}`}</dd></div>
+            <div><dt>预计费用</dt><dd>{formatCost(outboundPreview.estimated_cost_microusd)}</dd></div>
           </dl>
           <ContextPacketPanel
             packet={outboundPreview.context_packet}
@@ -394,15 +367,19 @@ export function AiCoauthorPanel({
             onClearDirective={(item) => { void clearContextDirective(item) }}
           />
           <footer>
-            <button type="button" onClick={() => setOutboundPreview(null)}>返回修改</button>
-            <button type="button" onClick={() => { void confirmOutbound() }} disabled={activity !== null}>
-              {activity ? '正在启动…' : '确认外发并开始'}
-            </button>
+            <button className="secondary-control" type="button" onClick={() => setOutboundPreview(null)}>返回修改</button>
+            <ModelAction task={outboundPreview.task_type}
+              type="button"
+              onClick={() => { void confirmOutbound() }}
+              disabled={activity !== null || !creativeContextCanSubmit(outboundPreview.context_packet)}
+            >
+              {activity ? '正在启动…' : '确认发送并开始'}
+            </ModelAction>
           </footer>
         </article>
       ) : null}
 
-      {proposal ? (
+      {proposal && !onOpenChapterProduction ? (
         <article className="ai-proposal">
           <div><span>候选章纲</span><strong>{proposal.title}</strong></div>
           <dl>
@@ -419,15 +396,6 @@ export function AiCoauthorPanel({
         </article>
       ) : null}
       {error ? <p className="ai-coauthor-error" role="alert">{error}</p> : null}
-      <ModelSettingsPanel
-        open={settingsOpen}
-        status={status}
-        onClose={closeModelSettings}
-        onStatusChanged={(nextStatus) => {
-          setStatus(nextStatus)
-          setError(null)
-        }}
-      />
     </section>
   )
 }

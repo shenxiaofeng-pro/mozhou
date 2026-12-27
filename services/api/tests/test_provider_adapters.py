@@ -69,6 +69,7 @@ def test_compatible_adapter_supports_text_and_local_json_fallback() -> None:
         calls += 1
         payload = json.loads(request.content)
         assert request.url.path == "/v1/chat/completions"
+        assert "thinking" not in payload
         content = "普通文本" if calls == 1 else '{"title":"结构化结果"}'
         assert "response_format" not in payload
         return httpx.Response(200, json={
@@ -108,6 +109,150 @@ def test_compatible_adapter_supports_text_and_local_json_fallback() -> None:
     assert structured_result.output == StructuredFixture(title="结构化结果")
 
 
+def test_official_deepseek_adapter_uses_documented_json_mode_and_token_limit() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert payload["response_format"] == {"type": "json_object"}
+        assert payload["max_tokens"] == 12_000
+        assert payload["thinking"] == {"type": "disabled"}
+        assert "max_completion_tokens" not in payload
+        return httpx.Response(200, json={
+            "id": "chatcmpl_deepseek_json",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "deepseek-v4-pro",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": '{"title":"阶段卡"}'},
+            }],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 40,
+                "total_tokens": 160,
+            },
+        })
+
+    adapter = OpenAiCompatibleChatAdapter(
+        "unused-test-key-value-abcdefghijklmnopqrstuvwxyz",
+        "deepseek-v4-pro",
+        "https://api.deepseek.com",
+        ModelCapabilities(),
+        client=openai_client(handler),
+    )
+
+    result = adapter.generate_structured(
+        instructions="归纳 JSON",
+        input_text="资料",
+        output_model=StructuredFixture,
+        max_output_tokens=12_000,
+    )
+
+    assert adapter.config.capabilities.structured_output is True
+    assert adapter.config.capabilities.usage is True
+    assert result.output == StructuredFixture(title="阶段卡")
+
+
+def test_compatible_structured_output_accepts_one_bare_json_fence() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "chatcmpl_fenced",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "compatible-test",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": '```json\n{"title":"围栏结果"}\n```',
+                },
+            }],
+        })
+
+    adapter = OpenAiCompatibleChatAdapter(
+        "unused",
+        "compatible-test",
+        "https://provider.test/v1",
+        ModelCapabilities(),
+        client=openai_client(handler),
+    )
+
+    result = adapter.generate_structured(
+        instructions="归纳",
+        input_text="资料",
+        output_model=StructuredFixture,
+    )
+
+    assert result.output == StructuredFixture(title="围栏结果")
+
+
+def test_truncated_structured_output_has_specific_retry_message() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "chatcmpl_truncated",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "compatible-test",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": '{"title":"未完'},
+            }],
+            "usage": {
+                "prompt_tokens": 321,
+                "completion_tokens": 12_000,
+                "total_tokens": 12_321,
+            },
+        })
+
+    adapter = OpenAiCompatibleChatAdapter(
+        "unused",
+        "compatible-test",
+        "https://provider.test/v1",
+        ModelCapabilities(),
+        client=openai_client(handler),
+    )
+
+    with pytest.raises(ProviderCallError) as caught:
+        adapter.generate_structured(
+            instructions="归纳",
+            input_text="资料",
+            output_model=StructuredFixture,
+        )
+
+    assert caught.value.category == AiErrorCategory.INVALID_RESPONSE
+    assert caught.value.retryable is True
+    assert caught.value.safe_message == "模型输出达到长度上限而被截断，可重试当前阶段"
+    assert caught.value.usage == ProviderUsage(
+        input_tokens=321,
+        output_tokens=12_000,
+    )
+
+
+def test_responses_truncation_still_fails_a_structured_writing_request() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        response = replay_fixture("openai_responses_text.json")["response"]
+        response["status"] = "incomplete"
+        response["incomplete_details"] = {"reason": "max_output_tokens"}
+        response["output"][0]["status"] = "incomplete"
+        response["output"][0]["content"][0]["text"] = '{"title":"未完'
+        return httpx.Response(200, json=response)
+
+    adapter = OpenAiResponsesAdapter("unused", "gpt-test", client=openai_client(handler))
+    with pytest.raises(ProviderCallError) as caught:
+        adapter.generate_structured(
+            instructions="归纳",
+            input_text="资料",
+            output_model=StructuredFixture,
+        )
+
+    assert caught.value.category == AiErrorCategory.INVALID_RESPONSE
+    assert caught.value.retryable is True
+    assert caught.value.safe_message == "模型输出达到长度上限而被截断，可重试当前阶段"
+    assert caught.value.usage == ProviderUsage(input_tokens=120, output_tokens=80)
+
+
 @pytest.mark.parametrize(
     ("status_code", "category", "retryable"),
     [
@@ -143,7 +288,20 @@ def test_provider_http_errors_are_normalized_without_leaking_body(
 
     assert caught.value.category == category
     assert caught.value.retryable is retryable
+    if status_code == 503:
+        assert caught.value.status_code == 503
     assert secret_body not in caught.value.safe_message
+
+
+def test_insufficient_quota_is_not_a_transient_rate_limit() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": {"code": "insufficient_quota"}})
+
+    adapter = OpenAiResponsesAdapter("unused", "gpt-test", client=openai_client(handler))
+    with pytest.raises(ProviderCallError) as caught:
+        adapter.generate_text(instructions="写作", input_text="资料")
+    assert caught.value.category == AiErrorCategory.RATE_LIMIT
+    assert not caught.value.retryable
 
 
 class FakeResponseStream:

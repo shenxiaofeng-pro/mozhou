@@ -6,7 +6,10 @@ import type {
 } from '@mozhou/contracts'
 import { useRef, useState } from 'react'
 
+import { authorLabel } from './authorLabels'
 import { api } from '../api'
+import { useDialogFocus } from '../hooks/useDialogFocus'
+import { genreOptions, getStoryAnchorLabels } from '../genre'
 
 interface ManuscriptImportDialogProps {
   onClose: () => void
@@ -20,15 +23,21 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
   const [file, setFile] = useState<File | null>(null)
   const [preview, setPreview] = useState<ManuscriptImportPreview | null>(null)
   const [title, setTitle] = useState('')
-  const [genre, setGenre] = useState<Genre>('historical_rebirth')
-  const [rebirthYear, setRebirthYear] = useState(1992)
-  const [rebirthLocation, setRebirthLocation] = useState('南平')
+  const [genre, setGenre] = useState<Genre | ''>('')
+  const [rebirthYear, setRebirthYear] = useState('')
+  const [rebirthLocation, setRebirthLocation] = useState('')
   const [chapterTargetWords, setChapterTargetWords] = useState(3000)
   const [safetyBufferChapters, setSafetyBufferChapters] = useState(5)
   const [preambleAction, setPreambleAction] = useState<'prepend' | 'omit'>('prepend')
   const [warningsConfirmed, setWarningsConfirmed] = useState(false)
   const [isBusy, setIsBusy] = useState(false)
+  const dialogRef = useRef<HTMLElement>(null)
+  useDialogFocus(dialogRef, () => { if (!isBusy) onClose() })
   const [error, setError] = useState<string | null>(null)
+  const anchorLabels = genre ? getStoryAnchorLabels(genre) : { year: '故事年份', location: '故事地点' }
+  const year = Number(rebirthYear)
+  const validSetting = genre && rebirthYear && Number.isInteger(year) && year >= -3000 && year <= 2030
+    && rebirthLocation.trim()
 
   function selectFile(next: File | undefined) {
     setError(null)
@@ -38,9 +47,9 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
       setFile(null)
       return
     }
-    if (!/\.(?:txt|md|markdown)$/i.test(next.name)) {
+    if (!/\.(?:txt|md|markdown|docx|epub)$/i.test(next.name)) {
       setFile(null)
-      setError('请选择 TXT 或 Markdown 稿件')
+      setError('请选择 TXT、Markdown、DOCX 或 EPUB 稿件')
       return
     }
     if (next.size > maxManuscriptBytes) {
@@ -74,14 +83,14 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
   }
 
   async function confirmImport() {
-    if (!preview) return
+    if (!preview || !genre || !canImport) return
     setIsBusy(true)
     setError(null)
     try {
       const workspace = await api.confirmManuscriptImport({
         title: title.trim(),
         genre,
-        rebirth_year: rebirthYear,
+        rebirth_year: year,
         rebirth_location: rebirthLocation.trim(),
         chapter_target_words: chapterTargetWords,
         safety_buffer_chapters: safetyBufferChapters,
@@ -110,7 +119,10 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
   const canImport = Boolean(
     preview
     && title.trim()
-    && rebirthLocation.trim()
+    && validSetting
+    && Number.isInteger(chapterTargetWords) && chapterTargetWords >= 500 && chapterTargetWords <= 20000
+    && Number.isInteger(safetyBufferChapters) && safetyBufferChapters >= 0 && safetyBufferChapters <= 100
+    && preview.volumes.every((volume) => volume.title.trim() && volume.chapters.every((item) => item.title.trim()))
     && preview.volumes.length
     && chapterCount
     && (!hasWarnings || warningsConfirmed),
@@ -120,10 +132,10 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
     <div className="manuscript-import-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget && !isBusy) onClose()
     }}>
-      <section className="manuscript-import-dialog" role="dialog" aria-modal="true" aria-labelledby="manuscript-import-title">
+      <section ref={dialogRef} className="manuscript-import-dialog" role="dialog" aria-modal="true" aria-labelledby="manuscript-import-title">
         <header>
           <div>
-            <p>MANUSCRIPT INTAKE / 旧稿接续</p>
+            <p>旧稿接续</p>
             <h2 id="manuscript-import-title">先识别，再决定如何入库</h2>
             <span>预览和校正不会写入作品；点击确认后才创建新项目。</span>
           </div>
@@ -131,18 +143,19 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
         </header>
 
         <div className="manuscript-import-file">
-          <input
+          <button type="button" disabled={isBusy} onClick={() => fileInputRef.current?.click()}>选择稿件文件</button>
+          <input hidden
             ref={fileInputRef}
             type="file"
-            accept=".txt,.md,.markdown,text/plain,text/markdown"
-            aria-label="选择 TXT 或 Markdown 稿件"
+            accept=".txt,.md,.markdown,.docx,.epub,text/plain,text/markdown,application/epub+zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            aria-label="选择 TXT、Markdown、DOCX 或 EPUB 稿件"
             disabled={isBusy}
             onChange={(event) => selectFile(event.target.files?.[0])}
           />
           <button type="button" disabled={!file || isBusy} onClick={() => { void inspect() }}>
             {isBusy && !preview ? '正在识别…' : '识别卷章结构'}
           </button>
-          <small>{file ? `${file.name} · ${Math.max(1, Math.round(file.size / 1024)).toLocaleString('zh-CN')} KiB` : '支持 UTF-8、UTF-8 BOM、GB18030，最大 20 MiB'}</small>
+          <small>{file ? `${file.name} · ${Math.max(1, Math.round(file.size / 1024)).toLocaleString('zh-CN')} KiB` : '支持 TXT、Markdown、DOCX、EPUB，自动识别中文编码，最大 20 MiB'}</small>
         </div>
 
         {error ? <p className="manuscript-import-error" role="alert">{error}</p> : null}
@@ -151,15 +164,15 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
           <div className="manuscript-import-preview">
             <section className="manuscript-import-settings" aria-label="作品信息">
               <label><span>书名</span><input value={title} maxLength={120} onChange={(event) => setTitle(event.target.value)} /></label>
-              <label><span>类型</span><select value={genre} onChange={(event) => setGenre(event.target.value as Genre)}><option value="historical_rebirth">历史重生</option><option value="urban_rebirth">都市重生</option></select></label>
-              <label><span>重生年份</span><input type="number" min="1900" max="2100" value={rebirthYear} onChange={(event) => setRebirthYear(Number(event.target.value))} /></label>
-              <label><span>重生地点</span><input value={rebirthLocation} maxLength={120} onChange={(event) => setRebirthLocation(event.target.value)} /></label>
+              <label><span>类型</span><select value={genre} onChange={(event) => setGenre(event.target.value as Genre | '')}><option value="">请选择题材</option>{genreOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+              <label><span>{anchorLabels.year}</span><input type="number" min="-3000" max="2030" value={rebirthYear} onChange={(event) => setRebirthYear(event.target.value)} /></label>
+              <label><span>{anchorLabels.location}</span><input value={rebirthLocation} maxLength={100} onChange={(event) => setRebirthLocation(event.target.value)} /></label>
               <label><span>单章目标</span><input type="number" min="500" max="20000" step="100" value={chapterTargetWords} onChange={(event) => setChapterTargetWords(Number(event.target.value))} /></label>
               <label><span>安全存稿</span><input type="number" min="0" max="100" value={safetyBufferChapters} onChange={(event) => setSafetyBufferChapters(Number(event.target.value))} /></label>
             </section>
 
             <section className="manuscript-import-summary" aria-label="识别摘要">
-              <strong>{preview.volumes.length} 卷 · {chapterCount} 章 · {preview.total_characters.toLocaleString('zh-CN')} 字符</strong>
+              <strong>{preview.volumes.length} 卷 · {chapterCount} 章 · {preview.total_characters.toLocaleString('zh-CN')} 字</strong>
               <span>{preview.source_encoding} · 编码置信度 {Math.round(preview.encoding_confidence * 100)}%</span>
             </section>
 
@@ -188,7 +201,7 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
                             ...current,
                             chapters: current.chapters.map((item, index) => index === chapterIndex ? { ...item, title: event.target.value } : item),
                           }))} />
-                          <small>{chapter.content.length.toLocaleString('zh-CN')} 字符 · 置信度 {Math.round(chapter.heading_confidence * 100)}%</small>
+                          <small>{chapter.content.length.toLocaleString('zh-CN')} 字 · 置信度 {Math.round(chapter.heading_confidence * 100)}%</small>
                         </label>
                       </li>
                     ))}
@@ -200,7 +213,7 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
             {hasWarnings ? (
               <section className="manuscript-import-warnings" aria-label="导入提醒">
                 <strong>请确认 {preview.warnings.length} 项识别提醒</strong>
-                <ul>{preview.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+                <ul>{preview.warnings.map((warning) => <li key={warning}>{/^[a-z_]+$/.test(warning) ? authorLabel(warning) : warning}</li>)}</ul>
                 <label><input type="checkbox" checked={warningsConfirmed} onChange={(event) => setWarningsConfirmed(event.target.checked)} />我已检查目录与正文预览</label>
               </section>
             ) : null}
@@ -208,7 +221,8 @@ export function ManuscriptImportDialog({ onClose, onImported }: ManuscriptImport
         ) : null}
 
         <footer>
-          <button type="button" disabled={isBusy} onClick={onClose}>取消</button>
+          {preview && !canImport ? <span>{!validSetting ? '请选择题材，填写年份（−3000 至 2030）与地点。' : '请补全书名、卷章标题和目标，并确认导入提醒。'}</span> : null}
+          <button className="secondary-control" type="button" disabled={isBusy} onClick={onClose}>取消</button>
           <button type="button" disabled={!canImport || isBusy} onClick={() => { void confirmImport() }}>{isBusy && preview ? '正在创建作品…' : '确认并创建作品'}</button>
         </footer>
       </section>
