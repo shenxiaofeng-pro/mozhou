@@ -2151,6 +2151,8 @@ class CraftPatternPreflight(BaseModel):
     book_evolution_count: int = Field(ge=0)
     fusion_material_count: int = Field(ge=0)
     map_calls: int = Field(ge=0)
+    saved_map_count: int = Field(default=0, ge=0)
+    new_map_count: int = Field(default=0, ge=0)
     stage_calls: int = Field(ge=0)
     book_calls: int = Field(ge=0)
     fusion_calls: int = Field(ge=0)

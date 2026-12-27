@@ -49,8 +49,8 @@ test('eight balanced shards cover every repository test file exactly once', () =
 
   assert.equal(new Set(flattened).size, files.length)
   assert.deepEqual(flattened.toSorted(), files.toSorted())
-  assert.deepEqual(nodeidWeights, [94, 93, 94, 94, 94, 94, 94, 94])
-  assert.equal(nodeidWeights.reduce((total, weight) => total + weight, 0), 751)
+  assert.deepEqual(nodeidWeights, [96, 97, 97, 96, 97, 97, 96, 97])
+  assert.equal(nodeidWeights.reduce((total, weight) => total + weight, 0), 773)
 })
 
 test('rejects invalid indexes, counts, and incomplete file maps', () => {
@@ -93,7 +93,7 @@ test('parses pytest nodeids across platforms and rejects stale weights', () => {
       ),
     ),
   ).join('\n')
-  assert.equal(validateCollectedBackendTestWeights(files, nodeids), 751)
+  assert.equal(validateCollectedBackendTestWeights(files, nodeids), 773)
   assert.throws(() =>
     validateCollectedBackendTestWeights(
       files,

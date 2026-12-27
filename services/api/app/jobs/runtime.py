@@ -14,6 +14,10 @@ class JobCancellationRequested(RuntimeError):
     pass
 
 
+class JobRequeued(RuntimeError):
+    """The handler has atomically released its lease and scheduled a continuation."""
+
+
 class JobExecutionError(RuntimeError):
     def __init__(
         self,
@@ -42,11 +46,12 @@ class JobExecutionContext:
         self.lease_duration = lease_duration
 
     def checkpoint(self) -> Job:
-        self.repository.heartbeat(
+        if not self.repository.heartbeat(
             self.job_id,
             self.owner,
             lease_duration=self.lease_duration,
-        )
+        ):
+            raise RuntimeError("任务租约已失效")
         job = self.repository.get_job(self.job_id)
         if job.state == JobState.PAUSE_REQUESTED:
             raise JobCancellationRequested
@@ -156,6 +161,9 @@ class JobRuntime:
                     JobState.CANCELLED,
                     event_type="cancelled",
                 )
+        except JobRequeued:
+            # A new worker may already own this job. Do not checkpoint or finish it.
+            pass
         except JobCancellationRequested:
             current = self.repository.get_job(job.id)
             if current.state == JobState.PAUSE_REQUESTED:
@@ -166,7 +174,7 @@ class JobRuntime:
                 )
         except Exception as error:  # noqa: BLE001 - worker boundary persists failures
             current = self.repository.get_job(job.id)
-            if current.state == JobState.RUNNING:
+            if current.state == JobState.RUNNING and current.lease_owner == self.owner:
                 error_code = error.code if isinstance(error, JobExecutionError) else type(error).__name__
                 error_message = (
                     error.safe_message

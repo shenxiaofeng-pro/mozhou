@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
@@ -8,7 +9,13 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from app.ai import AiGateway, AiGatewayManager, AiProviderError, build_chapter_context
+from app.ai import (
+    AiGateway,
+    AiGatewayManager,
+    AiNotConfiguredError,
+    AiProviderError,
+    build_chapter_context,
+)
 from app.archive import ProjectArchiveService, canonical_json
 from app.craft_patterns import (
     CRAFT_ANALYSIS_WORKFLOW,
@@ -22,9 +29,9 @@ from app.craft_patterns import (
     _unique_source_span,
 )
 from app.database import Database
-from app.jobs.models import JobKind, JobState
+from app.jobs.models import AttemptState, Job, JobKind, JobState
 from app.jobs.repository import JobRepository, JobRequiresNewPreflightError
-from app.jobs.runtime import JobRuntime
+from app.jobs.runtime import JobExecutionError, JobRuntime
 from app.main import create_app
 from app.models import (
     AiProvider,
@@ -51,6 +58,9 @@ from app.models import (
     SubmitCraftPatternFusionRequest,
     UpdateCraftPatternLifecycleRequest,
 )
+from app.project_trash.models import MoveToTrashRequest, RestoreProjectRequest
+from app.project_trash.service import ProjectTrashService
+from app.providers import ProviderCallMetrics, ProviderUsage, UpdateModelProfileRequest
 from app.providers.models import AiErrorCategory, CreateModelProfileRequest, ProviderKind
 from app.providers.repository import ModelProfileRepository
 from app.repository import ProjectRepository, StaleRevisionError
@@ -376,6 +386,8 @@ def _content(size: int, marker: str) -> str:
 
 def _system(
     path: Path,
+    *,
+    manual_retry: bool = False,
 ) -> tuple[ProjectRepository, JobRepository, CraftPatternService, JobRuntime, CraftGateway, str]:
     database = Database(path)
     database.initialize()
@@ -394,6 +406,7 @@ def _system(
         repository,
         jobs,
         AiGatewayManager(cast(AiGateway, gateway)),
+        **({"retry_delays": (), "resume_delays": ()} if manual_retry else {}),
     )
     runtime = JobRuntime(jobs, {JobKind.REFERENCE_FUSION: service.handle})
     return repository, jobs, service, runtime, gateway, project_id
@@ -469,6 +482,24 @@ def _import(
         ),
     )
     return work.id, [segment.id for segment in work.segments]
+
+
+def _start_analysis(
+    service: CraftPatternService, project_id: str, segment_ids: list[str], focus: str = "",
+) -> Job:
+    request = CraftPatternAnalysisPreviewRequest(
+        selected_segment_ids=segment_ids, author_focus=focus,
+    )
+    preview = service.preview_analysis(project_id, request)
+    return service.submit_analysis(
+        project_id,
+        SubmitCraftPatternAnalysisRequest(
+            **request.model_dump(),
+            confirm_external_processing=True,
+            max_estimated_cost_microusd=preview.estimated_cost_microusd,
+            expected_preflight_sha256=preview.preflight_sha256,
+        ),
+    )
 
 
 def _abstract_evidence(
@@ -691,7 +722,7 @@ def test_invalid_anchor_retry_resumes_at_failed_chunk_and_preserves_artifacts(
     tmp_path: Path,
 ) -> None:
     repository, jobs, service, runtime, gateway, project_id = _system(
-        tmp_path / "anchor-retry.db"
+        tmp_path / "anchor-retry.db", manual_retry=True
     )
     _work_id, segment_ids = _import(
         repository, project_id, size=120_000, marker="A", segment_size=500_000
@@ -776,7 +807,7 @@ def test_stage_reduction_failure_reports_real_step_and_resumes_after_maps(
     tmp_path: Path,
 ) -> None:
     repository, jobs, service, runtime, gateway, project_id = _system(
-        tmp_path / "stage-reduction-retry.db"
+        tmp_path / "stage-reduction-retry.db", manual_retry=True
     )
     _work_id, segment_ids = _import(
         repository,
@@ -1823,3 +1854,403 @@ def test_v2_asset_cannot_enter_legacy_application_or_writing_context(
     context = build_chapter_context(workspace, workspace.chapters[0], "")
     assert asset.id not in context
     assert asset.content_sha256 not in context
+
+
+@pytest.mark.parametrize(
+    ("failure", "call", "code"),
+    [
+        ("anchor", 2, "invalid_response_invalid_evidence_reference"),
+        ("truncated", 3, "invalid_response"),
+        ("timeout", 4, "timeout"),
+        ("rate_limit", 2, "rate_limit"),
+        ("server", 2, "unavailable"),
+    ],
+)
+def test_automatic_node_retry_records_usage_and_preserves_earlier_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, call: int, code: str,
+) -> None:
+    monkeypatch.setattr("app.craft_patterns.REFERENCE_MAP_TARGET_CHARACTERS", 1000)
+    repo, jobs, service, runtime, gateway, project = _system(tmp_path / "retry.db")
+    _, segments = _import(repo, project, size=2000, marker="R", segment_size=100_000)
+    job = _start_analysis(service, project, segments)
+    waits: list[float] = []
+
+    def observe(delay: float) -> None:
+        current = jobs.get_job(job.id)
+        assert current.state == JobState.RUNNING
+        assert current.progress_current == call - 1
+        assert f"第 {call} 块" in current.current_step
+        assert "正在自动重试（2/3）" in current.current_step
+        waits.append(delay)
+
+    def fail_once(number: int) -> None:
+        gateway.map_anchor_override = None
+        if number == call:
+            if failure == "anchor":
+                gateway.map_anchor_override = "E9999"
+            else:
+                raise AiProviderError(
+                    "private provider detail", category=AiErrorCategory(code),
+                    safe_message="模型输出截断" if failure == "truncated" else "临时错误",
+                    status_code=503 if failure == "server" else None,
+                )
+
+    service.wait = observe
+    gateway.on_call = fail_once
+    monkeypatch.setattr(
+        gateway, "consume_last_call_metrics",
+        lambda: ProviderCallMetrics(ProviderUsage(120, 80), 42, 200), raising=False,
+    )
+    assert runtime.run_once()
+    detail = jobs.get_job_detail(job.id)
+    assert detail.state == JobState.SUCCEEDED
+    assert waits == [0.5]
+    assert detail.completed_calls == gateway.call_count == 5
+    assert len(detail.attempts) == 5 and len(detail.artifacts) == 4
+    assert [chunk.attempt_count for chunk in detail.chunks] == [
+        2 if index == call else 1 for index in range(1, 5)
+    ]
+    failed, succeeded = detail.attempts[call - 1:call + 1]
+    assert failed.chunk_id == succeeded.chunk_id == detail.chunks[call - 1].id
+    assert (failed.state, succeeded.state) == (AttemptState.FAILED, AttemptState.SUCCEEDED)
+    assert failed.error_code == code and failed.error_message
+    assert "private" not in failed.error_message
+    assert all(
+        (a.input_tokens, a.output_tokens, a.duration_ms, a.estimated_cost_microusd)
+        == (120, 80, 42, 200) for a in detail.attempts
+    )
+    assert len(service.assets.get_job_assets(job.id)) == 2
+    assert [event.event_type for event in detail.events] == [
+        "created", "leased", "auto_retry", "completed",
+    ]
+
+
+def test_auto_resume_waits_across_restart_and_does_not_rerun_saved_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    monkeypatch.setattr("app.jobs.repository._now", lambda value=None: value or now)
+    repo, jobs, service, runtime, gateway, project = _system(tmp_path / "auto.db")
+    _, segments = _import(repo, project, size=2000, marker="A", segment_size=100_000)
+    job = _start_analysis(service, project, segments)
+    service.wait = lambda _: None
+
+    def fail_stage(number: int) -> None:
+        if 2 <= number <= 4:
+            raise AiProviderError("truncated", category=AiErrorCategory.INVALID_RESPONSE)
+
+    gateway.on_call = fail_stage
+    assert runtime.run_once()
+    queued = jobs.get_job_detail(job.id)
+    assert queued.state == JobState.QUEUED and queued.lease_owner is None
+    assert queued.progress_current == 1 and queued.error_code is None
+    assert "正在自动继续（1/5）" in queued.current_step
+    assert queued.events[-1].event_type == "auto_resume"
+    assert queued.events[-1].detail["resume_count"] == 1
+    assert len(queued.artifacts) == 1 and queued.completed_calls == 4
+    new_jobs = JobRepository(Database(repo.database.path))
+    resumed = CraftPatternService(repo, new_jobs, service.manager)
+    worker = JobRuntime(new_jobs, {JobKind.REFERENCE_FUSION: resumed.handle})
+    assert not worker.run_once()
+    now += timedelta(seconds=2)
+    assert worker.run_once()
+    detail = new_jobs.get_job_detail(job.id)
+    assert detail.state == JobState.SUCCEEDED
+    assert [chunk.attempt_count for chunk in detail.chunks] == [1, 4, 1]
+    assert queued.artifacts[0] in detail.artifacts
+    assert detail.completed_calls == gateway.call_count == 6
+    assert not any(event.to_state == JobState.FAILED for event in detail.events)
+
+
+def test_five_automatic_resumes_are_durable_and_manual_retry_only_fills_gaps(
+    tmp_path: Path,
+) -> None:
+    repo, jobs, service, _, gateway, project = _system(tmp_path / "bounded.db")
+    _, segments = _import(repo, project, size=2000, marker="B", segment_size=100_000)
+    job = _start_analysis(service, project, segments)
+
+    def fail_stage(number: int) -> None:
+        if number > 1:
+            raise AiProviderError("timeout", category=AiErrorCategory.TIMEOUT)
+
+    gateway.on_call = fail_stage
+    for cycle in range(6):
+        jobs = JobRepository(Database(repo.database.path))
+        resumed = CraftPatternService(
+            repo, jobs, service.manager, wait=lambda _: None, resume_delays=(0,) * 5,
+        )
+        worker = JobRuntime(jobs, {JobKind.REFERENCE_FUSION: resumed.handle})
+        assert worker.run_once()
+        assert jobs.get_job(job.id).state == (JobState.QUEUED if cycle < 5 else JobState.FAILED)
+    failed = jobs.get_job_detail(job.id)
+    assert not worker.run_once()
+    assert failed.error_code == "timeout"
+    assert "已完成 1/3 块，结果已保存，继续只补剩余块" in (failed.error_message or "")
+    assert failed.completed_calls == gateway.call_count == 19
+    assert [e.detail["resume_count"] for e in failed.events if e.event_type == "auto_resume"] == [
+        1, 2, 3, 4, 5,
+    ]
+    gateway.on_call = None
+    jobs.retry_job(job.id)
+    assert worker.run_once()
+    completed = jobs.get_job_detail(job.id)
+    assert completed.state == JobState.SUCCEEDED
+    assert completed.completed_calls == gateway.call_count == 21
+    assert failed.artifacts[0] in completed.artifacts
+    assert [chunk.attempt_count for chunk in completed.chunks] == [1, 19, 1]
+
+
+@pytest.mark.parametrize("cancel_at", ["retry", "queued"])
+def test_cancellation_stops_automatic_craft_recovery(tmp_path: Path, cancel_at: str) -> None:
+    repo, jobs, service, runtime, gateway, project = _system(tmp_path / "cancel.db")
+    _, segments = _import(repo, project, size=2000, marker="C", segment_size=100_000)
+    job = _start_analysis(service, project, segments)
+    gateway.map_anchor_override = "E9999"
+    service.wait = lambda _: jobs.request_cancel(job.id) if cancel_at == "retry" else None
+    assert runtime.run_once()
+    if cancel_at == "queued":
+        assert jobs.get_job(job.id).state == JobState.QUEUED
+        jobs.request_cancel(job.id)
+    assert jobs.get_job(job.id).state == JobState.CANCELLED
+    assert gateway.call_count == (1 if cancel_at == "retry" else 3)
+    assert not runtime.run_once()
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (AiProviderError("connection"), "unavailable"),
+        (AiProviderError("auth", category=AiErrorCategory.AUTHENTICATION), "authentication"),
+        (AiProviderError("quota", category=AiErrorCategory.RATE_LIMIT, retryable=False), "rate_limit"),
+        (AiProviderError("model", category=AiErrorCategory.INVALID_RESPONSE, retryable=False), "invalid_response"),
+        (AiNotConfiguredError(), "profile_not_active"),
+        (JobExecutionError("provider_unavailable", "模型未配置"), "provider_unavailable"),
+        (JobExecutionError("invalid_plan", "无效计划"), "invalid_plan"),
+    ],
+)
+def test_unrecoverable_craft_error_never_retries(
+    tmp_path: Path, error: Exception, code: str,
+) -> None:
+    repo, jobs, service, runtime, gateway, project = _system(tmp_path / "stop.db")
+    _, segments = _import(repo, project, size=2000, marker="D", segment_size=100_000)
+    job = _start_analysis(service, project, segments)
+
+    def fail(_number: int) -> None:
+        raise error
+
+    gateway.on_call = fail
+    assert runtime.run_once()
+    detail = jobs.get_job_detail(job.id)
+    assert detail.error_code == code
+    assert detail.state == (JobState.INTERRUPTED if code == "profile_not_active" else JobState.FAILED)
+    assert gateway.call_count == len(detail.attempts) == 1
+    assert not any(event.event_type.startswith("auto_") for event in detail.events)
+    assert not runtime.run_once()
+
+
+def test_profile_drift_during_backoff_requires_new_preflight(tmp_path: Path) -> None:
+    repo, jobs, service, runtime, gateway, project = _system(tmp_path / "drift.db")
+    _, segments = _import(repo, project, size=2000, marker="E", segment_size=100_000)
+    job = _start_analysis(service, project, segments)
+    gateway.map_anchor_override = "E9999"
+    service.wait = lambda _: setattr(gateway, "input_cost_microusd_per_million", 123)
+    assert runtime.run_once()
+    assert jobs.get_job(job.id).error_code == "profile_changed"
+    assert gateway.call_count == 1 and not runtime.run_once()
+    with pytest.raises(JobRequiresNewPreflightError):
+        jobs.retry_job(job.id)
+
+
+def test_saved_maps_outlive_partial_job_reconnect_repricing_and_model_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("app.craft_patterns.REFERENCE_MAP_TARGET_CHARACTERS", 1000)
+    repo, jobs, service, runtime, gateway, manager, profiles, project = _profiled_system(
+        tmp_path / "saved.db"
+    )
+    work, segments = _import(repo, project, size=2000, marker="S", segment_size=100_000)
+    request = CraftPatternAnalysisPreviewRequest(selected_segment_ids=segments)
+    initial = service.preview_analysis(project, request)
+    assert (initial.saved_map_count, initial.new_map_count) == (0, 2)
+    job = _start_analysis(service, project, segments)
+
+    def stop_at_second_map(number: int) -> None:
+        if number == 2:
+            raise AiProviderError("auth", category=AiErrorCategory.AUTHENTICATION)
+
+    gateway.on_call = stop_at_second_map
+    assert runtime.run_once()
+    assert jobs.get_job(job.id).progress_current == 1
+    assert len(service.assets.saved_map_keys(work)) == 1
+    with repo.database.connect() as connection:
+        connection.execute("DELETE FROM jobs WHERE id = ?", (job.id,))
+        assert not connection.execute("SELECT 1 FROM job_artifacts").fetchone()
+    profile = profiles.list_profiles()[0]
+    manager.unload_profile(profile.id)
+    service.manager = AiGatewayManager(cast(AiGateway, CraftGateway(profile_id=profile.id)))
+    partial = service.preview_analysis(project, request)
+    assert (partial.saved_map_count, partial.new_map_count, partial.uncached_calls) == (1, 1, 3)
+    profiles.update_profile(profile.id, UpdateModelProfileRequest(
+        name="改名后的线路", provider=profile.provider, model=profile.model,
+        base_url=profile.base_url, expected_revision=profile.revision,
+        input_cost_microusd_per_million=2_000_000, output_cost_microusd_per_million=3_000_000,
+    ))
+    repriced = service.preview_analysis(project, request)
+    assert repriced.preflight_sha256 != partial.preflight_sha256
+    assert repriced.saved_map_count == 1 and repriced.new_map_count == 1
+    assert repriced.estimated_cost_microusd == (
+        2 * repriced.estimated_input_tokens + 3 * repriced.estimated_output_tokens
+    )
+
+    other = profiles.create_profile(CreateModelProfileRequest(
+        name="另一条线路", provider=ProviderKind.OPENAI_COMPATIBLE,
+        base_url="https://provider.test/v1", model="other-test",
+        input_cost_microusd_per_million=1_000_000, output_cost_microusd_per_million=1_000_000,
+    ))
+    switched = CraftGateway(profile_id=other.id)
+    status = switched.status().model_copy(update={
+        "provider": AiProvider.OPENAI_COMPATIBLE, "model": other.model, "profile_name": other.name,
+    })
+    monkeypatch.setattr(switched, "status", lambda: status)
+    service.manager = AiGatewayManager(cast(AiGateway, switched))
+    preview = service.preview_analysis(project, request)
+    assert (preview.saved_map_count, preview.new_map_count) == (1, 1)
+    assert preview.estimated_cost_microusd == partial.estimated_cost_microusd
+    assert (preview.estimated_cost_microusd or 0) < (initial.estimated_cost_microusd or 0)
+    second = _start_analysis(service, project, segments)
+    assert runtime.run_once()
+    completed = jobs.get_job_detail(second.id)
+    assert completed.state == JobState.SUCCEEDED
+    assert [c.attempt_count for c in completed.chunks] == [0, 1, 1, 1]
+    assert switched.call_count == preview.uncached_calls == 3
+    reused = next(item for item in completed.artifacts if item.metadata["cache_hit"])
+    assert (reused.provider, reused.model) == (profile.provider.value, profile.model)
+    full_hit = service.preview_analysis(project, request)
+    assert (full_hit.saved_map_count, full_hit.new_map_count, full_hit.uncached_calls) == (2, 0, 0)
+
+    trash = ProjectTrashService(repo.database)
+    impact = trash.impact(project)
+    entry = trash.move_to_trash(project, MoveToTrashRequest(
+        confirm_title=impact.title, expected_impact_sha256=impact.impact_sha256,
+    ))
+    trash.restore(project, RestoreProjectRequest(expected_trash_token=entry.trash_token))
+    assert service.preview_analysis(project, request).saved_map_count == 2
+    repo.purge_reference_work(work)
+    assert not service.assets.saved_map_keys(work)
+    _, new_segments = _import(repo, project, size=2000, marker="S", segment_size=100_000)
+    fresh = service.preview_analysis(
+        project, CraftPatternAnalysisPreviewRequest(selected_segment_ids=new_segments),
+    )
+    assert (fresh.saved_map_count, fresh.new_map_count) == (0, 2)
+
+
+def test_v34_profile_keyed_maps_survive_database_backup_and_enforce_version_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, jobs, service, runtime, gateway, project = _system(tmp_path / "v34.db")
+    work, segments = _import(repo, project, size=2000, marker="V", segment_size=100_000)
+    first = _start_analysis(service, project, segments)
+    assert runtime.run_once()
+    node = jobs.load_input(first.id)["nodes"][0]
+    row = repo.get_reference_analysis_cache(node["cache_key"])
+    assert row is not None
+    # A pre-upgrade map has only the v34 version fields and a profile-bound key.
+    old_key = sha256(b"old-profile-specific-key").hexdigest()
+    repo.put_reference_analysis_cache(
+        cache_key=old_key, asset_level="chunk", reference_work_id=work,
+        source_fingerprint_sha256=row.source_fingerprint_sha256, prompt_version=row.prompt_version,
+        provider=row.provider, model=row.model, payload=row.payload,
+        metadata={k: v for k, v in row.metadata.items() if k.endswith("_version")},
+        source_work_ids=[work],
+    )
+    backup = Database(tmp_path / "backup.db")
+    with repo.database.connect() as connection:
+        connection.execute("DELETE FROM reference_analysis_cache WHERE cache_key = ?", (row.cache_key,))
+    with repo.database.connect() as connection, backup.connect() as target:
+        connection.backup(target)
+    backup.initialize()
+    jobs = JobRepository(backup)
+    service = CraftPatternService(ProjectRepository(backup), jobs, service.manager)
+    runtime = JobRuntime(jobs, {JobKind.REFERENCE_FUSION: service.handle})
+    gateway.input_cost_microusd_per_million = 123
+    request = CraftPatternAnalysisPreviewRequest(selected_segment_ids=segments, author_focus="新重点")
+    preview = service.preview_analysis(project, request)
+    assert (preview.saved_map_count, preview.new_map_count, preview.uncached_calls) == (1, 0, 2)
+    before = gateway.call_count
+    second = _start_analysis(service, project, segments, "新重点")
+    assert jobs.load_input(second.id)["nodes"][0]["cache_key"] == old_key
+    assert runtime.run_once() and jobs.get_job(second.id).state == JobState.SUCCEEDED
+    assert gateway.call_count == before + 2
+
+    for name, next_version in (
+        ("CRAFT_PATTERN_SCHEMA_VERSION", 3),
+        ("CRAFT_PATTERN_PROMPT_VERSION", "new-prompt"),
+        ("CRAFT_EVIDENCE_VALIDATOR_VERSION", "new-validator"),
+        ("CRAFT_MAP_EVIDENCE_PROTOCOL_VERSION", "new-protocol"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(f"app.craft_patterns.{name}", next_version)
+            changed = service.preview_analysis(project, request)
+            assert (changed.saved_map_count, changed.new_map_count) == (0, 1)
+    with backup.connect() as connection:
+        connection.execute(
+            "UPDATE reference_segments SET content = 'Z' || substr(content, 2) WHERE id = ?",
+            (segments[0],),
+        )
+    changed = service.preview_analysis(project, request)
+    assert (changed.saved_map_count, changed.new_map_count) == (0, 1)
+
+
+def test_forged_saved_map_fails_before_any_billable_call(tmp_path: Path) -> None:
+    repo, jobs, service, runtime, gateway, project = _system(tmp_path / "forged.db")
+    _, segments = _import(repo, project, size=2000, marker="F", segment_size=100_000)
+    _start_analysis(service, project, segments)
+    assert runtime.run_once()
+    job = _start_analysis(service, project, segments, "新重点")
+    before = gateway.call_count
+    with repo.database.connect() as connection:
+        connection.execute(
+            """UPDATE reference_analysis_cache
+               SET payload_json = json_set(payload_json,
+                 '$.craft_items[0].evidence[0].evidence_sha256', ?)
+               WHERE asset_level = 'chunk'""", ("0" * 64,),
+        )
+    assert runtime.run_once()
+    assert jobs.get_job(job.id).error_code == "preflight_cache_changed"
+    assert not jobs.get_job_detail(job.id).attempts
+    assert gateway.call_count == before
+    assert not runtime.run_once()
+
+
+def test_archived_auto_resume_is_history_even_when_due(tmp_path: Path) -> None:
+    repo, jobs, service, runtime, gateway, project = _system(tmp_path / "archived.db")
+    _, segments = _import(repo, project, size=2000, marker="H", segment_size=100_000)
+    service.resume_delays = (0,)
+    service.wait = lambda _: None
+
+    def fail_after_map(call: int) -> None:
+        if call > 1:
+            raise AiProviderError("timeout", category=AiErrorCategory.TIMEOUT)
+
+    gateway.on_call = fail_after_map
+    job = _start_analysis(service, project, segments)
+    assert runtime.run_once()
+    assert jobs.get_job(job.id).state == JobState.QUEUED
+    archive = ProjectArchiveService(repo.database).export_project(project, include_reference_assets=True)
+    target = Database(tmp_path / "restored.db")
+    target.initialize()
+    restored = ProjectArchiveService(target).import_project(canonical_json(archive))
+    target_jobs = JobRepository(target)
+    original = target_jobs.list_jobs(restored)[0]
+    detail = target_jobs.get_job_detail(original.id)
+    assert detail.state == JobState.INTERRUPTED and detail.progress_current == 1
+    assert detail.error_code == "restored_requires_resubmission"
+    assert len(detail.attempts) == 4 and len(detail.artifacts) == 1
+    assert detail.events[-1].event_type == "auto_resume"
+    target_service = CraftPatternService(ProjectRepository(target), target_jobs, service.manager)
+    worker = JobRuntime(target_jobs, {JobKind.REFERENCE_FUSION: target_service.handle})
+    assert not worker.run_once()
+    target_jobs.request_cancel(original.id)
+    with pytest.raises(JobRequiresNewPreflightError):
+        target_jobs.retry_job(original.id)
+    assert gateway.call_count == 4 and not worker.run_once()

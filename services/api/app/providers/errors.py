@@ -6,7 +6,6 @@ from openai import (
     APITimeoutError,
     AuthenticationError,
     PermissionDeniedError,
-    RateLimitError,
 )
 from pydantic import ValidationError
 
@@ -28,8 +27,6 @@ def normalize_provider_error(
         return _error(AiErrorCategory.AUTHENTICATION, "密钥无效，请从服务商控制台重新复制密钥", False, duration_ms)
     if isinstance(error, PermissionDeniedError):
         return _error(AiErrorCategory.PERMISSION, "当前密钥没有使用此模型的权限", False, duration_ms)
-    if isinstance(error, RateLimitError):
-        return _error(AiErrorCategory.RATE_LIMIT, "额度不足或请求过于频繁，请检查余额或稍后重试", True, duration_ms)
     if isinstance(error, (APITimeoutError, TimeoutError)):
         return _error(AiErrorCategory.TIMEOUT, "模型服务超时，可安全重试", True, duration_ms)
     if isinstance(error, APIConnectionError):
@@ -40,6 +37,12 @@ def normalize_provider_error(
         if error.status_code == 403:
             return _error(AiErrorCategory.PERMISSION, "当前密钥没有使用此模型的权限", False, duration_ms)
         if error.status_code == 429:
+            detail = str(error.body).casefold()
+            if any(marker in detail for marker in (
+                "insufficient_quota", "insufficient_balance", "billing_hard_limit",
+                "insufficient balance", "exceeded your current quota", "余额不足", "额度不足",
+            )):
+                return _error(AiErrorCategory.RATE_LIMIT, "额度不足，请检查服务商账户余额", False, duration_ms)
             return _error(AiErrorCategory.RATE_LIMIT, "额度不足或请求过于频繁，请检查余额或稍后重试", True, duration_ms)
         if error.status_code == 402:
             return _error(AiErrorCategory.RATE_LIMIT, "额度不足，请检查服务商账户余额", False, duration_ms)
@@ -62,8 +65,11 @@ def normalize_provider_error(
                     False,
                     duration_ms,
                 )
-        if error.status_code >= 500:
-            return _error(AiErrorCategory.UNAVAILABLE, "模型服务暂时不可用，可安全重试", True, duration_ms)
+        if 500 <= error.status_code < 600:
+            return ProviderCallError(
+                AiErrorCategory.UNAVAILABLE, "模型服务暂时不可用，可安全重试",
+                retryable=True, duration_ms=duration_ms, status_code=error.status_code,
+            )
     if isinstance(error, TruncatedProviderResponseError):
         return _error(
             AiErrorCategory.INVALID_RESPONSE,

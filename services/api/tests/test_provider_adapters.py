@@ -250,6 +250,7 @@ def test_responses_truncation_still_fails_a_structured_writing_request() -> None
     assert caught.value.category == AiErrorCategory.INVALID_RESPONSE
     assert caught.value.retryable is True
     assert caught.value.safe_message == "模型输出达到长度上限而被截断，可重试当前阶段"
+    assert caught.value.usage == ProviderUsage(input_tokens=120, output_tokens=80)
 
 
 @pytest.mark.parametrize(
@@ -287,7 +288,20 @@ def test_provider_http_errors_are_normalized_without_leaking_body(
 
     assert caught.value.category == category
     assert caught.value.retryable is retryable
+    if status_code == 503:
+        assert caught.value.status_code == 503
     assert secret_body not in caught.value.safe_message
+
+
+def test_insufficient_quota_is_not_a_transient_rate_limit() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": {"code": "insufficient_quota"}})
+
+    adapter = OpenAiResponsesAdapter("unused", "gpt-test", client=openai_client(handler))
+    with pytest.raises(ProviderCallError) as caught:
+        adapter.generate_text(instructions="写作", input_text="资料")
+    assert caught.value.category == AiErrorCategory.RATE_LIMIT
+    assert not caught.value.retryable
 
 
 class FakeResponseStream:

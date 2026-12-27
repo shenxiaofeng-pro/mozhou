@@ -88,6 +88,7 @@ class OpenAiResponsesAdapter:
         max_output_tokens: int | None = None,
     ) -> ProviderResult[StructuredOutput]:
         started = perf_counter()
+        usage: ProviderUsage | None = None
         try:
             raw_response = self.client.responses.with_raw_response.parse(
                 model=self.config.model,
@@ -99,7 +100,13 @@ class OpenAiResponsesAdapter:
             )
             # The SDK validates even partial JSON during parse(), which would
             # otherwise hide the provider's explicit reason for stopping.
-            match raw_response.http_response.json():
+            body = raw_response.http_response.json()
+            if isinstance(body, dict) and isinstance(body.get("usage"), dict):
+                usage = ProviderUsage(
+                    input_tokens=_nonnegative_int(body["usage"].get("input_tokens")),
+                    output_tokens=_nonnegative_int(body["usage"].get("output_tokens")),
+                )
+            match body:
                 case {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}:
                     raise TruncatedProviderResponseError("structured response was truncated")
             response = raw_response.parse()
@@ -112,7 +119,9 @@ class OpenAiResponsesAdapter:
                 duration_ms=_duration_ms(started),
             )
         except Exception as error:
-            raise normalize_provider_error(error, duration_ms=_duration_ms(started)) from error
+            raise normalize_provider_error(
+                error, duration_ms=_duration_ms(started), usage=usage,
+            ) from error
 
     def generate_text_stream(
         self,

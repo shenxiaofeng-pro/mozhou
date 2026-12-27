@@ -1,9 +1,11 @@
 import json
 import math
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from sqlite3 import Connection, Row
+from time import monotonic, sleep
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -17,7 +19,7 @@ from app.ai import (
 from app.database import Database
 from app.jobs.models import AttemptState, ChunkState, Job, JobChunk, JobKind
 from app.jobs.repository import JobRepository
-from app.jobs.runtime import JobExecutionContext, JobExecutionError
+from app.jobs.runtime import JobExecutionContext, JobExecutionError, JobRequeued
 from app.models import (
     CraftPatternAnalysisPreviewRequest,
     CraftPatternAsset,
@@ -41,7 +43,7 @@ from app.models import (
     SubmitCraftPatternFusionRequest,
     UpdateCraftPatternLifecycleRequest,
 )
-from app.providers import AiTaskType, ModelProfileRepository
+from app.providers import AiErrorCategory, AiTaskType, ModelProfileRepository
 from app.reference_lab import (
     ReferenceAnalysisInput,
     reference_chapter_label_at,
@@ -51,6 +53,7 @@ from app.repository import (
     InvalidReferenceSelectionError,
     NotFoundError,
     ProjectRepository,
+    ReferenceAnalysisCacheEntry,
     StaleRevisionError,
     now_iso,
 )
@@ -128,10 +131,35 @@ _SAFE_CRAFT_VALIDATION_MESSAGES = {
 def _safe_invalid_response(error: Exception) -> tuple[str, str]:
     if isinstance(error, InvalidCraftPatternError):
         reason = str(error)
+        if reason == "invalid_plan":
+            return "invalid_plan", "写作模式任务计划无效"
         message = _SAFE_CRAFT_VALIDATION_MESSAGES.get(reason)
         if message is not None:
             return f"invalid_response_{reason}", message
     return "invalid_response", "模型返回的写作模式证据无法验证"
+
+
+def _retryable_node_error(error: JobExecutionError) -> bool:
+    if error.interrupt_job:
+        return False
+    provider_error = error.__cause__
+    if isinstance(provider_error, AiProviderError):
+        if not provider_error.retryable:
+            return False
+        if provider_error.category == AiErrorCategory.UNAVAILABLE:
+            return 500 <= (provider_error.status_code or 0) < 600
+    return (
+        error.code in {"timeout", "rate_limit", "invalid_response"}
+        or error.code.startswith("invalid_response_")
+    )
+
+
+def _map_versions() -> dict[str, object]:
+    return {
+        "schema_version": CRAFT_PATTERN_SCHEMA_VERSION,
+        "evidence_validator_version": CRAFT_EVIDENCE_VALIDATOR_VERSION,
+        "map_evidence_protocol_version": CRAFT_MAP_EVIDENCE_PROTOCOL_VERSION,
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +415,26 @@ class CraftPatternRepository:
 
     def __init__(self, database: Database) -> None:
         self.database = database
+
+    def saved_map_keys(self, work_id: str) -> dict[str, str]:
+        """Resolve durable map results, including v34 rows with profile-specific keys."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT source_fingerprint_sha256, cache_key, metadata_json
+                FROM reference_analysis_cache
+                WHERE reference_work_id = ? AND asset_level = 'chunk' AND prompt_version = ?
+                ORDER BY created_at, cache_key
+                """,
+                (work_id, CRAFT_PATTERN_PROMPT_VERSION),
+            ).fetchall()
+        saved: dict[str, str] = {}
+        versions = _map_versions()
+        for row in rows:
+            metadata = json.loads(row["metadata_json"])
+            if isinstance(metadata, dict) and versions.items() <= metadata.items():
+                saved.setdefault(row["source_fingerprint_sha256"], row["cache_key"])
+        return saved
 
     def get_asset(
         self,
@@ -1402,12 +1450,19 @@ class CraftPatternService:
         jobs: JobRepository,
         manager: AiGatewayManager,
         profiles: ModelProfileRepository | None = None,
+        *,
+        retry_delays: tuple[float, ...] = (0.5, 1),
+        resume_delays: tuple[float, ...] = (2, 4, 8, 16, 32),
+        wait: Callable[[float], None] = sleep,
     ) -> None:
         self.repository = repository
         self.assets = CraftPatternRepository(repository.database)
         self.jobs = jobs
         self.manager = manager
         self.profiles = profiles
+        self.retry_delays = retry_delays
+        self.resume_delays = resume_delays
+        self.wait = wait
 
     def preview_analysis(
         self,
@@ -1472,7 +1527,10 @@ class CraftPatternService:
 
     def handle(self, context: JobExecutionContext, job: Job) -> None:
         raw_input = self.jobs.load_input(job.id)
-        operation = CraftPatternOperation(str(raw_input.get("operation", "")))
+        try:
+            operation = CraftPatternOperation(str(raw_input.get("operation", "")))
+        except ValueError as error:
+            raise JobExecutionError("invalid_plan", "写作模式任务类型无效") from error
         expected_workflow = (
             CRAFT_ANALYSIS_WORKFLOW
             if operation == CraftPatternOperation.ANALYSIS
@@ -1480,11 +1538,12 @@ class CraftPatternService:
         )
         if job.workflow != expected_workflow:
             raise JobExecutionError("invalid_plan", "写作模式任务类型不匹配")
-        nodes = tuple(_PlanNode.from_json(item) for item in raw_input.get("nodes", []))
-        if not nodes:
+        raw_nodes = raw_input.get("nodes")
+        if not isinstance(raw_nodes, list) or not raw_nodes:
             raise JobExecutionError("invalid_plan", "写作模式任务计划为空")
+        nodes = tuple(_PlanNode.from_json(item) for item in raw_nodes)
         profile = self._profile_from_job_input(raw_input.get("profile"))
-        gateway = self._verify_profile_snapshot(profile, job)
+        self._verify_profile_snapshot(profile, job)
         author_focus = str(raw_input.get("author_focus", ""))
         segments: list[ReferenceAnalysisInput] = []
         source_assets: list[CraftPatternAsset] = []
@@ -1520,12 +1579,15 @@ class CraftPatternService:
             raise JobExecutionError(
                 "craft_source_changed", "写作模式来源已变化，请重新预览"
             )
-        self._ensure_chunks(job.id, nodes)
+        chunks = self._ensure_chunks(job.id, nodes)
         segment_by_id = {segment.segment_id: segment for segment in segments}
         source_asset_by_id = {asset.id: asset for asset in source_assets}
         expected_source_snapshot = str(raw_input.get("source_snapshot_sha256", ""))
         write_shared_cache = (
-            raw_input.get("map_evidence_protocol_version")
+            raw_input.get("schema_version") == CRAFT_PATTERN_SCHEMA_VERSION
+            and raw_input.get("prompt_version") == CRAFT_PATTERN_PROMPT_VERSION
+            and raw_input.get("evidence_validator_version") == CRAFT_EVIDENCE_VALIDATOR_VERSION
+            and raw_input.get("map_evidence_protocol_version")
             == CRAFT_MAP_EVIDENCE_PROTOCOL_VERSION
             and raw_input.get("reduction_evidence_protocol_version")
             == CRAFT_REDUCTION_EVIDENCE_PROTOCOL_VERSION
@@ -1540,13 +1602,7 @@ class CraftPatternService:
             source_asset_by_id,
         )
         completed = 0
-        self.jobs.update_progress(
-            job.id,
-            current=0,
-            total=len(nodes),
-            step="校验写作模式预检计划",
-        )
-        for node, chunk in zip(nodes, self.jobs.list_chunks(job.id), strict=True):
+        for node, chunk in zip(nodes, chunks, strict=True):
             context.checkpoint()
             artifact = self.jobs.find_artifact(job.id, node.artifact_key)
             if artifact is not None:
@@ -1561,12 +1617,11 @@ class CraftPatternService:
                         chunk = self.jobs.transition_chunk(chunk.id, ChunkState.RUNNING)
                     self.jobs.transition_chunk(chunk.id, ChunkState.SUCCEEDED)
                 completed += 1
-                self.jobs.update_progress(
-                    job.id,
-                    current=completed,
-                    total=len(nodes),
-                    step=self._step_label(node, cached=True),
-                )
+                if completed > job.progress_current:
+                    self.jobs.update_progress(
+                        job.id, current=completed, total=len(nodes),
+                        step=self._step_label(node, cached=True),
+                    )
                 continue
             if chunk.state == ChunkState.SUCCEEDED:
                 raise JobExecutionError(
@@ -1582,6 +1637,7 @@ class CraftPatternService:
                 )
             if cached is not None:
                 try:
+                    self._check_saved_map_identity(node, cached)
                     self._validate_safe_payload(
                         node,
                         cached.payload,
@@ -1611,9 +1667,13 @@ class CraftPatternService:
                     payload=cached.payload,
                     content_type="application/json",
                     metadata={"cache_key": node.cache_key, "cache_hit": True},
-                    provider=job.provider,
-                    provider_profile_id=job.provider_profile_id,
-                    model=job.model,
+                    provider=cached.provider,
+                    provider_profile_id=(
+                        job.provider_profile_id if node.level != "chunk"
+                        else str(cached.metadata["profile_id"])
+                        if cached.metadata.get("profile_id") else None
+                    ),
+                    model=cached.model,
                 )
             else:
                 # Persist the node being attempted before the provider call so a
@@ -1625,21 +1685,33 @@ class CraftPatternService:
                     total=len(nodes),
                     step=self._step_label(node, cached=False),
                 )
-                self._execute_uncached_node(
-                    job,
-                    chunk,
-                    node,
-                    nodes,
-                    author_focus,
-                    segment_by_id,
-                    source_asset_by_id,
-                    gateway,
-                    operation=operation,
-                    selected_segment_ids=selected_segment_ids_for_runtime,
-                    selected_asset_version_ids=selected_asset_ids_for_runtime,
-                    expected_source_snapshot=expected_source_snapshot,
-                    write_shared_cache=write_shared_cache,
-                )
+                for attempt_index in range(len(self.retry_delays) + 1):
+                    context.checkpoint()
+                    gateway = self._verify_profile_snapshot(profile, job)
+                    try:
+                        self._execute_uncached_node(
+                            job,
+                            chunk,
+                            node,
+                            nodes,
+                            author_focus,
+                            segment_by_id,
+                            source_asset_by_id,
+                            gateway,
+                            operation=operation,
+                            selected_segment_ids=selected_segment_ids_for_runtime,
+                            selected_asset_version_ids=selected_asset_ids_for_runtime,
+                            expected_source_snapshot=expected_source_snapshot,
+                            write_shared_cache=write_shared_cache,
+                        )
+                        break
+                    except JobExecutionError as error:
+                        if (
+                            operation != CraftPatternOperation.ANALYSIS
+                            or not _retryable_node_error(error)
+                        ):
+                            raise
+                        self._retry_or_requeue(context, error, completed, len(nodes), attempt_index)
             self.jobs.transition_chunk(chunk.id, ChunkState.SUCCEEDED)
             completed += 1
             self.jobs.update_progress(
@@ -1664,6 +1736,36 @@ class CraftPatternService:
             profile,
         )
 
+    def _retry_or_requeue(
+        self,
+        context: JobExecutionContext,
+        error: JobExecutionError,
+        completed: int,
+        total: int,
+        attempt_index: int,
+    ) -> None:
+        context.checkpoint()
+        if attempt_index < len(self.retry_delays):
+            reason = "返回不合格" if error.code.startswith("invalid_response") else "请求暂时受阻"
+            step = (
+                f"第 {completed + 1} 块{reason}，正在自动重试"
+                f"（{attempt_index + 2}/{len(self.retry_delays) + 1}）"
+            )
+            self.jobs.update_progress(
+                context.job_id, current=completed, total=total, step=step, event_type="auto_retry",
+            )
+            self.wait(self.retry_delays[attempt_index])
+            return
+        if self.jobs.requeue_craft_analysis(
+            context.job_id, context.owner, error_code=error.code, backoffs=self.resume_delays,
+        ):
+            raise JobRequeued from error
+        context.checkpoint()
+        raise JobExecutionError(
+            error.code,
+            f"{error.safe_message}。已完成 {completed}/{total} 块，结果已保存，继续只补剩余块。",
+        ) from error
+
     def _plan_analysis(
         self,
         project_id: str,
@@ -1673,6 +1775,8 @@ class CraftPatternService:
         segments = self._analysis_segments(project_id, request.selected_segment_ids)
         work_id = segments[0].work_id
         work_title = segments[0].work_title
+        saved_maps = self.assets.saved_map_keys(work_id)
+        map_results: dict[str, bool] = {}
         nodes: list[_PlanNode] = []
         stage_keys: list[str] = []
         for segment in segments:
@@ -1699,55 +1803,63 @@ class CraftPatternService:
             )
             stage_keys.append(stage_key)
             stage_hit = self._cache_exists(stage_key)
-            if not stage_hit:
-                for chunk in chunks:
-                    raw = segment.content[chunk.start_char : chunk.end_char]
-                    chunk_fingerprint = _sha(
-                        {
-                            "segment_fingerprint": segment_fingerprint,
-                            "chunk_start": chunk.start_char,
-                            "chunk_end": chunk.end_char,
-                            "content_sha256": _text_sha(raw),
-                        }
-                    )
-                    cache_key = self._cache_key(
+            for chunk in chunks:
+                raw = segment.content[chunk.start_char : chunk.end_char]
+                chunk_fingerprint = _sha(
+                    {
+                        "segment_fingerprint": segment_fingerprint,
+                        "chunk_start": chunk.start_char,
+                        "chunk_end": chunk.end_char,
+                        "content_sha256": _text_sha(raw),
+                    }
+                )
+                saved_key = saved_maps.get(chunk_fingerprint)
+                if saved_key is not None:
+                    map_results[saved_key] = True
+                if stage_hit:
+                    continue
+                cache_key = saved_key or self._cache_key(
+                    level="chunk",
+                    source_fingerprint=chunk_fingerprint,
+                    source_ids=[segment.segment_id, str(chunk.start_char), str(chunk.end_char)],
+                    author_focus="",
+                    profile=profile,
+                )
+                if saved_key is None and self._cache_exists(cache_key):
+                    # Even an incompatible entry appearing after preview changes
+                    # the preflight snapshot. It cannot be promised as a hit.
+                    map_results[cache_key] = False
+                nodes.append(
+                    _PlanNode(
                         level="chunk",
-                        source_fingerprint=chunk_fingerprint,
-                        source_ids=[segment.segment_id, str(chunk.start_char), str(chunk.end_char)],
-                        author_focus="",
-                        profile=profile,
-                    )
-                    nodes.append(
-                        _PlanNode(
-                            level="chunk",
-                            kind=JobKind.REFERENCE_SEGMENT_MAP,
-                            artifact_key=(
-                                f"craft-map:{segment.segment_id}:"
-                                f"{chunk.start_char}:{chunk.end_char}"
+                        kind=JobKind.REFERENCE_SEGMENT_MAP,
+                        artifact_key=(
+                            f"craft-map:{segment.segment_id}:"
+                            f"{chunk.start_char}:{chunk.end_char}"
+                        ),
+                        cache_key=cache_key,
+                        source_fingerprint_sha256=chunk_fingerprint,
+                        source_work_ids=(segment.work_id,),
+                        source_segment_ids=(segment.segment_id,),
+                        source_asset_version_ids=(),
+                        work_id=segment.work_id,
+                        segment_id=segment.segment_id,
+                        chunk_start=chunk.start_char,
+                        chunk_end=chunk.end_char,
+                        estimated_input_tokens=max(
+                            1,
+                            len(
+                                self._map_context(
+                                    segment,
+                                    chunk.start_char,
+                                    chunk.end_char,
+                                )
                             ),
-                            cache_key=cache_key,
-                            source_fingerprint_sha256=chunk_fingerprint,
-                            source_work_ids=(segment.work_id,),
-                            source_segment_ids=(segment.segment_id,),
-                            source_asset_version_ids=(),
-                            work_id=segment.work_id,
-                            segment_id=segment.segment_id,
-                            chunk_start=chunk.start_char,
-                            chunk_end=chunk.end_char,
-                            estimated_input_tokens=max(
-                                1,
-                                len(
-                                    self._map_context(
-                                        segment,
-                                        chunk.start_char,
-                                        chunk.end_char,
-                                    )
-                                ),
-                            ),
-                            estimated_output_tokens=CRAFT_MAP_ESTIMATED_OUTPUT_TOKENS,
-                            promised_cache_hit=self._cache_exists(cache_key),
-                        )
+                        ),
+                        estimated_output_tokens=CRAFT_MAP_ESTIMATED_OUTPUT_TOKENS,
+                        promised_cache_hit=saved_key is not None,
                     )
+                )
             nodes.append(
                 _PlanNode(
                     level="segment",
@@ -1839,6 +1951,7 @@ class CraftPatternService:
             fusion_material_count=0,
             source_snapshot_sha256=source_snapshot,
             author_focus=request.author_focus,
+            map_results=map_results,
         )
 
     def _plan_fusion(
@@ -1939,6 +2052,7 @@ class CraftPatternService:
         fusion_material_count: int,
         source_snapshot_sha256: str,
         author_focus: str,
+        map_results: dict[str, bool] | None = None,
     ) -> _PlannedPreflight:
         misses = [node for node in nodes if not node.promised_cache_hit]
         input_tokens = sum(node.estimated_input_tokens for node in misses)
@@ -1956,6 +2070,7 @@ class CraftPatternService:
                 CRAFT_REDUCTION_EVIDENCE_PROTOCOL_VERSION
             ),
             "source_snapshot_sha256": source_snapshot_sha256,
+            **({"map_results": map_results} if map_results is not None else {}),
             "nodes": [node.safe_json() for node in nodes],
             "cache_hit_keys": sorted(
                 node.cache_key for node in nodes if node.promised_cache_hit
@@ -1976,6 +2091,8 @@ class CraftPatternService:
             book_evolution_count=book_evolution_count,
             fusion_material_count=fusion_material_count,
             map_calls=sum(node.level == "chunk" for node in nodes),
+            saved_map_count=sum((map_results or {}).values()),
+            new_map_count=sum(node.level == "chunk" for node in misses),
             stage_calls=sum(node.level == "segment" for node in nodes),
             book_calls=sum(node.level == "book" for node in nodes),
             fusion_calls=sum(node.level == "fusion" for node in nodes),
@@ -2252,12 +2369,12 @@ class CraftPatternService:
     ) -> str:
         return _sha(
             {
-                "schema_version": CRAFT_PATTERN_SCHEMA_VERSION,
+                **_map_versions(),
                 "prompt_version": CRAFT_PATTERN_PROMPT_VERSION,
-                "evidence_validator_version": CRAFT_EVIDENCE_VALIDATOR_VERSION,
-                "map_evidence_protocol_version": CRAFT_MAP_EVIDENCE_PROTOCOL_VERSION,
                 **(
                     {
+                        "author_focus": author_focus,
+                        "profile": profile.json(),
                         "reduction_evidence_protocol_version": (
                             CRAFT_REDUCTION_EVIDENCE_PROTOCOL_VERSION
                         )
@@ -2268,10 +2385,20 @@ class CraftPatternService:
                 "level": level,
                 "source_fingerprint_sha256": source_fingerprint,
                 "source_ids": sorted(source_ids),
-                "author_focus": author_focus if level != "chunk" else "",
-                "profile": profile.json(),
             }
         )
+
+    @staticmethod
+    def _check_saved_map_identity(node: _PlanNode, entry: ReferenceAnalysisCacheEntry) -> None:
+        if node.level == "chunk" and (
+            entry.asset_level != "chunk"
+            or entry.reference_work_id != node.work_id
+            or entry.source_fingerprint_sha256 != node.source_fingerprint_sha256
+            or entry.prompt_version != CRAFT_PATTERN_PROMPT_VERSION
+            or not isinstance(entry.metadata, dict)
+            or not _map_versions().items() <= entry.metadata.items()
+        ):
+            raise InvalidCraftPatternError("invalid_saved_map")
 
     def _cache_exists(self, cache_key: str) -> bool:
         return self.repository.get_reference_analysis_cache(cache_key) is not None
@@ -2437,6 +2564,7 @@ class CraftPatternService:
                 # At this prepass no preceding miss has run yet, so raw-backed
                 # canonical checks are used for analysis. Fusion always checks
                 # exact immutable parent evidence objects.
+                self._check_saved_map_identity(node, cached)
                 self._validate_safe_payload(
                     node,
                     cached.payload,
@@ -2528,6 +2656,27 @@ class CraftPatternService:
             provider_profile_id=job.provider_profile_id,
             model=job.model,
         )
+        started = monotonic()
+
+        def finish(
+            failure: JobExecutionError | None = None, duration_ms: int | None = None,
+        ) -> None:
+            metrics = consume_ai_call_metrics(gateway)
+            if duration_ms is None:
+                duration_ms = (
+                    metrics.duration_ms if metrics else round((monotonic() - started) * 1000)
+                )
+            self.jobs.finish_attempt(
+                attempt.id,
+                AttemptState.FAILED if failure else AttemptState.SUCCEEDED,
+                input_tokens=metrics.usage.input_tokens if metrics else None,
+                output_tokens=metrics.usage.output_tokens if metrics else None,
+                duration_ms=duration_ms,
+                estimated_cost_microusd=metrics.estimated_cost_microusd if metrics else None,
+                error_code=failure.code if failure else None,
+                error_message=failure.safe_message if failure else None,
+            )
+
         try:
             material = self._generate_material(
                 job.id,
@@ -2565,51 +2714,51 @@ class CraftPatternService:
                 expected_source_snapshot=expected_source_snapshot,
             )
         except AiProviderError as error:
-            metrics = consume_ai_call_metrics(gateway)
-            self.jobs.finish_attempt(
-                attempt.id,
-                AttemptState.FAILED,
-                input_tokens=metrics.usage.input_tokens if metrics else None,
-                output_tokens=metrics.usage.output_tokens if metrics else None,
-                duration_ms=error.duration_ms or (metrics.duration_ms if metrics else None),
-                estimated_cost_microusd=(
-                    metrics.estimated_cost_microusd if metrics else None
-                ),
-                error_code=error.category.value,
-                error_message=error.safe_message,
+            failure = JobExecutionError(error.category.value, error.safe_message)
+            finish(failure, error.duration_ms)
+            raise failure from error
+        except AiNotConfiguredError as error:
+            failure = JobExecutionError(
+                "profile_not_active", "模型线路未激活；重新连接后可从已完成的断点继续",
+                interrupt_job=True,
             )
-            raise JobExecutionError(error.category.value, error.safe_message) from error
+            finish(failure)
+            raise failure from error
         except JobExecutionError as error:
-            metrics = consume_ai_call_metrics(gateway)
-            self.jobs.finish_attempt(
-                attempt.id,
-                AttemptState.FAILED,
-                input_tokens=metrics.usage.input_tokens if metrics else None,
-                output_tokens=metrics.usage.output_tokens if metrics else None,
-                duration_ms=metrics.duration_ms if metrics else None,
-                estimated_cost_microusd=(
-                    metrics.estimated_cost_microusd if metrics else None
-                ),
-                error_code=error.code,
-                error_message=error.safe_message,
-            )
+            finish(error)
             raise
-        except (InvalidCraftPatternError, ValueError, TypeError) as error:
-            metrics = consume_ai_call_metrics(gateway)
-            error_code, error_message = _safe_invalid_response(error)
-            self.jobs.finish_attempt(
-                attempt.id,
-                AttemptState.FAILED,
-                input_tokens=metrics.usage.input_tokens if metrics else None,
-                output_tokens=metrics.usage.output_tokens if metrics else None,
-                duration_ms=metrics.duration_ms if metrics else None,
-                estimated_cost_microusd=(
-                    metrics.estimated_cost_microusd if metrics else None
+        except (ValueError, TypeError) as error:
+            failure = JobExecutionError(*_safe_invalid_response(error))
+            finish(failure)
+            raise failure from error
+        # Save the validated result first. If the process stops before the job
+        # artifact is linked, the same plan can recover it without another call.
+        if write_shared_cache:
+            self.repository.put_reference_analysis_cache(
+                cache_key=node.cache_key,
+                asset_level=node.level,
+                reference_work_id=node.work_id,
+                source_fingerprint_sha256=node.source_fingerprint_sha256,
+                prompt_version=CRAFT_PATTERN_PROMPT_VERSION,
+                provider=job.provider,
+                model=job.model,
+                payload=payload,
+                metadata={
+                    **_map_versions(),
+                    "profile_id": job.provider_profile_id,
+                    "saved_map": node.level == "chunk",
+                    "reduction_evidence_protocol_version": (
+                        CRAFT_REDUCTION_EVIDENCE_PROTOCOL_VERSION
+                    ),
+                },
+                # Fusion cache is pinned to immutable asset versions and must not
+                # regain a foreign-key dependency on raw ReferenceWork rows.
+                source_work_ids=(
+                    list(node.source_work_ids)
+                    if operation == CraftPatternOperation.ANALYSIS
+                    else []
                 ),
-                error_code=error_code,
-                error_message=error_message,
             )
-            raise JobExecutionError(error_code, error_message) from error
         self.jobs.put_artifact(
             job.id,
             chunk_id=chunk.id,
@@ -2630,41 +2779,7 @@ class CraftPatternService:
             provider_profile_id=job.provider_profile_id,
             model=job.model,
         )
-        if write_shared_cache:
-            self.repository.put_reference_analysis_cache(
-                cache_key=node.cache_key,
-                asset_level=node.level,
-                reference_work_id=node.work_id,
-                source_fingerprint_sha256=node.source_fingerprint_sha256,
-                prompt_version=CRAFT_PATTERN_PROMPT_VERSION,
-                provider=job.provider,
-                model=job.model,
-                payload=payload,
-                metadata={
-                    "schema_version": CRAFT_PATTERN_SCHEMA_VERSION,
-                    "evidence_validator_version": CRAFT_EVIDENCE_VALIDATOR_VERSION,
-                    "map_evidence_protocol_version": CRAFT_MAP_EVIDENCE_PROTOCOL_VERSION,
-                    "reduction_evidence_protocol_version": (
-                        CRAFT_REDUCTION_EVIDENCE_PROTOCOL_VERSION
-                    ),
-                },
-                # Fusion cache is pinned to immutable asset versions and must not
-                # regain a foreign-key dependency on raw ReferenceWork rows.
-                source_work_ids=(
-                    list(node.source_work_ids)
-                    if operation == CraftPatternOperation.ANALYSIS
-                    else []
-                ),
-            )
-        metrics = consume_ai_call_metrics(gateway)
-        self.jobs.finish_attempt(
-            attempt.id,
-            AttemptState.SUCCEEDED,
-            input_tokens=metrics.usage.input_tokens if metrics else None,
-            output_tokens=metrics.usage.output_tokens if metrics else None,
-            duration_ms=metrics.duration_ms if metrics else None,
-            estimated_cost_microusd=(metrics.estimated_cost_microusd if metrics else None),
-        )
+        finish()
 
     def _generate_material(
         self,
@@ -2688,7 +2803,7 @@ class CraftPatternService:
             context_text = self._map_context(segment, node.chunk_start, node.chunk_end)
             draft = gateway.analyze_craft_pattern_chunk(context_text)
             if not isinstance(draft, CraftPatternMapDraft):
-                raise AiProviderError("AI 未返回可验证的写作模式处理块")
+                raise InvalidCraftPatternError("invalid_map_draft")
             return _material_from_map_draft(
                 draft,
                 segment,
@@ -2719,7 +2834,7 @@ class CraftPatternService:
                 else gateway.evolve_craft_pattern_book(context_text)
             )
             if not isinstance(reduction_draft, CraftPatternReductionDraft):
-                raise AiProviderError("AI 未返回可验证的写作模式归纳")
+                raise InvalidCraftPatternError("invalid_reduction_draft")
             material = _material_from_reduction_draft(reduction_draft, allowed)
             source_texts = [
                 segment_by_id[segment_id].content
@@ -3019,7 +3134,7 @@ class CraftPatternService:
     def _step_label(node: _PlanNode, *, cached: bool) -> str:
         suffix = "（复用缓存）" if cached else ""
         if node.level == "chunk":
-            return f"分析 5 万字技法处理块{suffix}"
+            return "复用已保存的技法处理块" if cached else "分析 5 万字技法处理块"
         if node.level == "segment":
             return f"归纳 50 万字阶段卡{suffix}"
         if node.level == "book":

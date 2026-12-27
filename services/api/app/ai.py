@@ -92,12 +92,14 @@ class AiProviderError(Exception):
         safe_message: str = "模型服务未完成本次请求",
         retryable: bool = True,
         duration_ms: int | None = None,
+        status_code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.category = category
         self.safe_message = safe_message
         self.retryable = retryable
         self.duration_ms = duration_ms
+        self.status_code = status_code
 
 
 class AiGateway(Protocol):
@@ -1264,6 +1266,7 @@ def _ai_provider_error(message: str, error: ProviderCallError) -> AiProviderErro
         safe_message=error.safe_message,
         retryable=error.retryable,
         duration_ms=error.duration_ms,
+        status_code=error.status_code,
     )
 
 

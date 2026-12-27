@@ -196,6 +196,8 @@ function preflight(
     book_evolution_count: analysis ? 1 : 0,
     fusion_material_count: analysis ? 0 : 1,
     map_calls: analysis ? 4 : 0,
+    saved_map_count: analysis ? 2 : 0,
+    new_map_count: analysis ? 2 : 0,
     stage_calls: analysis ? 1 : 0,
     book_calls: analysis ? 1 : 0,
     fusion_calls: analysis ? 0 : 1,
@@ -274,6 +276,35 @@ afterEach(() => {
 
 describe('CraftPatternWorkbench', () => {
   beforeEach(mockConnected)
+
+  it.each([
+    ['running', '第 20 块返回不合格，正在自动重试（2/3）'],
+    ['queued', '已完成 19/121 块，正在自动继续（1/5）'],
+  ] as const)('keeps progress and cancellation available while %s', async (state, current_step) => {
+    const job = {
+      ...completedJob('analysis'), state, current_step,
+      progress_current: 19, progress_total: 121, completed_at: null,
+    }
+    vi.mocked(api.listJobs).mockResolvedValue([job])
+    vi.spyOn(api, 'getJob').mockResolvedValue({
+      ...job, chunks: [], attempts: [], artifacts: [], events: [],
+    })
+    render(<CraftPatternWorkbench workspace={workspace([workA])} onWorkspaceChanged={vi.fn()} />)
+    expect(await screen.findByText(current_step)).toBeVisible()
+    expect(screen.getByRole('progressbar', { name: '拆书任务进度' })).toHaveValue(19)
+    expect(screen.getByRole('button', { name: '停止后续调用' })).toBeEnabled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText('任务失败')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '重试当前阶段' })).not.toBeInTheDocument()
+  })
+
+  it('shows saved progress and manual recovery after automatic attempts are exhausted', async () => {
+    const message = '已完成 2/121 块，结果已保存，继续只补剩余块。'
+    vi.mocked(api.listJobs).mockResolvedValue([failedJob('invalid_response', message)])
+    render(<CraftPatternWorkbench workspace={workspace([workA])} onWorkspaceChanged={vi.fn()} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent(message)
+    expect(screen.getByRole('button', { name: '重试当前阶段' })).toBeEnabled()
+  })
 
   it('opens settings for both analysis and fusion without resetting the research focus', async () => {
     mockDisconnected()
@@ -595,6 +626,9 @@ describe('CraftPatternWorkbench', () => {
     expect(await screen.findByLabelText('拆书调用预检')).toHaveTextContent('长篇甲')
     expect(screen.getByLabelText('拆书调用预检')).toHaveTextContent('缓存命中2')
     expect(screen.getByLabelText('拆书调用预检')).toHaveTextContent('预计计费调用4')
+    expect(screen.getByLabelText('拆书调用预检')).toHaveTextContent('已保存可直接复用 2 块')
+    expect(screen.getByLabelText('拆书调用预检')).toHaveTextContent('本次需新拆 2 块')
+    expect(screen.getByLabelText('拆书调用预检')).toHaveTextContent('重试可能额外计费')
     expect(screen.getByLabelText('拆书调用预检')).toHaveTextContent('50 万')
 
     await user.type(screen.getByRole('spinbutton', { name: /预估费用上限/ }), '0.025')
@@ -615,6 +649,8 @@ describe('CraftPatternWorkbench', () => {
     vi.spyOn(api, 'previewCraftPatternAnalysis').mockResolvedValue(preflight('analysis', {
       planned_calls: 6,
       cache_hit_calls: 6,
+      saved_map_count: 4,
+      new_map_count: 0,
       uncached_calls: 0,
       estimated_cost_microusd: 0,
     }))
@@ -626,6 +662,8 @@ describe('CraftPatternWorkbench', () => {
     await user.click(screen.getByRole('button', { name: '预检“拆一本书”' }))
 
     expect(await screen.findByText('本次全部复用本地缓存，确认按这份预检生成素材。')).toBeVisible()
+    expect(screen.getByLabelText('拆书调用预检')).toHaveTextContent('已保存可直接复用 4 块')
+    expect(screen.getByLabelText('拆书调用预检')).toHaveTextContent('本次需新拆 0 块')
     expect(screen.queryByRole('spinbutton', { name: /预估费用上限/ })).not.toBeInTheDocument()
     await user.click(screen.getByRole('checkbox', { name: /本次全部复用本地缓存/ }))
     await user.click(screen.getByRole('button', { name: '确认预检并开始拆书' }))

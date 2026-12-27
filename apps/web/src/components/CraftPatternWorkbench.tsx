@@ -185,11 +185,11 @@ export function CraftPatternWorkbench({
         setActiveJob(job)
         if (retryableStates.has(job.state)) {
           setNotice(null)
-          setError(job.error_message ?? '拆书任务已中断，可从已完成的缓存继续。')
+          setError(job.error_message ?? '拆书任务已中断，可从已保存的结果继续。')
           return
         }
         if (job.state === 'cancelled') {
-          setNotice('已停止后续调用；已完成的缓存和素材会保留。')
+          setNotice('已停止后续调用，已完成的分块和素材会保留。')
           return
         }
         timer = window.setTimeout(poll, 700)
@@ -426,7 +426,7 @@ export function CraftPatternWorkbench({
     if (!activeJob || !jobRunning) return
     try {
       setActiveJob(await api.cancelJob(activeJob.id))
-      setNotice('已停止后续调用；已完成的缓存和素材会保留。')
+      setNotice('已停止后续调用，已完成的分块和素材会保留。')
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '无法停止拆书任务')
     }
@@ -686,9 +686,15 @@ export function CraftPatternWorkbench({
                   ? `${preflight.selected_works.map((work) => `《${work.title}》`).join('、')} · ${preflight.selected_segments.length} 个阶段`
                   : `${preflight.selected_assets.map((asset) => `《${asset.title}》版本 ${asset.version}`).join('、')} · ${preflight.selected_works.length} 本来源作品`}
               </p>
+              {preflight.operation === 'analysis' ? (
+                <p className="craft-preflight-selection">
+                  <b>已保存可直接复用 {preflight.saved_map_count} 块</b>
+                  本次需新拆 {preflight.new_map_count} 块
+                </p>
+              ) : null}
               <dl className="craft-call-ledger">
                 <div><dt>选中字数</dt><dd>{formatWan(preflight.selected_character_count)}</dd></div>
-                <div><dt>原文分块分析</dt><dd>{preflight.map_calls}</dd></div>
+                <div><dt>分块处理步骤</dt><dd>{preflight.map_calls}</dd></div>
                 <div><dt>阶段卡</dt><dd>{preflight.stage_calls}</dd></div>
                 <div><dt>单书演变</dt><dd>{preflight.book_calls}</dd></div>
                 <div><dt>多书融合</dt><dd>{preflight.fusion_calls}</dd></div>
@@ -706,6 +712,9 @@ export function CraftPatternWorkbench({
                   <div><dt>规则版本</dt><dd>{preflight.prompt_version}</dd></div>
                 </dl>
               </details>
+              {hasExternalCalls && preflight.operation === 'analysis' ? (
+                <p>估算按未命中项各调用一次计算。遇到不合格结果或临时错误，每块每轮最多尝试 3 次，整个任务最多自动继续 5 次。重试可能额外计费。</p>
+              ) : null}
               {hasExternalCalls && !hasUnknownCost ? (
                 <label className="craft-budget-field">
                   允许启动的预估费用上限（美元）
@@ -752,7 +761,7 @@ export function CraftPatternWorkbench({
             <section className="craft-job-status" role="status" aria-live="polite">
               <header><strong>{jobLabel(activeJob)}</strong><span>{activeJob.progress_current} / {activeJob.progress_total}</span></header>
               {jobRunning ? <progress value={activeJob.progress_current} max={Math.max(1, activeJob.progress_total)} aria-label="拆书任务进度" /> : null}
-              <p>已完成 {activeJob.progress_current} 个任务块；已结束 {activeJob.completed_calls} 次模型调用（含失败重试）。已完成结果会保留，重试不会重复处理。</p>
+              <p>已完成 {activeJob.progress_current} 个任务块，已结束 {activeJob.completed_calls} 次模型调用（含重试）。{activeJob.progress_current > 0 ? '结果已保存，继续只补剩余块，不会重复处理。' : null}</p>
               {recoveryAction === 'reconnect_model' ? (
                 <p>模型配置未变，只是线路当前未激活。重新连接后可从当前断点继续。</p>
               ) : null}

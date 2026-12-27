@@ -46,6 +46,7 @@ class ProviderCallError(RuntimeError):
         retryable: bool,
         duration_ms: int | None = None,
         usage: ProviderUsage | None = None,
+        status_code: int | None = None,
     ) -> None:
         super().__init__(safe_message)
         self.category = category
@@ -53,6 +54,7 @@ class ProviderCallError(RuntimeError):
         self.retryable = retryable
         self.duration_ms = duration_ms
         self.usage = usage
+        self.status_code = status_code
 
 
 class ProviderAdapter(Protocol):

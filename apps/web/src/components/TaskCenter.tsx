@@ -58,7 +58,7 @@ const stateLabels: Record<JobState, string> = {
 }
 
 function jobStateLabel(job: Pick<Job, 'state' | 'error_code'>): string {
-  if (job.error_code === 'profile_not_active') return '等待模型连接'
+  if (retryableStates.has(job.state) && job.error_code === 'profile_not_active') return '等待模型连接'
   return stateLabels[job.state] ?? '未知状态'
 }
 
@@ -303,7 +303,8 @@ export function TaskCenter({
               <article key={job.id} data-state={job.state} data-selected={selected?.id === job.id}>
                 <button type="button" className="task-main" onClick={() => { void inspectJob(job) }}>
                   <span>{jobLabel(job)}</span>
-                  {job.error_message || activeStates.has(job.state) ? <strong>{job.error_message || jobProgress(job)}</strong> : null}
+                  {activeStates.has(job.state) ? <strong>{jobProgress(job)}</strong>
+                    : job.error_message ? <strong>{job.error_message}</strong> : null}
                   <small>{jobStateLabel(job)} · {job.progress_current}/{job.progress_total || '—'}</small>
                   {activeStates.has(job.state) ? <progress value={job.progress_current} max={Math.max(job.progress_total, 1)} /> : null}
                 </button>

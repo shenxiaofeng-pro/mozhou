@@ -2245,6 +2245,8 @@ export interface CraftPatternPreflight {
   book_evolution_count: number
   fusion_material_count: number
   map_calls: number
+  saved_map_count: number
+  new_map_count: number
   stage_calls: number
   book_calls: number
   fusion_calls: number

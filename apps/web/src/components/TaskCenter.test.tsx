@@ -62,6 +62,27 @@ afterEach(() => {
 })
 
 describe('TaskCenter craft pattern jobs', () => {
+  it.each([
+    ['running', '第 20 块返回不合格，正在自动重试（2/3）'],
+    ['queued', '已完成 19/121 块，正在自动继续（1/5）'],
+  ] as const)('shows the active craft step while %s without a failure action', async (state, current_step) => {
+    vi.spyOn(api, 'listJobs').mockResolvedValue([{
+      ...craftJob('craft_pattern_analysis_v2'), state, current_step,
+      progress_current: 19, progress_total: 121, completed_at: null,
+    }])
+    render(
+      <TaskCenter
+        projectId="project-1" chapters={[]} open onClose={vi.fn()}
+        onChapterChanged={vi.fn()} onWorkspaceChanged={vi.fn()} onOpenReferenceLibrary={vi.fn()}
+      />,
+    )
+    expect(await screen.findByText(current_step)).toBeVisible()
+    expect(screen.getByRole('progressbar')).toHaveValue(19)
+    expect(screen.getByRole('button', { name: '停止' })).toBeEnabled()
+    expect(screen.queryByText(/失败/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '重试当前阶段' })).not.toBeInTheDocument()
+  })
+
   it('labels the approval-driven Canon reconciliation workflow', async () => {
     const job: Job = {
       ...craftJob('craft_pattern_analysis_v2'),

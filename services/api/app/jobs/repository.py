@@ -388,6 +388,12 @@ class JobRepository:
                 now=now,
             )
         if job.state in {JobState.FAILED, JobState.INTERRUPTED}:
+            if (
+                job.workflow in _CRAFT_PATTERN_WORKFLOWS
+                and job.error_code in _CRAFT_PATTERN_FRESH_PREFLIGHT_ERRORS
+            ):
+                # Cancelling a historical record must not clear its preflight guard.
+                return job
             return self.transition_job(job_id, JobState.CANCELLED, event_type="cancelled", now=now)
         return job
 
@@ -463,6 +469,64 @@ class JobRepository:
             (_now().isoformat(), reconciliation_id),
         )
 
+    def requeue_craft_analysis(
+        self,
+        job_id: str,
+        owner: str,
+        *,
+        error_code: str,
+        backoffs: tuple[float, ...],
+        now: datetime | None = None,
+    ) -> bool:
+        """Count and schedule in one transaction, without publishing a terminal state."""
+        current = _now(now)
+        timestamp = current.isoformat()
+        with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT progress_current, progress_total FROM jobs
+                WHERE id = ? AND workflow = 'craft_pattern_analysis_v2'
+                  AND state = 'running' AND lease_owner = ? AND error_code IS NULL
+                """,
+                (job_id, owner),
+            ).fetchone()
+            if row is None:
+                return False
+            used = int(connection.execute(
+                "SELECT COUNT(*) FROM job_events WHERE job_id = ? AND event_type = 'auto_resume'",
+                (job_id,),
+            ).fetchone()[0])
+            if used >= len(backoffs):
+                return False
+            resume_at = current + timedelta(seconds=backoffs[used])
+            step = (
+                f"已完成 {row['progress_current']}/{row['progress_total']} 块，"
+                f"正在自动继续（{used + 1}/{len(backoffs)}）"
+            )
+            connection.execute(
+                """
+                UPDATE jobs SET state = 'queued', current_step = ?, updated_at = ?,
+                    lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL
+                WHERE id = ?
+                """,
+                (step, timestamp, job_id),
+            )
+            connection.execute(
+                """
+                UPDATE job_chunks SET state = 'queued', updated_at = ?
+                WHERE job_id = ? AND state = 'running'
+                """,
+                (timestamp, job_id),
+            )
+            self._append_event(
+                connection, job_id, "auto_resume", JobState.RUNNING, JobState.QUEUED,
+                {"step": step, "resume_at": resume_at.isoformat(), "error_code": error_code,
+                 "resume_count": used + 1},
+                timestamp,
+            )
+        return True
+
     def lease_next(
         self,
         owner: str,
@@ -484,9 +548,17 @@ class JobRepository:
                 f"""
                 SELECT * FROM jobs
                 WHERE state = ? AND kind IN ({placeholders})
+                  AND (workflow != 'craft_pattern_analysis_v2' OR (
+                    error_code IS NULL AND COALESCE((
+                        SELECT CASE WHEN event_type = 'auto_resume'
+                                    THEN json_extract(detail_json, '$.resume_at') END
+                        FROM job_events WHERE job_id = jobs.id
+                        ORDER BY sequence DESC LIMIT 1
+                    ), '') <= ?
+                  ))
                 ORDER BY created_at, id LIMIT 1
                 """,
-                [JobState.QUEUED.value, *values],
+                [JobState.QUEUED.value, *values, timestamp],
             ).fetchone()
             if row is None:
                 return None
@@ -638,6 +710,8 @@ class JobRepository:
                         ).fetchone()
                     )
                 )
+                if row["workflow"] in _CRAFT_PATTERN_WORKFLOWS and current == JobState.PAUSE_REQUESTED:
+                    needs_confirmation = True
                 if requeue and not needs_confirmation:
                     connection.execute(
                         """
@@ -681,6 +755,7 @@ class JobRepository:
         current: int,
         total: int,
         step: str,
+        event_type: str | None = None,
         now: datetime | None = None,
     ) -> Job:
         if current < 0 or total < 0 or (total and current > total):
@@ -694,6 +769,11 @@ class JobRepository:
                 """,
                 (current, total, step, timestamp, job_id),
             )
+            if result.rowcount == 1 and event_type is not None:
+                self._append_event(
+                    connection, job_id, event_type, JobState.RUNNING, JobState.RUNNING,
+                    {"step": step, "current": current, "total": total}, timestamp,
+                )
         if result.rowcount != 1:
             raise JobNotFoundError(job_id)
         return self.get_job(job_id)
