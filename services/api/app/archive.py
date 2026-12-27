@@ -4788,6 +4788,7 @@ class ProjectArchiveService:
                         "chapter_production_draft",
                         "chapter_production_rewrite",
                         "chapter_production_review",
+                        "canon_reading_v1",
                     }
                     and row["state"] != "succeeded"
                 ):

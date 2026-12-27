@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from test_director import DirectorGateway
+from test_provider_adapters import openai_client
 
-from app.ai import AiGatewayManager
+from app.ai import REVIEW_INSTRUCTIONS, AiGatewayManager, OpenAiGateway
 from app.archive import ProjectArchiveService, canonical_json
 from app.chapter_production.demo import DeterministicDemoChapterAdapter
 from app.chapter_production.models import (
+    PREWRITE_FIELDS,
     AdoptCandidateRequest,
     AdoptionMode,
     AuthorBoundOutlineFill,
@@ -42,21 +47,26 @@ from app.chapter_production.repository import (
     canonical_sha256,
     text_sha256,
 )
-from app.chapter_production.service import ChapterProductionService
+from app.chapter_production.service import ChapterProductionRequestError, ChapterProductionService
 from app.context import ContextRepository, CreativeContextPurpose, CreativeContextService
 from app.database import Database
+from app.director.repository import DirectorRepository
 from app.jobs import JobKind, JobRepository, JobRuntime, JobState
 from app.main import create_app
 from app.models import (
     ChapterStatus,
+    CreateChapterRequest,
     CreateProjectRequest,
+    DirectorStartupCandidate,
     Genre,
+    ReviewDimension,
     TransitionChapterRequest,
     UpdateChapterBriefRequest,
     UpdateChapterRequest,
 )
-from app.providers import ModelProfileRepository
+from app.providers import CreateModelProfileRequest, ModelProfileRepository, ProviderKind
 from app.repository import ProjectRepository
+from app.review.rules import EXTERNAL_REVIEW_DIMENSIONS, LOCAL_REVIEW_DIMENSIONS
 
 
 class RecordingAdapter(DeterministicDemoChapterAdapter):
@@ -524,6 +534,193 @@ def test_approved_chapter_cannot_be_overwritten_by_a_candidate(tmp_path: Path) -
     assert projects.get_workspace(project_id).chapters[0].content == chapter.content
 
 
+def test_adopted_expansion_drafts_directly_from_formal_outline(tmp_path: Path) -> None:
+    db, projects, productions, service, runtime, adapter, pid, cid = _system(tmp_path / "book.db")
+    director = DirectorRepository(db)
+    gateway = DirectorGateway()
+    project = projects.get_workspace(pid).project
+    startup = gateway.propose_director_startup(json.dumps({
+        "project_anchor": project.model_dump(mode="json"), "candidate_count": 3,
+    }))
+    director.select_startup_candidate(
+        pid, "旧厂", DirectorStartupCandidate(
+            **startup.candidates[0].model_dump(), id="candidate", ordinal=1,
+        ), None,
+    )
+    plan = gateway.expand_book_blueprint('{"chapter_count":4}')
+    director.apply_expansion(pid, plan, 0)
+    chapter = projects.get_chapter(cid)
+    assert chapter.chapter_number == 1
+    assert all(getattr(chapter, f) == getattr(plan.chapters[0], f) for f in PREWRITE_FIELDS)
+    production = productions.create_production(
+        project_id=pid, chapter_id=cid, expected_chapter_revision=chapter.revision,
+        expected_chapter_content_sha256=text_sha256(chapter.content),
+    )
+    assert production.state.value == "outline_ready"
+    outline, = productions.get_snapshot(production.id).outlines
+    version = outline.current_version
+    assert outline.label == "沿用本章正式章纲"
+    assert version.operation.value == "author_edit"
+    assert version.trace is version.source_job_id is version.parent_version_id is None
+    assert version.content.title == chapter.title
+    assert all(getattr(version.content, f) == getattr(chapter, f) for f in PREWRITE_FIELDS)
+    assert [e.event_type for e in productions.list_events(production.id)] == [
+        "production_created", "outline_carried_forward",
+    ]
+    request = GenerateDraftRequest(
+        outline_candidate_id=outline.id, expected_outline_revision=version.revision,
+        expected_outline_content_sha256=version.content_sha256,
+    )
+    preview = service.preview_draft(production.id, request)
+    assert adapter.outline_calls == adapter.draft_calls == 0
+    job = service.submit_draft(production.id, SubmitDraftJobRequest(
+        **request.model_dump(), context_packet_id=preview.context_packet_id,
+        context_packet_sha256=preview.context_packet_sha256,
+    ))
+    assert runtime.run_once()
+    candidate = service.get_candidate_result(production.id, job.id, job.workflow)
+    assert candidate.source_outline_version_id == version.id
+    assert all(getattr(chapter, f) in candidate.current_version.content for f in PREWRITE_FIELDS)
+    assert adapter.draft_calls == 1 and adapter.outline_calls == 0
+    assert projects.get_chapter(cid) == chapter
+
+    preview = service.preview_outline(production.id, GenerateOutlineRequest())
+    assert adapter.outline_calls == 0
+    job = service.submit_outline(production.id, SubmitOutlineJobRequest(
+        context_packet_id=preview.context_packet_id, context_packet_sha256=preview.context_packet_sha256,
+    ))
+    assert runtime.run_once()
+    replacement = service.get_outline_result(production.id, job.id)
+    assert replacement.current_version.content != version.content
+    assert productions.get_snapshot(production.id).outlines == [outline, replacement]
+    assert adapter.outline_calls == 1
+    assert projects.get_chapter(cid) == chapter
+
+
+def test_legacy_created_round_is_seeded_once_on_write_only(tmp_path: Path) -> None:
+    db, projects, productions, _, _, adapter, pid, cid = _system(tmp_path / "legacy.db")
+    chapter = projects.update_chapter_brief(cid, UpdateChapterBriefRequest(
+        **_complete_outline().model_dump(exclude={"scene_beats"}), expected_revision=0,
+    ))
+    with db.connect() as connection:
+        connection.execute(
+            """INSERT INTO chapter_productions VALUES
+               ('legacy', ?, ?, ?, ?, 'created', 0, NULL, ?, ?)""",
+            (pid, cid, chapter.revision, text_sha256(chapter.content),
+             chapter.updated_at, chapter.updated_at),
+        )
+    assert productions.get_current_production(pid, cid).state.value == "created"
+    assert productions.get_snapshot("legacy").outlines == []
+    assert productions.list_events("legacy") == []
+    for _ in range(2):
+        production = productions.create_production(
+            project_id=pid, chapter_id=cid, expected_chapter_revision=chapter.revision,
+            expected_chapter_content_sha256=text_sha256(chapter.content),
+        )
+        assert production.id == "legacy" and production.revision == 1
+        assert production.state.value == "outline_ready"
+        assert len(productions.get_snapshot("legacy").outlines) == 1
+        assert len(productions.list_events("legacy")) == 1
+    assert projects.get_chapter(cid) == chapter
+    assert adapter.outline_calls == 0
+
+
+@pytest.mark.parametrize("edit", ["body", "brief", "cleared", "initially_empty"])
+def test_restart_chooses_current_formal_outline_only_if_changed_or_no_candidate(
+    tmp_path: Path, edit: str,
+) -> None:
+    _, projects, productions, _, _, adapter, pid, cid = _system(tmp_path / "restart.db")
+    brief = _complete_outline().model_dump(exclude={"scene_beats"})
+    chapter = projects.get_chapter(cid)
+    if edit != "initially_empty":
+        chapter = projects.update_chapter_brief(cid, UpdateChapterBriefRequest(
+            **brief, expected_revision=chapter.revision,
+        ))
+    old = productions.create_production(
+        project_id=pid, chapter_id=cid, expected_chapter_revision=chapter.revision,
+        expected_chapter_content_sha256=text_sha256(chapter.content),
+    )
+    if edit == "initially_empty":
+        assert old.state.value == "created" and old.current_outline_candidate_id is None
+    else:
+        prior = productions.add_outline_candidate(
+            production_id=old.id, label="重拟候选", trace=_trace(CreativeContextPurpose.BRIEF),
+            outline=_complete_outline().model_copy(update={"opening_hook": "上一轮另拟的开头"}),
+        )
+    before = productions.get_snapshot(old.id)
+    if edit == "body":
+        chapter = projects.update_chapter(cid, UpdateChapterRequest(
+            content="只改正文", expected_revision=chapter.revision,
+        ))
+    else:
+        brief["opening_hook"] = "  " if edit == "cleared" else "作者重新确定的开头"
+        chapter = projects.update_chapter_brief(cid, UpdateChapterBriefRequest(
+            **brief, expected_revision=chapter.revision,
+        ))
+    restarted = productions.restart_production(
+        production_id=old.id, expected_production_revision=before.production.revision,
+        expected_chapter_revision=chapter.revision,
+        expected_chapter_content_sha256=text_sha256(chapter.content),
+    )
+    outlines = productions.get_snapshot(restarted.id).outlines
+    if edit == "cleared":
+        assert restarted.state.value == "created" and not outlines
+    else:
+        outline, = outlines
+        if edit == "body":
+            assert outline.current_version.parent_version_id == prior.current_version.id
+            assert outline.current_version.content == prior.current_version.content
+        else:
+            assert outline.current_version.parent_version_id is None
+            assert outline.current_version.content.opening_hook == chapter.opening_hook
+    assert projects.get_chapter(cid) == chapter
+    assert productions.get_snapshot(old.id) == before
+    assert adapter.outline_calls == 0
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_legacy_restart_can_compare_the_frozen_brief_packet(tmp_path: Path, changed: bool) -> None:
+    db, projects, productions, service, runtime, adapter, pid, cid = _system(tmp_path / "old.db")
+    chapter = projects.get_chapter(cid)
+    old = productions.create_production(
+        project_id=pid, chapter_id=cid, expected_chapter_revision=chapter.revision,
+        expected_chapter_content_sha256=text_sha256(chapter.content),
+    )
+    with db.connect() as connection:
+        connection.execute(
+            """UPDATE chapter_production_events
+               SET detail_json = json_remove(detail_json, '$.formal_outline_sha256')
+               WHERE production_id = ?""", (old.id,),
+        )
+    preview = service.preview_outline(old.id, GenerateOutlineRequest())
+    job = service.submit_outline(old.id, SubmitOutlineJobRequest(
+        context_packet_id=preview.context_packet_id, context_packet_sha256=preview.context_packet_sha256,
+    ))
+    assert runtime.run_once()
+    prior = service.get_outline_result(old.id, job.id)
+    if changed:
+        chapter = projects.update_chapter_brief(cid, UpdateChapterBriefRequest(
+            **_complete_outline().model_dump(exclude={"scene_beats"}), expected_revision=chapter.revision,
+        ))
+    else:
+        chapter = projects.update_chapter(cid, UpdateChapterRequest(
+            content="只改正文", expected_revision=chapter.revision,
+        ))
+    restarted = productions.restart_production(
+        production_id=old.id, expected_production_revision=productions.get_production(old.id).revision,
+        expected_chapter_revision=chapter.revision,
+        expected_chapter_content_sha256=text_sha256(chapter.content),
+    )
+    current, = productions.get_snapshot(restarted.id).outlines
+    if changed:
+        assert current.current_version.content.opening_hook == chapter.opening_hook
+        assert current.current_version.parent_version_id is None
+    else:
+        assert current.current_version.content == prior.current_version.content
+        assert current.current_version.parent_version_id == prior.current_version.id
+    assert adapter.outline_calls == 1
+
+
 def test_demo_model_flow_only_materializes_candidates_until_author_adopts(tmp_path: Path) -> None:
     (
         _database,
@@ -595,7 +792,14 @@ def test_demo_model_flow_only_materializes_candidates_until_author_adopts(tmp_pa
     assert runtime.run_once() is True
     review = service.get_review_result(production.id, candidate.id, review_job.id)
     assert len(review.findings) == 7
-    assert adapter.review_calls == 7
+    rhythm = [item.summary for item in review.findings if item.dimension == ReviewDimension.SERIAL_RHYTHM]
+    assert len(rhythm) == 2
+    assert any("缺少读者承诺、情绪回报" in summary for summary in rhythm)
+    assert any("章尾拉力" in summary for summary in rhythm)
+    assert {item.dimension for item in review.findings} == EXTERNAL_REVIEW_DIMENSIONS | {
+        ReviewDimension.SERIAL_RHYTHM
+    }
+    assert adapter.review_calls == 5
     assert adapter.contexts
     assert all('"creative_context"' in item for item in adapter.contexts)
     assert all(
@@ -1286,3 +1490,174 @@ def test_api_author_bound_outline_fill_validates_and_reports_existing_field_conf
         assert adopted.json()["adoption_detail"]["bound_outline"]["author_filled_fields"] == ["ending_cliffhanger"]
         assert projects.get_chapter(chapter_id).reader_promise == chapter.reader_promise
         assert projects.get_chapter(chapter_id).ending_cliffhanger == "作者精简的悬念"
+
+
+def test_candidate_review_groups_only_the_target_pair(tmp_path: Path) -> None:
+    _, projects, productions, service, runtime, _, pid, cid = _system(tmp_path / "pair.db")
+    brief = _complete_outline().model_dump(exclude={"scene_beats", "title"})
+    projects.update_chapter_brief(cid, UpdateChapterBriefRequest(
+        **brief, title="旧厂", expected_revision=0,
+    ))
+    for number in range(2, 5):
+        projects.create_chapter(pid, CreateChapterRequest(
+            **brief, title=f"追单{number}", expected_last_chapter_number=number - 1,
+        ))
+    production, _, candidate, _ = _create_ready_candidate(projects, productions, pid, cid)
+    request = ReviewCandidateRequest(
+        expected_candidate_revision=candidate.current_version.revision,
+        expected_candidate_content_sha256=candidate.current_version.content_sha256,
+    )
+    preview = service.preview_review(production.id, candidate.id, request)
+    job = service.submit_review(production.id, candidate.id, SubmitReviewJobRequest(
+        **request.model_dump(), context_packet_id=preview.context_packet_id,
+        context_packet_sha256=preview.context_packet_sha256,
+    ))
+    assert runtime.run_once()
+    review = service.get_review_result(production.id, candidate.id, job.id)
+    local, = [item for item in review.findings if item.dimension in LOCAL_REVIEW_DIMENSIONS]
+    assert all(text in local.summary for text in (
+        "第 1 章", "旧厂", "第 2 章", "追单2", "读者承诺", "开篇钩子", "情绪回报", "章尾悬念",
+    ))
+    assert "追单3" not in local.summary and local.summary.count("。") >= 2
+    assert local.suggestion
+
+
+def test_unpriced_loopback_profile_needs_cost_confirmation(tmp_path: Path) -> None:
+    _, projects, productions, service, _, _, pid, cid = _system(tmp_path / "pricing.db")
+    production, _, candidate, _ = _create_ready_candidate(projects, productions, pid, cid)
+    profile = service.profiles.create_profile(CreateModelProfileRequest(
+        name="未定价线路", provider=ProviderKind.OPENAI_COMPATIBLE,
+        base_url="http://127.0.0.1:11434/v1", model="fixture",
+    ))
+    service.adapter = None
+    service.manager.activate_profile(profile, "fixture", key_source="session")
+    request = ReviewCandidateRequest(
+        expected_candidate_revision=candidate.current_version.revision,
+        expected_candidate_content_sha256=candidate.current_version.content_sha256,
+    )
+    preview = service.preview_review(production.id, candidate.id, request)
+    assert preview.estimated_cost_microusd is None
+    with pytest.raises(ChapterProductionRequestError, match="unknown_cost_not_confirmed"):
+        service.submit_review(production.id, candidate.id, SubmitReviewJobRequest(
+            **request.model_dump(), context_packet_id=preview.context_packet_id,
+            context_packet_sha256=preview.context_packet_sha256,
+        ))
+
+
+def test_candidate_review_uses_five_compatible_calls_and_two_local_rules(tmp_path: Path) -> None:
+    db, projects, productions, service, runtime, _, pid, cid = _system(tmp_path / "review.db")
+    later = projects.create_chapter(pid, CreateChapterRequest(expected_last_chapter_number=1))
+    with db.connect() as connection:
+        connection.execute(
+            "INSERT INTO story_facts VALUES ('later', ?, ?, 'state_change', '父亲收到了订单', ?)",
+            (pid, later.id, later.updated_at),
+        )
+    production, _, candidate, _ = _create_ready_candidate(
+        projects, productions, pid, cid, content="父亲收到了订单。"
+    )
+    profile = service.profiles.create_profile(
+        CreateModelProfileRequest(
+            name="默认线路",
+            provider=ProviderKind.OPENAI_COMPATIBLE,
+            base_url="https://provider.test/v1",
+            model="compatible-test",
+            input_cost_microusd_per_million=1_000_000,
+            output_cost_microusd_per_million=2_000_000,
+        )
+    )
+    service.adapter = None
+    service.manager.activate_profile(profile, "fixture", key_source="session")
+    gateway = service.manager.gateway()
+    assert isinstance(gateway, OpenAiGateway)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions"
+        calls.append(json.loads(request.content)["messages"][0]["content"])
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl_fixture",
+                "object": "chat.completion",
+                "created": 1,
+                "model": profile.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": '{"findings":[]}'},
+                    }
+                ],
+            },
+        )
+
+    gateway.adapter.client = openai_client(handler)
+    request = ReviewCandidateRequest(
+        expected_candidate_revision=candidate.current_version.revision,
+        expected_candidate_content_sha256=candidate.current_version.content_sha256,
+    )
+    preview = service.preview_review(production.id, candidate.id, request)
+    job = service.submit_review(
+        production.id,
+        candidate.id,
+        SubmitReviewJobRequest(
+            **request.model_dump(),
+            context_packet_id=preview.context_packet_id,
+            context_packet_sha256=preview.context_packet_sha256,
+            confirm_external_processing=True,
+            confirm_unknown_cost=True,
+            max_estimated_cost_microusd=1_000_000,
+        ),
+    )
+    assert runtime.run_once()
+    detail = service.jobs.get_job_detail(job.id)
+    assert detail.state == JobState.SUCCEEDED, detail.error_message
+    assert preview.estimated_calls == job.estimated_calls == len(calls) == len(detail.attempts) == 5
+    assert detail.completed_calls == 5
+    assert detail.progress_current == detail.progress_total == 7
+    assert all(
+        any(REVIEW_INSTRUCTIONS[d] in call for call in calls) for d in EXTERNAL_REVIEW_DIMENSIONS
+    )
+    for dimension in LOCAL_REVIEW_DIMENSIONS:
+        assert service.jobs.find_artifact(job.id, f"review:{dimension.value}").provider == "local"
+    result = service.get_review_result(production.id, candidate.id, job.id)
+    assert any("章尾拉力" in item.summary for item in result.findings)
+    assert any("提前使用了后续章节" in item.summary for item in result.findings)
+    assert (
+        preview.estimated_input_tokens
+        == service.contexts.get_packet(preview.context_packet_id).used_tokens * 5
+    )
+    assert preview.estimated_output_tokens == 6_000
+    assert preview.estimated_cost_microusd == preview.estimated_input_tokens + 12_000
+    assert "5 次" in preview.content_scope
+    assert projects.get_workspace(pid).chapters[0].content == ""
+
+
+def test_chapter_local_processing_failure_is_safe_and_retryable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, projects, productions, service, runtime, adapter, pid, cid = _system(tmp_path / "local.db")
+    production, _, _, _ = _create_ready_candidate(projects, productions, pid, cid)
+    preview = service.preview_outline(production.id, GenerateOutlineRequest())
+    job = service.submit_outline(
+        production.id,
+        SubmitOutlineJobRequest(
+            context_packet_id=preview.context_packet_id,
+            context_packet_sha256=preview.context_packet_sha256,
+        ),
+    )
+
+    def broken(_: OutlineGenerationInput) -> None:
+        raise KeyError("internal_key")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "propose_outline", broken)
+        assert runtime.run_once()
+    failed = service.jobs.get_job(job.id)
+    assert failed.state == JobState.FAILED
+    assert failed.error_code == "local_processing_failed"
+    assert "本地处理失败" in failed.error_message and "internal_key" not in failed.error_message
+    service.jobs.retry_job(job.id)
+    assert runtime.run_once()
+    assert service.jobs.get_job(job.id).state == JobState.SUCCEEDED

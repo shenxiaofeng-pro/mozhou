@@ -26,7 +26,7 @@ const blockerLabels: Record<string, string> = {
 }
 
 function contextBlockerLabel(reason: string): string {
-  return blockerLabels[reason] ?? `上下文尚未就绪：${reason.replaceAll('_', ' ')}`
+  return blockerLabels[reason] ?? '上下文尚未就绪，请刷新后重新检查。'
 }
 
 export function CreativeContextPreflight({ packet }: { packet: ContextPacket }) {
@@ -37,7 +37,7 @@ export function CreativeContextPreflight({ packet }: { packet: ContextPacket }) 
     <section className="creative-context-preflight" aria-labelledby="creative-context-preflight-title">
       <header>
         <div>
-          <small>CREATIVE CONTEXT</small>
+          <small>创作依据</small>
           <h5 id="creative-context-preflight-title">本次创作上下文</h5>
         </div>
         <strong data-ready={canSubmit}>{canSubmit ? '上下文已就绪' : '暂不能提交'}</strong>

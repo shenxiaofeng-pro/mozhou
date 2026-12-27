@@ -15,10 +15,17 @@ class JobCancellationRequested(RuntimeError):
 
 
 class JobExecutionError(RuntimeError):
-    def __init__(self, code: str, safe_message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        safe_message: str,
+        *,
+        interrupt_job: bool = False,
+    ) -> None:
         super().__init__(safe_message)
         self.code = code
         self.safe_message = safe_message
+        self.interrupt_job = interrupt_job
 
 
 class JobExecutionContext:
@@ -166,15 +173,26 @@ class JobRuntime:
                     if isinstance(error, JobExecutionError)
                     else "任务执行失败，可重试并保留已完成结果"
                 )
-                self.repository.fail_open_attempts(
-                    job.id,
-                    error_code=error_code,
-                    error_message=error_message,
+                interrupted = (
+                    isinstance(error, JobExecutionError)
+                    and error.interrupt_job
                 )
+                if interrupted:
+                    self.repository.interrupt_open_attempts(
+                        job.id,
+                        error_code=error_code,
+                        error_message=error_message,
+                    )
+                else:
+                    self.repository.fail_open_attempts(
+                        job.id,
+                        error_code=error_code,
+                        error_message=error_message,
+                    )
                 self.repository.transition_job(
                     job.id,
-                    JobState.FAILED,
-                    event_type="failed",
+                    JobState.INTERRUPTED if interrupted else JobState.FAILED,
+                    event_type="interrupted" if interrupted else "failed",
                     error_code=error_code,
                     error_message=error_message,
                 )

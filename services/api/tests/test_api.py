@@ -215,7 +215,9 @@ def test_lists_projects_without_loading_manuscript_content(tmp_path: Path) -> No
         first["project"]["id"],
         second["project"]["id"],
     ]
+    assert [item["last_written_chapter"] for item in response.json()] == [1, None]
     assert set(response.json()[0]) == {
+        "last_written_chapter",
         "id",
         "title",
         "genre",

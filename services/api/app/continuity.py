@@ -41,11 +41,36 @@ def enrich_serial_control[WorkspaceType: (Workspace, WorkspaceSummary)](
     )
 
 
-def build_continuity_issues(workspace: WorkspaceView) -> list[ContinuityIssue]:
+def build_continuity_issues(
+    workspace: WorkspaceView, *, target: Chapter | None = None,
+) -> list[ContinuityIssue]:
+    """The whole-book panel has no target. A review needs a direct chapter link
+    or a literal mention in the chapter title, brief or text under review.
+    """
     issues: list[ContinuityIssue] = []
     last_chapter_number = max(chapter.chapter_number for chapter in workspace.chapters)
+    passages = (
+        (target.title, target.reader_promise, target.opening_hook, target.state_change,
+         target.emotional_payoff, target.ending_cliffhanger, target.content)
+        if target else ()
+    )
+
+    def mentions(*values: str) -> bool:
+        return any(value.strip() and value.strip() in part for value in values for part in passages)
+
+    target_events = {
+        event.id for event in workspace.timeline_events
+        if target and event.source_chapter_id == target.id
+    }
 
     for knowledge in workspace.future_knowledge:
+        if target and (
+            # A direct quotation in the manuscript already gets a stronger,
+            # position-specific warning from the review's leakage rule.
+            knowledge.content[:240] in target.content
+            or (knowledge.divergence_event_id not in target_events and not mentions(knowledge.content))
+        ):
+            continue
         if knowledge.status.value == "candidate_invalid":
             issues.append(
                 _issue(
@@ -59,6 +84,13 @@ def build_continuity_issues(workspace: WorkspaceView) -> list[ContinuityIssue]:
             )
 
     for thread in workspace.story_threads:
+        if target and not (
+            thread.source_chapter_id == target.id
+            or thread.planted_chapter_number == target.chapter_number
+            or thread.resolved_chapter_id == target.id
+            or mentions(thread.title, thread.summary)
+        ):
+            continue
         if (
             thread.status.value == "open"
             and thread.planted_chapter_number is not None
@@ -75,10 +107,10 @@ def build_continuity_issues(workspace: WorkspaceView) -> list[ContinuityIssue]:
                 )
             )
 
-    approved_chapters = [
+    rhythm_chapters = [target] if target else [
         chapter for chapter in workspace.chapters if chapter.status == ChapterStatus.APPROVED
     ]
-    for chapter in approved_chapters:
+    for chapter in rhythm_chapters:
         missing = [
             label
             for field, label in (("reader_promise", "读者承诺"), ("emotional_payoff", "情绪回报"))
@@ -97,21 +129,46 @@ def build_continuity_issues(workspace: WorkspaceView) -> list[ContinuityIssue]:
             )
 
     for previous, current in _adjacent_pairs(workspace.chapters):
-        for field, label in RHYTHM_FIELDS:
-            value = getattr(current, field).strip()
-            if value and value == getattr(previous, field).strip():
-                issues.append(
-                    _issue(
-                        f"repeat:{field}:{previous.id}:{current.id}",
-                        ContinuityIssueKind.REPEATED_BEAT,
-                        ContinuitySeverity.WARNING,
-                        f"连续两章使用相同{label}",
-                        value,
-                        [previous.title, current.title],
-                    )
+        if target:
+            if target.id == current.id:
+                current = target
+            elif target.id == previous.id:
+                previous = target
+            else:
+                continue
+        repeated = [
+            (field, label, value) for field, label in RHYTHM_FIELDS
+            if (value := getattr(current, field).strip()) and value == getattr(previous, field).strip()
+        ]
+        if target and len(repeated) > 1:
+            pair = _chapter_pair(previous, current)
+            # Keep room for every item in both the review and the shorter candidate summary.
+            detail = "、".join(f"{label}“{_shorten(value, 240)}”" for _, label, value in repeated)
+            issues.append(_issue(
+                f"repeat-pair:{previous.id}:{current.id}",
+                ContinuityIssueKind.REPEATED_BEAT,
+                ContinuitySeverity.WARNING,
+                f"{pair}的节拍重复",
+                f"两章使用了相同的{detail}。",
+                [label for _, label, _ in repeated],
+            ))
+            continue
+        for field, label, value in repeated:
+            # A single repeated field retains its original title and evidence key.
+            issues.append(
+                _issue(
+                    f"repeat:{field}:{previous.id}:{current.id}",
+                    ContinuityIssueKind.REPEATED_BEAT,
+                    ContinuitySeverity.WARNING,
+                    f"连续两章使用相同{label}",
+                    f"{_chapter_pair(previous, current)}都用了“{value}”。" if target else value,
+                    [previous.title, current.title],
                 )
+            )
 
     for entity in workspace.story_entities:
+        if target and not mentions(entity.name):
+            continue
         if not entity.current_state.strip():
             issues.append(
                 _issue(
@@ -125,6 +182,8 @@ def build_continuity_issues(workspace: WorkspaceView) -> list[ContinuityIssue]:
             )
 
     for card in workspace.source_cards:
+        if target and not mentions(card.title, card.excerpt):
+            continue
         year = workspace.project.rebirth_year
         if card.confirmed and not card.applicable_year_start <= year <= card.applicable_year_end:
             issue_title = (
@@ -143,6 +202,19 @@ def build_continuity_issues(workspace: WorkspaceView) -> list[ContinuityIssue]:
                 )
             )
     return issues
+
+
+def _shorten(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _chapter_pair(previous: ChapterView, current: ChapterView) -> str:
+    def label(chapter: ChapterView) -> str:
+        number = f"第 {chapter.chapter_number} 章"
+        title = chapter.title.removeprefix(number).strip()
+        return f"{number}《{_shorten(title, 58)}》" if title else number
+
+    return f"{label(previous)}与{label(current)}"
 
 
 def build_resume_card(

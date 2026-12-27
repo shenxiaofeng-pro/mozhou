@@ -1,9 +1,12 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.archive import canonical_json
@@ -21,11 +24,12 @@ from app.models import (
     ReferenceRightsBasis,
 )
 from app.repository import ProjectRepository
+from app.writing_patterns.archive import validate_writing_pattern_tables
 from app.writing_patterns.models import (
     PreviewWritingPatternRecipeVersionRequest,
     PreviewWritingPatternReuseRequest,
 )
-from app.writing_patterns.repository import WritingPatternError
+from app.writing_patterns.repository import WritingPatternError, WritingPatternRepository
 
 
 def _digest(label: str) -> str:
@@ -592,6 +596,58 @@ def test_recipe_compiles_abstract_only_after_raw_source_is_purged(
         assert activated.json()["model_safe_profile"]["safety_basis"] == "abstract_only"
 
 
+def test_replace_active_profile_requires_current_consent_and_rolls_back_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "replace.db"
+    database = Database(path)
+    with TestClient(create_app(path, defer_job_runtime=True)) as client:
+        project_id = _create_confirmed_project(client)
+        root = f"/api/projects/{project_id}/writing-pattern"
+
+        def prepare(marker: str) -> tuple[str, dict[str, object]]:
+            asset = _materialize_stage(database, project_id, marker)
+            recipe = _create_recipe(client, project_id, asset, marker)
+            url = f"{root}-recipes/{recipe['id']}/reuse"
+            body = {
+                "expected_recipe_content_sha256": recipe["content_sha256"],
+                "expected_topic_revision": 1,
+            }
+            preview = client.post(f"{url}-preview", json=body)
+            assert preview.status_code == 200, preview.text
+            return url, {**body, "expected_preview_sha256": preview.json()["preview_sha256"]}
+
+        url, body = prepare("old")
+        old = client.post(url, json=body).json()
+        assert old["recipe_name"]
+        assert old["rule_count"] == len(old["model_safe_profile"]["rules"]) > 0
+        url, body = prepare("new")
+        consent = {"profile_id": old["id"], "expected_lifecycle_revision": 1}
+        body["replace_active"] = consent
+        stale = client.post(url, json=body)
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["code"] == "stale_lifecycle_revision"
+        consent["expected_lifecycle_revision"] = 0
+
+        def fail_after_insert(*args: object) -> None:
+            raise WritingPatternError("preview_changed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(WritingPatternRepository, "_profile", fail_after_insert)
+            failed = client.post(url, json=body)
+            assert failed.status_code == 409
+            assert failed.json()["detail"]["code"] == "preview_changed"
+        assert client.get(f"{root}-profile").json() == old
+        assert len(client.get(f"{root}-profiles").json()) == 1
+        new = client.post(url, json=body)
+        assert new.status_code == 201, new.text
+        assert new.json()["id"] != old["id"]
+        assert client.get(f"{root}-profile").json() == new.json()
+        profiles = {p["id"]: p for p in client.get(f"{root}-profiles").json()}
+        assert profiles[old["id"]]["lifecycle_state"] == "archived"
+        assert profiles[old["id"]]["lifecycle_revision"] == 1
+
+
 def test_project_allows_only_one_active_profile_and_stale_profile_cannot_restore(
     tmp_path: Path,
 ) -> None:
@@ -848,6 +904,13 @@ def test_global_recipe_and_active_profile_round_trip_without_raw_source(
         assert len(archive["tables"]["writing_pattern_recipe_versions"]) == 1
         assert len(archive["tables"]["writing_pattern_recipe_sources"]) == 1
         assert len(archive["tables"]["writing_pattern_profile_versions"]) == 1
+        legacy = deepcopy(archive["tables"])
+        snapshot = legacy["writing_pattern_profile_versions"][0]
+        profile = deepcopy(activated.json()["model_safe_profile"])
+        for index, rule in enumerate(profile["rules"], 1):
+            rule["name"] = f"写作规则 {index:03d} · {rule['dimension']}"
+        snapshot["profile_json"] = json.dumps(profile)
+        validate_writing_pattern_tables(legacy)
         restored = client.post(
             "/api/project-imports",
             content=canonical_json(archive),

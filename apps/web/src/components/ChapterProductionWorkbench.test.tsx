@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { mockConnected } from '../modelTestHelpers'
 
 import {
   ChapterProductionWorkbench,
@@ -77,9 +79,28 @@ const defaultProps = {
   onRefreshConflict: vi.fn(),
 }
 
-afterEach(() => cleanup())
+beforeEach(mockConnected)
+afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
 describe('ChapterProductionWorkbench', () => {
+  it('explains an empty manuscript without putting the hint into the official copy', () => {
+    render(<ChapterProductionWorkbench {...defaultProps} officialText="" />)
+    const official = screen.getByRole('textbox', { name: '当前正式正文' })
+    expect(official).toHaveValue('')
+    expect(official).toHaveAttribute('readonly')
+    expect(official).toHaveAttribute('placeholder', '本章还没有正文')
+  })
+
+  it('distinguishes an empty outline, warnings, and an optional rejection reason', async () => {
+    const onReject = vi.fn()
+    render(<ChapterProductionWorkbench {...defaultProps} onOutlineSave={vi.fn()} onReject={onReject}
+      outline={{ readerPromise: '', openingHook: '', stateChange: '', emotionalPayoff: '', endingCliffhanger: '' }} />)
+    expect(screen.getByRole('button', { name: '填写章纲后可保存' })).toBeDisabled()
+    expect(screen.getByText('需留意，可继续生成')).toBeVisible()
+    await userEvent.click(screen.getByRole('button', { name: '拒绝此候选' }))
+    expect(onReject).toHaveBeenCalledWith({ candidateId: 'candidate-a', reason: '' })
+  })
+
   it.each(['dirty', 'revision', 'version_id', 'content_hash'])('blocks fragment assembly when a source is %s', async (change) => {
     const onMergeCandidates = vi.fn()
     const { rerender } = render(<ChapterProductionWorkbench {...defaultProps} onMergeCandidates={onMergeCandidates} />)
@@ -107,6 +128,19 @@ describe('ChapterProductionWorkbench', () => {
     expect(merge).toBeDisabled()
     await userEvent.click(merge)
     expect(onMergeCandidates).not.toHaveBeenCalled()
+  })
+
+  it('keeps other candidate edits available to copy on the adoption success screen', async () => {
+    const { rerender } = render(<ChapterProductionWorkbench {...defaultProps} />)
+    fireEvent.change(screen.getByRole('textbox', { name: '编辑正面交锋版候选副本' }), {
+      target: { value: '另一份候选里想保留的句子。' },
+    })
+    await userEvent.click(within(screen.getByRole('article', { name: '暗线揭示版候选' }))
+      .getByRole('button', { name: '对照这份候选' }))
+    await userEvent.click(screen.getByRole('button', { name: '确认采用这份候选' }))
+    rerender(<ChapterProductionWorkbench {...defaultProps} adopted />)
+    expect(screen.getByLabelText('本轮未采用的修改')).toHaveValue('【正面交锋版】\n另一份候选里想保留的句子。')
+    expect(screen.queryByRole('button', { name: '确认采用这份候选' })).not.toBeInTheDocument()
   })
 
   it('does not add a blank selected fragment', async () => {
@@ -174,9 +208,73 @@ describe('ChapterProductionWorkbench', () => {
 
     rerender(<ChapterProductionWorkbench {...defaultProps} onGenerate={onGenerate} />)
 
-    await waitFor(() => expect(screen.getByRole('heading', { name: '3 份正文候选待审校' })).toHaveFocus())
+    await waitFor(() => expect(screen.getByRole('heading', { name: '3 份正文候选' })).toHaveFocus())
     expect(screen.getAllByText('候选 · 未写入正文')).toHaveLength(3)
     expect(screen.getByDisplayValue(defaultProps.officialText)).toHaveAttribute('readonly')
+  })
+
+  it.each([true, false])('reveals later candidates, respects reduced motion (%s) and leaves typing alone', (reduced) => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: reduced })))
+    const scroll = vi.fn()
+    const previous = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scroll
+    try {
+      const view = render(<ChapterProductionWorkbench {...defaultProps} candidates={candidates.slice(0, 1)} />)
+      view.rerender(<ChapterProductionWorkbench {...defaultProps} candidates={candidates.slice(0, 2)} />)
+      expect(screen.getByRole('heading', { name: candidates[1].label })).toHaveFocus()
+      expect(scroll).toHaveBeenCalledWith({ block: 'start', behavior: reduced ? 'instant' : 'smooth' })
+      const editor = screen.getByRole('textbox', { name: '编辑正面交锋版候选副本' })
+      editor.focus()
+      fireEvent.change(editor, { target: { value: '写到这里' } })
+      view.rerender(<ChapterProductionWorkbench {...defaultProps} />)
+      expect(editor).toHaveFocus()
+      expect(editor).toHaveValue('写到这里')
+      expect(scroll).toHaveBeenCalledTimes(1)
+    } finally {
+      HTMLElement.prototype.scrollIntoView = previous
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('opens and focuses only the newly reviewed candidate once, without interrupting edits', () => {
+    const scroll = vi.fn()
+    const previous = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scroll
+    try {
+      const waiting = { ...candidates[0], reviewItems: [] }
+      const ready = { ...candidates[0], reviewed: true, reviewId: 'first' }
+      const show = (first: ChapterProductionCandidate) => (
+        <ChapterProductionWorkbench {...defaultProps} candidates={[first, candidates[1]]} />
+      )
+      const view = render(show(waiting))
+      expect(scroll).not.toHaveBeenCalled()
+      view.rerender(show(ready))
+      const card = within(screen.getByRole('article', { name: '正面交锋版候选' }))
+      const heading = card.getByRole('heading', { name: /七维审校.*警告 1/ })
+      expect(heading).toHaveFocus()
+      expect(card.getByText('父亲的迟疑还可更具体。')).toBeVisible()
+      expect(scroll.mock.contexts[0]).toBe(heading)
+      expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ block: 'start' }))
+      const other = screen.getByRole('article', { name: '暗线揭示版候选' })
+      expect(other.querySelector('details')).not.toHaveAttribute('open')
+      fireEvent.click(card.getByText('七维审校'))
+      view.rerender(show({ ...ready, reviewItems: [...ready.reviewItems] }))
+      expect(heading.closest('details')).not.toHaveAttribute('open')
+      expect(scroll).toHaveBeenCalledTimes(1)
+
+      const editor = screen.getByRole('textbox', { name: '编辑正面交锋版候选副本' })
+      editor.focus()
+      view.rerender(show({ ...ready, reviewId: 'second', reviewItems: [] }))
+      expect(editor).toHaveFocus()
+      expect(heading.closest('details')).not.toHaveAttribute('open')
+      expect(scroll).toHaveBeenCalledTimes(1)
+      editor.blur()
+      view.rerender(show({ ...ready, reviewId: 'third', reviewItems: [] }))
+      expect(card.getByRole('heading', { name: /七维审校.*警告 0/ })).toHaveFocus()
+      expect(scroll).toHaveBeenCalledTimes(2)
+    } finally {
+      HTMLElement.prototype.scrollIntoView = previous
+    }
   })
 
   it('blocks generation before required writing checks pass and does not emit a generation event', async () => {
@@ -336,7 +434,7 @@ describe('ChapterProductionWorkbench', () => {
       authorText: candidates[0].text,
     }))
 
-    await user.type(screen.getByRole('textbox', { name: '拒绝原因' }), '冲突出现得太晚')
+    await user.type(screen.getByRole('textbox', { name: '拒绝原因（选填）' }), '冲突出现得太晚')
     await user.click(screen.getByRole('button', { name: '拒绝此候选' }))
     expect(onReject).toHaveBeenCalledWith({ candidateId: 'candidate-a', reason: '冲突出现得太晚' })
   })

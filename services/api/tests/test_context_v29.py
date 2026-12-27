@@ -451,7 +451,7 @@ def test_v29_preserves_legacy_packet_and_upgrades_it_to_typed_dependencies(
             legacy["source_fingerprint_sha256"],
             legacy["rendered_context"],
         )
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 32
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 34
         assert (
             connection.execute(
                 "SELECT COUNT(*) FROM schema_migrations WHERE version = 29"

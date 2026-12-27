@@ -1,9 +1,11 @@
+import { formatCost, jobLabel, reviewDimensions } from './authorLabels'
 import type {
   Chapter,
   ChapterDraftCandidate,
   ChapterOutlineCandidate,
   ChapterProductionOutboundPreview,
   ChapterProductionSnapshot,
+  ContextPacket,
   GenerateChapterDraftInput,
   GenerateChapterOutlineInput,
   Job,
@@ -14,7 +16,10 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { ApiError, aiCredentialStore, api } from '../api'
+import { publishAiStatus, useAiStatus } from '../hooks/useAiStatus'
+import { useDialogFocus } from '../hooks/useDialogFocus'
 import { useUnsavedChangesGuard, type NavigationGuard } from '../useUnsavedChangesGuard'
+import { ModelAction } from './ModelAction'
 import { changedTextRange, toApiTextRange, toUtf16Offset } from '../textCoordinates'
 import {
   ChapterProductionWorkbench,
@@ -34,6 +39,8 @@ interface ChapterProductionDialogProps {
   chapter: Chapter
   initialFocus?: 'outline' | 'candidate'
   onClose: () => void
+  onReturnToEditor?: () => void
+  onOpenReview?: () => void
   onChapterChanged: (chapter: Chapter) => void
   onOpenTaskCenter: () => void
   onNavigationGuardChanged?: (guard: NavigationGuard | null) => void
@@ -45,23 +52,61 @@ type PendingAction =
   | { kind: 'rewrite'; candidateId: string; input: RegenerateChapterSelectionInput }
   | { kind: 'review'; candidateId: string; input: ReviewChapterCandidateInput }
 
+const productionTasks = {
+  outline: 'chapter_brief', draft: 'chapter_draft', rewrite: 'chapter_draft', review: 'review',
+} as const
+
 interface PendingPreview {
   action: PendingAction
   preview: ChapterProductionOutboundPreview
 }
 
+const contentLabels: Record<string, string> = {
+  security_boundary: '安全规则', writing_pattern_profile: '写作配方', author_intent: '创作意图',
+  project_anchor: '作品设定', current_chapter: '本章资料', canonical_fact: '正式事实',
+  story_entity: '人物与资源', story_thread: '伏笔', recent_chapter_excerpt: '近期章节片段',
+  distant_chapter_summary: '前文摘要', timeline_event: '时间线', future_knowledge: '未来知识',
+  reality_source: '现实资料', approved_blueprint: '已确认蓝图', book_blueprint: '整书蓝图',
+  rolling_chapter_plan: '后续章节计划', canon_record: '故事事实', author_preference: '作者偏好',
+}
+
+function contentLabel(kind: string) {
+  return contentLabels[kind] ?? (/^[\u4e00-\u9fff].{0,30}$/.test(kind) ? kind : '其他创作资料')
+}
+
+function OutboundManifest({ preview }: { preview: ChapterProductionOutboundPreview }) {
+  const [packet, setPacket] = useState<ContextPacket | null>(null)
+  const [failed, setFailed] = useState(false)
+  async function load() {
+    setFailed(false)
+    try {
+      const result = await api.getContextPacket(preview.context_packet_id)
+      if (result.id !== preview.context_packet_id || result.packet_sha256 !== preview.context_packet_sha256) {
+        throw new Error('发送内容已更新')
+      }
+      setPacket(result)
+    } catch {
+      setFailed(true)
+    }
+  }
+  return (
+    <details className="chapter-outbound-manifest" onToggle={(event) => {
+      if (event.currentTarget.open && !packet) void load()
+    }}>
+      <summary>查看完整发送内容</summary>
+      <div>
+        <p>{preview.content_scope.replace('revision', '版本')}</p>
+        <p>包含：{preview.data_types.map(contentLabel).join('、')}</p>
+        {failed ? (
+          <p role="alert">无法读取本次发送内容，请重新预览或<button type="button" onClick={load}>重试读取</button></p>
+        ) : packet ? <pre>{packet.rendered_context}</pre> : <p role="status">正在读取发送内容…</p>}
+      </div>
+    </details>
+  )
+}
+
 const activeJobStates = new Set(['queued', 'running', 'pause_requested'])
 const retryableJobStates = new Set(['failed', 'interrupted', 'cancelled'])
-
-const dimensionLabels = {
-  continuity: '连续性',
-  serial_rhythm: '连载节奏',
-  character: '人物',
-  realism: '现实性',
-  rebirth_logic: '重生逻辑',
-  style: '文风',
-  format: '格式',
-} as const
 
 const outlineFieldMeta: Array<{
   key: keyof ChapterProductionOutline
@@ -71,8 +116,8 @@ const outlineFieldMeta: Array<{
   { key: 'readerPromise', apiKey: 'reader_promise', label: '读者承诺' },
   { key: 'openingHook', apiKey: 'opening_hook', label: '开篇钩子' },
   { key: 'stateChange', apiKey: 'state_change', label: '状态变化' },
-  { key: 'emotionalPayoff', apiKey: 'emotional_payoff', label: '情绪兑现' },
-  { key: 'endingCliffhanger', apiKey: 'ending_cliffhanger', label: '章末悬念' },
+  { key: 'emotionalPayoff', apiKey: 'emotional_payoff', label: '情绪回报' },
+  { key: 'endingCliffhanger', apiKey: 'ending_cliffhanger', label: '章尾悬念' },
 ]
 
 function idempotencyKey(prefix: string): string {
@@ -182,10 +227,13 @@ function viewCandidates(snapshot: ChapterProductionSnapshot | null): ChapterProd
       hasBoundOutline: Boolean(candidate.source_outline_version_id),
       text: candidate.current_version.content,
       state: candidate.state === 'available' ? 'candidate' : candidate.state,
+      reviewed: Boolean(review),
+      reviewId: review?.id,
       reviewItems: review?.findings.map((finding) => ({
-        dimension: dimensionLabels[finding.dimension],
+        dimension: reviewDimensions[finding.dimension] ?? '未知状态',
         state: finding.severity === 'critical' ? 'blocked' : finding.severity === 'warning' ? 'warning' : 'passed',
-        summary: finding.suggestion ? `${finding.summary} ${finding.suggestion}` : finding.summary,
+        summary: finding.summary,
+        suggestion: finding.suggestion,
       })) ?? [],
       lockedRanges: candidate.locks.map((lock) => ({
         id: lock.id,
@@ -201,6 +249,9 @@ function productionError(caught: unknown): string {
     return caught instanceof Error ? caught.message : '单章生产操作失败。'
   }
   const labels: Record<string, string> = {
+    bound_outline_incomplete: '绑定章纲还有空项，请查看绑定章纲并补齐，或取消同时补全。',
+    bound_outline_field_too_long: '绑定章纲有内容超过 300 字，请查看绑定章纲并精简，或取消同时补全。',
+    bound_outline_author_overwrite: '正式章纲已有内容，请重新核对，已有内容不会覆盖。',
     chapter_changed: '正式正文已变更；候选编辑已保留，请刷新后重新检查。',
     production_chapter_changed: '本轮生产基于旧正文，不能写入当前版本。',
     candidate_changed: '候选已在其他位置更新，当前编辑已保留，请刷新对照。',
@@ -231,10 +282,14 @@ export function ChapterProductionDialog({
   chapter,
   initialFocus,
   onClose,
+  onReturnToEditor,
+  onOpenReview,
   onChapterChanged,
   onOpenTaskCenter,
   onNavigationGuardChanged,
 }: ChapterProductionDialogProps) {
+  const [adopted, setAdopted] = useState<Chapter | null>(null)
+  const successRef = useRef<HTMLHeadingElement>(null)
   const [snapshot, setSnapshot] = useState<ChapterProductionSnapshot | null>(null)
   const [outlineDraft, setOutlineDraft] = useState<ChapterProductionOutline>(() => viewOutline(chapter, null))
   const [authorIntent, setAuthorIntent] = useState('')
@@ -261,23 +316,23 @@ export function ChapterProductionDialog({
     if (await guardNavigation()) onClose()
   }, [guardNavigation, onClose])
   const closeRef = useRef<HTMLButtonElement>(null)
-  const backdropRef = useRef<HTMLDivElement>(null)
   const dialogRef = useRef<HTMLElement>(null)
   const previewTitleRef = useRef<HTMLHeadingElement>(null)
   const decisionKeys = useRef(new Map<string, string>())
-  const outlineDraftRef = useRef(outlineDraft)
-  const restartOutlineRef = useRef<{ revision: number; outline: ChapterProductionOutline } | null>(null)
-  useEffect(() => { outlineDraftRef.current = outlineDraft }, [outlineDraft])
+  const firstOutlineButton = useRef<HTMLButtonElement>(null)
+  const modelStatusKnown = useAiStatus() !== undefined
 
   const productionId = snapshot?.production.id ?? null
   const outlineCandidate = useMemo(() => currentOutline(snapshot), [snapshot])
   const candidates = useMemo(() => viewCandidates(snapshot), [snapshot])
+  const isGenerating = Boolean(activeJobStates.has(activeJob?.state ?? '') || pending || busyAction)
+  const needsOutline = Boolean(snapshot && !outlineCandidate && !candidates.length)
   const preflight = useMemo(
     () => viewPreflight(outlineDraft, outlineCandidate, snapshot),
     [outlineCandidate, outlineDraft, snapshot],
   )
   const hasConflict = Boolean(
-    snapshot
+    !adopted && snapshot
     && !['adopted', 'rejected'].includes(snapshot.production.state)
     && snapshot.production.base_chapter_revision !== chapter.revision,
   )
@@ -291,6 +346,10 @@ export function ChapterProductionDialog({
   }, [chapter])
 
   useEffect(() => {
+    if (adopted) {
+      successRef.current?.focus()
+      return
+    }
     let stopped = false
     async function load() {
       setLoading(true)
@@ -303,17 +362,20 @@ export function ChapterProductionDialog({
         })
       try {
         const [digest, restored] = await Promise.all([digestPromise, productionPromise])
-        const next = restored ?? await api.createChapterProduction(project.id, chapter.id, {
-          expected_chapter_revision: chapter.revision,
-          expected_chapter_content_sha256: digest,
-        })
+        const canSeed = restored?.production.state === 'created'
+          && !restored.outlines.length
+          && restored.production.base_chapter_revision === chapter.revision
+          && outlineFieldMeta.every(({ apiKey }) => chapter[apiKey]?.trim())
+        const next = !restored || canSeed
+          ? await api.createChapterProduction(project.id, chapter.id, {
+            expected_chapter_revision: chapter.revision,
+            expected_chapter_content_sha256: digest,
+          })
+          : restored
         const recoverable = await api.getChapterProductionRecoverableJob(next.production.id)
         if (stopped) return
         setSnapshot(next)
-        const preserved = restartOutlineRef.current
-        setOutlineDraft(preserved?.revision === chapter.revision
-          ? preserved.outline : viewOutline(chapter, currentOutline(next)))
-        restartOutlineRef.current = null
+        setOutlineDraft(viewOutline(chapter, currentOutline(next)))
         setActiveJob(recoverable ?? null)
       } catch (caught) {
         if (!stopped) setError(productionError(caught))
@@ -323,76 +385,33 @@ export function ChapterProductionDialog({
     }
     void load()
     return () => { stopped = true }
-  }, [chapter, project.id])
+  }, [adopted, chapter, project.id])
 
   useEffect(() => {
-    closeRef.current?.focus()
-    const backdrop = backdropRef.current
-    const parent = backdrop?.parentElement
-    if (!backdrop || !parent) return undefined
+    // The button stays disabled until the model status is known.
+    if (!loading && modelStatusKnown && needsOutline && initialFocus) firstOutlineButton.current?.focus()
+  }, [initialFocus, loading, modelStatusKnown, needsOutline])
+
+  useDialogFocus(dialogRef, () => {
+    if (busyAction || editing.busy) return
+    if (pending) {
+      setPending(null)
+      closeRef.current?.focus()
+    } else {
+      void requestClose()
+    }
+  }, closeRef)
+
+  useEffect(() => {
     const previousBodyOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
-    const hiddenSiblings = Array.from(parent.children)
-      .filter((element): element is HTMLElement => element instanceof HTMLElement && element !== backdrop)
-      .map((element) => ({
-        element,
-        ariaHidden: element.getAttribute('aria-hidden'),
-        inert: element.inert,
-      }))
-    for (const { element } of hiddenSiblings) {
-      element.inert = true
-      element.setAttribute('aria-hidden', 'true')
-    }
-    return () => {
-      document.body.style.overflow = previousBodyOverflow
-      for (const { element, ariaHidden, inert } of hiddenSiblings) {
-        element.inert = inert
-        if (ariaHidden === null) element.removeAttribute('aria-hidden')
-        else element.setAttribute('aria-hidden', ariaHidden)
-      }
-    }
+    return () => { document.body.style.overflow = previousBodyOverflow }
   }, [])
 
   useEffect(() => {
-    function keepFocusInside(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        if (pending) {
-          setPending(null)
-          closeRef.current?.focus()
-        } else {
-          void requestClose()
-        }
-        return
-      }
-      if (event.key !== 'Tab') return
-      const dialog = dialogRef.current
-      if (!dialog) return
-      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
-      )).filter((element) => !element.hidden && !element.closest('[hidden]'))
-      const first = focusable[0]
-      const last = focusable.at(-1)
-      if (!first || !last) {
-        event.preventDefault()
-        dialog.focus()
-        return
-      }
-      const active = document.activeElement
-      if (event.shiftKey && (active === first || !dialog.contains(active))) {
-        event.preventDefault()
-        last.focus()
-      } else if (!event.shiftKey && (active === last || !dialog.contains(active))) {
-        event.preventDefault()
-        first.focus()
-      }
-    }
-    window.addEventListener('keydown', keepFocusInside)
-    return () => window.removeEventListener('keydown', keepFocusInside)
-  }, [requestClose, pending])
-
-  useEffect(() => {
-    if (pending) previewTitleRef.current?.focus()
+    if (!pending || previewTitleRef.current?.closest('[inert]')) return
+    previewTitleRef.current?.focus({ preventScroll: true })
+    previewTitleRef.current?.closest('section')?.scrollIntoView?.({ block: 'start' })
   }, [pending])
 
   const activeJobId = activeJob?.id ?? null
@@ -405,11 +424,12 @@ export function ChapterProductionDialog({
     let stopped = false
     let timer: number | undefined
     async function poll() {
+      let finished = false
       try {
         const job = await api.getJob(jobId)
         if (stopped) return
-        setActiveJob(job)
         if (job.state === 'succeeded') {
+          finished = true
           if (job.workflow === 'chapter_production_outline') {
             await api.getChapterProductionOutlineJobResult(currentProductionId, job.id)
           } else if (job.workflow === 'chapter_production_draft') {
@@ -426,6 +446,7 @@ export function ChapterProductionDialog({
               await api.getChapterProductionCandidateReviewJobResult(currentProductionId, review.candidate_id, job.id)
             }
           }
+          if (stopped) return
           await refreshSnapshot(currentProductionId)
           if (!stopped) {
             setActiveJob(null)
@@ -433,13 +454,18 @@ export function ChapterProductionDialog({
           }
           return
         }
+        setActiveJob(job)
         if (retryableJobStates.has(job.state)) {
-          setError(job.error_message ?? '生成任务已中断，可从断点继续。')
+          setNotice(null)
+          setError(job.error_message ?? (job.state === 'cancelled' ? null : '生成任务已中断，可从断点继续。'))
           return
         }
         timer = window.setTimeout(poll, 700)
       } catch (caught) {
-        if (!stopped) setError(productionError(caught))
+        if (!stopped) {
+          if (finished) setActiveJob(null)
+          setError(productionError(caught))
+        }
       }
     }
     void poll()
@@ -479,21 +505,31 @@ export function ChapterProductionDialog({
     return updated
   }
 
-  async function prepareGeneration() {
-    if (!productionId) throw new Error('单章生产状态尚未准备完成。')
+  async function prepareOutline() {
+    if (!snapshot || !productionId || hasConflict || isGenerating || editing.busy || editing.dirty) return
+    setBusyAction('preview-outline')
     setError(null)
     setNotice(null)
-    if (!outlineCandidate) {
+    try {
       const input: GenerateChapterOutlineInput = {
         author_intent: authorIntent.trim(),
         token_budget: Math.min(tokenBudget, 8_000),
-        label: 'AI 章纲',
+        // The job key includes the label. Retries reuse it until a new outline arrives.
+        label: outlineCandidate ? `AI 章纲 ${snapshot.outlines.length + 1}` : 'AI 章纲',
       }
       setPending({ action: { kind: 'outline', input }, preview: await api.previewChapterProductionOutline(productionId, input) })
       setUnknownCostConfirmed(false)
-      return
+    } catch (caught) {
+      setError(productionError(caught))
+    } finally {
+      setBusyAction(null)
     }
+  }
 
+  async function prepareGeneration() {
+    if (!productionId || !outlineCandidate) throw new Error('请先拟定本章章纲。')
+    setError(null)
+    setNotice(null)
     const desired = apiOutline(chapter, outlineCandidate, outlineDraft)
     const savedContent = outlineCandidate.current_version.content
     let usableOutline = outlineCandidate
@@ -528,8 +564,10 @@ export function ChapterProductionDialog({
     setError(null)
     try {
       const status = await api.getAiStatus()
-      if (pending.preview.profile_id && pending.preview.profile_id !== status.profile_id) {
+      const route = status.task_routes?.[productionTasks[pending.action.kind]] ?? status
+      if (pending.preview.profile_id && (!route.configured || pending.preview.profile_id !== route.profile_id)) {
         await aiCredentialStore.activateSaved(pending.preview.profile_id)
+        publishAiStatus(await api.getAiStatus())
       }
       const confirmation = {
         context_packet_id: pending.preview.context_packet_id,
@@ -562,7 +600,7 @@ export function ChapterProductionDialog({
       }
       setActiveJob(job)
       setPending(null)
-      setNotice('任务已进入本地队列，关闭或刷新页面也不会丢失。')
+      setNotice(null)
     } catch (caught) {
       setError(productionError(caught))
     } finally {
@@ -743,9 +781,24 @@ export function ChapterProductionDialog({
       idempotency_key: stableDecisionKey(identity),
     })
     const updatedChapter = await api.getChapter(chapter.id)
+    setAdopted(updatedChapter)
+    setPending(null)
+    setAuthorIntent('')
+    setNotice(null)
+    setError(null)
     onChapterChanged(updatedChapter)
-    await refreshSnapshot(productionId)
-    setNotice(request.mode === 'whole' ? '候选已采用为本章正文。' : '候选选区已通过版本门禁并入正文。')
+  }
+
+  async function afterAdoption(action: () => void) {
+    if (await guardNavigation()) action()
+  }
+
+  function nextRound() {
+    setSnapshot(null)
+    setLoading(true)
+    setAdopted(null)
+    setEditing({ dirty: false, busy: false })
+    setRecoveryText(null)
   }
 
   async function previewBoundOutline(candidateId: string) {
@@ -798,8 +851,14 @@ export function ChapterProductionDialog({
       const recovery = (request.recoveryCopies?.length ?? 0) > 1
         ? request.recoveryCopies!.map((copy) => `【${copy.label}】\n${copy.text}`).join('\n\n')
         : request.authorText
-      if (recovery) setRecoveryText(recovery)
-      restartOutlineRef.current = { revision: latest.revision, outline: outlineDraftRef.current }
+      const saved = viewOutline(chapter, outlineCandidate)
+      const changedOutline = outlineFieldMeta.some(({ key }) => saved[key] !== outlineDraft[key])
+        ? ['【未保存的章纲】', ...outlineFieldMeta.map(({ key, label }) => `${label}：${outlineDraft[key]}`)].join('\n')
+        : ''
+      const copies = [recovery, changedOutline].filter(Boolean)
+      if (copies.length) setRecoveryText(copies.join('\n\n'))
+      setOutlineDraft(viewOutline(latest, currentOutline(next)))
+      setEditing({ dirty: false, busy: false })
       onChapterChanged(latest)
       setSnapshot(next)
       setPending(null)
@@ -838,50 +897,69 @@ export function ChapterProductionDialog({
   }
 
   return (
-    <div ref={backdropRef} className="chapter-production-dialog-backdrop">
+    <div className="chapter-production-dialog-backdrop">
       <section ref={dialogRef} className="chapter-production-dialog" role="dialog" aria-modal="true" aria-labelledby="chapter-production-dialog-title" tabIndex={-1}>
         <header className="chapter-production-dialog-bar">
           <div>
-            <span>CHAPTER PRODUCTION</span>
+            <span>单章创作</span>
             <strong id="chapter-production-dialog-title">本章候选生产台</strong>
           </div>
           <button ref={closeRef} type="button" aria-label="关闭单章生产工作台" disabled={editing.busy || Boolean(busyAction)} onClick={() => { void requestClose() }}>×</button>
         </header>
 
         <div className="chapter-production-dialog-content">
-          <section className="chapter-production-command-strip" aria-label="本章 AI 生产设置">
-            <label>
-              本章创作意图（可选）
-              <textarea
-                value={authorIntent}
-                rows={2}
-                maxLength={1000}
-                placeholder="例如：保留事实，让主角付出更具体的代价"
-                onChange={(event) => { setAuthorIntent(event.target.value); setPending(null) }}
-              />
-            </label>
-            <label>
-              上下文预算
-              <select value={tokenBudget} onChange={(event) => { setTokenBudget(Number(event.target.value)); setPending(null) }}>
-                <option value={8000}>8,000 Token · 精简</option>
-                <option value={16000}>16,000 Token · 标准</option>
-                <option value={24000}>24,000 Token · 长篇推荐</option>
-                <option value={48000}>48,000 Token · 大上下文</option>
-              </select>
-            </label>
-            <div>
-              <span>生产轮次</span>
-              <strong>{snapshot ? `${snapshot.production.state} · v${snapshot.production.revision}` : '正在读取'}</strong>
-            </div>
-          </section>
+          {adopted ? (
+            <section className="chapter-adoption-success" role="status">
+              <h3 ref={successRef} tabIndex={-1}>已写入第 {adopted.chapter_number} 章，约 {adopted.content.replace(/\s/g, '').length} 字</h3>
+              <p>正文已保存为草稿。可在审校工作区的“章节版本”中恢复到采用前的版本。</p>
+              <div>
+                <button type="button" onClick={() => { void afterAdoption(onReturnToEditor ?? onClose) }}>回到正文调整</button>
+                {onOpenReview ? <button type="button" onClick={() => { void afterAdoption(onOpenReview) }}>去审校定稿</button> : null}
+                <button type="button" onClick={() => { void afterAdoption(nextRound) }}>再生成一轮</button>
+              </div>
+            </section>
+          ) : (
+            <section className="chapter-production-command-strip" aria-label="本章 AI 生产设置">
+              <label>
+                本章创作意图（可选）
+                <textarea
+                  value={authorIntent}
+                  rows={2}
+                  maxLength={1000}
+                  placeholder="例如：保留事实，让主角付出更具体的代价"
+                  onChange={(event) => { setAuthorIntent(event.target.value); setPending(null) }}
+                />
+              </label>
+              <label>
+                上下文预算
+                <select value={tokenBudget} onChange={(event) => { setTokenBudget(Number(event.target.value)); setPending(null) }}>
+                  <option value={8000}>8,000 Token · 精简</option>
+                  <option value={16000}>16,000 Token · 标准</option>
+                  <option value={24000}>24,000 Token · 长篇推荐</option>
+                  <option value={48000}>48,000 Token · 大上下文</option>
+                </select>
+              </label>
+              <div>
+                <span>本轮进度</span>
+                <strong>{!snapshot ? '正在读取' : candidates.length ? '已有正文候选' : outlineCandidate ? '已有章纲候选' : '等待拟定章纲'}</strong>
+                {!loading && outlineCandidate ? (
+                  <>
+                    <ModelAction task="chapter_brief" disabled={isGenerating || hasConflict || editing.busy || editing.dirty}
+                      onClick={() => { void prepareOutline() }}>让 AI 重拟章纲</ModelAction>
+                    {editing.dirty ? <span>请先保存当前修改，再重拟章纲。</span> : null}
+                  </>
+                ) : null}
+              </div>
+            </section>
+          )}
 
-          {activeJob ? (
+          {!adopted && activeJob ? (
             <section className="chapter-production-job" role="status" aria-live="polite">
               <div>
-                <strong>{activeJob.current_step || '任务已进入本地队列'}</strong>
+                <strong>{jobLabel(activeJob)}</strong>
                 <span>{activeJob.progress_current} / {activeJob.progress_total || '—'}</span>
               </div>
-              <progress value={activeJob.progress_current} max={Math.max(activeJob.progress_total, 1)} />
+              {activeJobStates.has(activeJob.state) ? <progress value={activeJob.progress_current} max={Math.max(activeJob.progress_total, 1)} /> : null}
               <div>
                 {activeJobStates.has(activeJob.state) ? (
                   <button type="button" disabled={Boolean(busyAction)} onClick={() => { void cancelJob() }}>停止任务</button>
@@ -897,22 +975,27 @@ export function ChapterProductionDialog({
             <section className="chapter-production-outbound" aria-labelledby="chapter-production-preview-title">
               <header>
                 <div>
-                  <p className="section-kicker">OUTBOUND CHECK</p>
+                  <p className="section-kicker">外发范围与费用</p>
                   <h3 id="chapter-production-preview-title" ref={previewTitleRef} tabIndex={-1}>发送前确认</h3>
                 </div>
                 <strong>{pending.preview.profile_name} · {pending.preview.model}</strong>
               </header>
-              <p>{pending.preview.content_scope}</p>
+              <p>{{
+                outline: '拟定本章章纲候选', draft: '起草本章正文候选',
+                rewrite: '改写所选片段', review: '审校当前候选',
+              }[pending.action.kind]}，不会自动写入正文。</p>
+              {pending.action.kind === 'outline' && outlineCandidate ? (
+                <p>会生成新的章纲候选，不改动已保存的正式章纲。</p>
+              ) : null}
               <ul aria-label="本次外发数据类型">
-                {pending.preview.data_types.map((item) => <li key={item}>{item}</li>)}
+                {[...new Set(pending.preview.data_types.map(contentLabel))].map((item) => <li key={item}>{item}</li>)}
               </ul>
               <dl>
-                <div><dt>上下文字符</dt><dd>{pending.preview.character_count.toLocaleString('zh-CN')}</dd></div>
+                <div><dt>预计发送字数</dt><dd>{pending.preview.character_count.toLocaleString('zh-CN')}</dd></div>
                 <div><dt>预计输入</dt><dd>{pending.preview.estimated_input_tokens.toLocaleString('zh-CN')} Token</dd></div>
                 <div><dt>预计输出</dt><dd>{pending.preview.estimated_output_tokens.toLocaleString('zh-CN')} Token</dd></div>
-                <div><dt>预计费用</dt><dd>{pending.preview.estimated_cost_microusd === null ? '当前线路未配置价格' : `约 US$ ${(pending.preview.estimated_cost_microusd / 1_000_000).toFixed(4)}`}</dd></div>
+                <div><dt>预计费用</dt><dd>{formatCost(pending.preview.estimated_cost_microusd)}</dd></div>
               </dl>
-              <small>上下文包 {pending.preview.context_packet_id.slice(0, 12)} · {pending.preview.context_compiler_version}</small>
               {pending.preview.estimated_cost_microusd === null ? (
                 <label className="chapter-production-unknown-cost">
                   <input type="checkbox" checked={unknownCostConfirmed} onChange={(event) => setUnknownCostConfirmed(event.target.checked)} />
@@ -920,16 +1003,17 @@ export function ChapterProductionDialog({
                 </label>
               ) : null}
               <footer>
-                <button type="button" onClick={() => setPending(null)} disabled={Boolean(busyAction)}>返回修改</button>
-                <button
+                <button className="secondary-control" type="button" onClick={() => setPending(null)} disabled={Boolean(busyAction)}>返回修改</button>
+                <ModelAction task={productionTasks[pending.action.kind]}
                   type="button"
                   className="chapter-production-confirm"
                   disabled={Boolean(busyAction) || (pending.preview.estimated_cost_microusd === null && !unknownCostConfirmed)}
                   onClick={() => { void confirmPreview() }}
                 >
-                  {busyAction === 'confirm-preview' ? '正在启动…' : '确认外发与费用，开始任务'}
-                </button>
+                  {busyAction === 'confirm-preview' ? '正在启动…' : '确认发送并开始'}
+                </ModelAction>
               </footer>
+              <OutboundManifest key={pending.preview.context_packet_id} preview={pending.preview} />
             </section>
           ) : null}
 
@@ -938,7 +1022,7 @@ export function ChapterProductionDialog({
           {hasConflict && candidates.length === 0 ? (
             <section className="chapter-production-conflict" role="alert">
               <strong>本轮生产基于旧正文，需要重新检查。</strong>
-              <p>当前正文已更新。可保留已有章纲和创作意图，基于最新正文开启新一轮。</p>
+              <p>章节已更新。正式章纲有改动时，新一轮会以最新保存的章纲为准。</p>
               <button type="button" disabled={Boolean(busyAction)}
                 onClick={() => { void recoverConflict({ authorText: '' }) }}>
                 刷新正文并重新检查
@@ -948,19 +1032,60 @@ export function ChapterProductionDialog({
 
           {loading ? (
             <div className="chapter-production-dialog-loading" role="status">正在恢复本章的章纲、候选和任务进度…</div>
+          ) : needsOutline ? (
+            <section className="chapter-production-workbench" aria-labelledby="chapter-outline-title">
+              <header className="chapter-production-heading">
+                <h2 id="chapter-outline-title">{chapter.title}</h2>
+                <span>正式正文 · 版本 {chapter.revision}</span>
+              </header>
+              <div className="chapter-production-summary">
+                <section>
+                  <h3>章纲</h3>
+                  <div className="chapter-production-outline-fields">
+                    {outlineFieldMeta.map(({ key, label }) => (
+                      <label key={key}>{label}<textarea rows={2} value={outlineDraft[key]} readOnly /></label>
+                    ))}
+                  </div>
+                  <p>先生成 AI 章纲候选，再在这里调整并保存。补充要求请填写上方“本章创作意图”。</p>
+                </section>
+                <section className="chapter-production-preflight">
+                  <h3>写前检查</h3>
+                  <ul>{preflight.checks.map((check) => (
+                    <li key={check.id} data-state={check.state}>
+                      <span>{check.state === 'passed' ? '已有' : '待拟'}</span>
+                      <div><strong>{check.label}</strong><small>{check.detail}</small></div>
+                    </li>
+                  ))}</ul>
+                </section>
+              </div>
+              <section className="chapter-production-generate" aria-label="拟定本章章纲">
+                <div>
+                  <strong>先拟章纲，确认后再起草正文</strong>
+                  <p>章纲候选不会自动写入正式章纲或正文。</p>
+                </div>
+                <ModelAction task="chapter_brief" ref={firstOutlineButton} className="chapter-production-primary"
+                  disabled={hasConflict || isGenerating} onClick={() => { void prepareOutline() }}>
+                  先拟本章章纲
+                </ModelAction>
+              </section>
+            </section>
           ) : snapshot ? (
             <ChapterProductionWorkbench
+              key={snapshot.production.id}
+              adopted={Boolean(adopted)}
               chapterTitle={chapter.title}
+              emptyBriefFields={outlineFieldMeta.filter(({ apiKey }) => !chapter[apiKey]?.trim()).map(({ label }) => label)}
+              outlineResultId={outlineCandidate?.current_version.source_job_id ?? undefined}
               chapterRevision={chapter.revision}
               officialText={chapter.content}
               outline={outlineDraft}
               preflight={preflight}
               candidates={candidates}
               initialFocus={initialFocus}
-              isGenerating={Boolean(activeJobStates.has(activeJob?.state ?? '') || pending || busyAction)}
+              isGenerating={isGenerating}
               conflict={hasConflict ? {
                 latestChapterRevision: chapter.revision,
-                message: `这一轮基于正文 v${snapshot.production.base_chapter_revision}，当前已是 v${chapter.revision}。`,
+                message: `这一轮基于正文版本 ${snapshot.production.base_chapter_revision}，当前已是版本 ${chapter.revision}。`,
               } : null}
               onGenerate={() => withProductionError(prepareGeneration)}
               onOutlineChange={setOutlineDraft}

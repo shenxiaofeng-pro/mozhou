@@ -230,8 +230,13 @@ def test_author_confirmed_production_feedback_and_archive_journey(
             "expected_candidate_revision": edited_version["revision"],
             "expected_candidate_content_sha256": edited_version["content_sha256"],
         })
-        assert len(review["findings"]) == 7
-        assert adapter.review_calls == 7
+        assert sorted(item["dimension"] for item in review["findings"]) == [
+            "character", "format", "realism", "rebirth_logic", "serial_rhythm", "serial_rhythm", "style",
+        ]
+        rhythm = [item["summary"] for item in review["findings"] if item["dimension"] == "serial_rhythm"]
+        assert any("缺少读者承诺、情绪回报" in summary for summary in rhythm)
+        assert any("章尾拉力" in summary for summary in rhythm)
+        assert adapter.review_calls == 5
         outcome = _post(client, f"{candidate_url}/adopt", {
             "expected_candidate_revision": edited_version["revision"],
             "expected_candidate_content_sha256": edited_version["content_sha256"],
@@ -248,6 +253,9 @@ def test_author_confirmed_production_feedback_and_archive_journey(
         reviewing = _post(client, f"/api/chapters/{chapter['id']}/transition", {
             "target_status": "reviewing", "expected_revision": adopted["revision"],
         })
+        _post(client, f"/api/projects/{project_id}/story-entities", {
+            "kind": "character", "name": "沈砚",
+        }, status=201)
         approved = _post(client, f"/api/chapters/{chapter['id']}/transition", {
             "target_status": "approved",
             "expected_revision": reviewing["revision"],

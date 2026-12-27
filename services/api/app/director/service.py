@@ -227,6 +227,7 @@ class DirectorService:
             result.idea,
             candidate,
             request.expected_blueprint_revision,
+            adopt_title=request.adopt_title,
             creative_safety=task_input.creative_safety,
         )
         if self.plan_rebase is not None:

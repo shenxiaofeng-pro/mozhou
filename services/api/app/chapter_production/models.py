@@ -515,7 +515,7 @@ class AdoptCandidateRequest(CandidateGuard):
 
 
 class RejectCandidateRequest(CandidateGuard):
-    reason: str = Field(min_length=1, max_length=1_000)
+    reason: str = Field(default="", max_length=1_000)
     idempotency_key: str = Field(min_length=8, max_length=160)
 
 
@@ -559,6 +559,7 @@ class AdapterReviewResult(BaseModel):
 
 
 class ChapterProductionOutboundPreview(BaseModel):
+    estimated_calls: int = Field(ge=1)
     purpose: CreativeContextPurpose
     profile_id: str | None = None
     profile_name: str

@@ -6,6 +6,7 @@ from app.continuity import build_continuity_issues
 from app.models import (
     Chapter,
     ContinuityIssueKind,
+    KnowledgeStatus,
     ReviewDimension,
     ReviewEvidence,
     ReviewEvidenceKind,
@@ -15,6 +16,7 @@ from app.models import (
     Workspace,
 )
 
+LOCAL_RULES_VERSION = "review-rules-v2"
 LOCAL_REVIEW_DIMENSIONS = frozenset(
     {ReviewDimension.CONTINUITY, ReviewDimension.SERIAL_RHYTHM}
 )
@@ -110,14 +112,17 @@ def build_local_findings(
                     kind=ReviewEvidenceKind.STRUCTURED,
                     source_type="continuity_issue",
                     source_id=issue.id,
-                    label="；".join(issue.source_labels) or issue.title,
+                    label=("；".join(issue.source_labels) or issue.title)[:240],
                 )
             ],
-            explanation=issue.detail,
+            explanation=(
+                f"第 {target.chapter_number} 章相关记录：{issue.detail.rstrip('。')}。"
+                if dimension == ReviewDimension.CONTINUITY else issue.detail
+            ),
             suggestion=_rule_suggestion(issue.kind),
             confidence=0.95,
         )
-        for issue in build_continuity_issues(workspace)
+        for issue in build_continuity_issues(workspace, target=target)
         if issue.kind in allowed_kinds
     ]
     if dimension == ReviewDimension.CONTINUITY:
@@ -138,7 +143,7 @@ def _knowledge_leakage_findings(
 ) -> list[ReviewFinding]:
     findings: list[ReviewFinding] = []
     for knowledge in workspace.future_knowledge:
-        if knowledge.status.value == "valid":
+        if knowledge.status == KnowledgeStatus.VALID:
             continue
         excerpt = knowledge.content[:240]
         start = target.content.find(excerpt)
@@ -164,8 +169,9 @@ def _knowledge_leakage_findings(
                 title="正文使用了已失效或待复核的未来知识",
                 evidence=[evidence],
                 explanation=(
-                    f"该信息对应 {knowledge.future_year} 年知识，当前状态为"
-                    f" {knowledge.status.value}，不能继续当作确定事实。"
+                    f"第 {target.chapter_number} 章引用的这条关于 {knowledge.future_year} 年的信息"
+                    f"{'已失效' if knowledge.status == KnowledgeStatus.INVALID else '仍待复核'}，"
+                    "不能继续当作确定事实。"
                 ),
                 suggestion="删除确定性断言，或先完成未来知识复核并说明人物当前为何仍能知道。",
                 confidence=1.0,
@@ -209,8 +215,10 @@ def _future_fact_leakage_findings(
                         label=f"事实来源：第 {source_number} 章",
                     )
                 ],
-                explanation=f"该正式事实的来源章节是第 {source_number} 章，晚于当前章节。",
-                suggestion="删除提前泄漏，或把事实成立的因果过程提前并重新确认 Canon。",
+                explanation=(
+                    f"第 {target.chapter_number} 章引用的正式事实在第 {source_number} 章才成立。"
+                ),
+                suggestion="删除提前泄漏，或把事实成立的因果过程提前并重新确认正式事实。",
                 confidence=1.0,
             )
         )
@@ -243,13 +251,17 @@ def _rhythm_window_findings(
                         label="章纲字段：章尾悬念为空",
                     )
                 ],
-                explanation="连载章结束后没有留下下一章必须回答的问题或行动压力。",
+                explanation=f"第 {target.chapter_number} 章结尾没有留下下一章必须回答的问题或行动压力。",
                 suggestion="补一个由本章因果自然产生的新信息、选择或迫近风险。",
                 confidence=0.98,
             )
         )
     hooks = [item.ending_cliffhanger.strip() for item in review_window]
-    if len(hooks) >= 3 and hooks[-1] and len(set(hooks[-3:])) == 1:
+    if (
+        len(hooks) >= 3 and review_window[-1].id == target.id
+        and hooks[-1] and len(set(hooks[-3:])) == 1
+    ):
+        span = f"第 {review_window[-3].chapter_number}–{target.chapter_number} 章"
         findings.append(
             make_finding(
                 job_id=job_id,
@@ -265,10 +277,10 @@ def _rhythm_window_findings(
                         kind=ReviewEvidenceKind.STRUCTURED,
                         source_type="rhythm_window",
                         source_id=target.id,
-                        label=f"第 {review_window[-3].chapter_number}–{target.chapter_number} 章：{hooks[-1]}",
+                        label=f"{span}：{hooks[-1]}"[:240],
                     )
                 ],
-                explanation="相同的章尾拉力连续重复，会削弱升级感和点击下一章的理由。",
+                explanation=f"{span}都以“{hooks[-1]}”收尾，削弱了悬念的升级感。",
                 suggestion="保留主线压力，但把当前章结尾改为新的信息差、代价或不可逆选择。",
                 confidence=0.99,
             )

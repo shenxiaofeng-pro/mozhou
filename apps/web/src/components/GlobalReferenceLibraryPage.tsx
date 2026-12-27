@@ -365,8 +365,8 @@ export function GlobalReferenceLibraryPage({
     const impact = await api.getReferenceWorkImpact(work.id)
     const projectNames = impact.projects.map((project) => `《${project.title}》`).join('、') || '无'
     const retainedAssets = impact.retained_craft_asset_count === undefined
-      ? '旧版服务未返回保留数量；已有抽象模式、证据哈希和旧应用蓝图不会随原文删除。'
-      : `${impact.retained_craft_asset_count} 张抽象模式素材及其证据哈希会保留；旧应用蓝图也会保留。`
+      ? '旧版服务未返回保留数量；已有抽象模式、证据校验信息和旧应用蓝图不会随原文删除。'
+      : `${impact.retained_craft_asset_count} 张抽象模式素材及其证据校验信息会保留；旧应用蓝图也会保留。`
     const affectedJobs = impact.affected_craft_job_count === undefined
       ? '运行中拆解任务的影响数量未知，请先在任务中心确认。'
       : impact.affected_craft_job_count > 0
@@ -423,7 +423,7 @@ export function GlobalReferenceLibraryPage({
 
       <section className="global-library-hero">
         <div>
-          <p>AUTHOR MATERIAL HARBOR</p>
+          <p>跨作品资料</p>
           <h1>全局资料码头</h1>
           <span>原文只泊一次；结构规律与现实证据按需装入不同作品。</span>
         </div>
@@ -468,7 +468,7 @@ export function GlobalReferenceLibraryPage({
         ) : (
           <div className="global-preview-passport">
             <div className="passport-spine"><span>{preview.source_format.toUpperCase()}</span><strong>{Math.round(preview.encoding_confidence * 100)}%</strong></div>
-            <div><small>来源护照 · {preview.source_encoding}</small><pre>{preview.preview}</pre><p>{preview.total_characters.toLocaleString('zh-CN')} 字 · 指纹 {preview.content_sha256.slice(0, 12)}{preview.page_count ? ` · ${preview.page_count} 页` : ''}</p></div>
+            <div><small>来源护照 · {preview.source_encoding}</small><pre>{preview.preview}</pre><p>{preview.total_characters.toLocaleString('zh-CN')} 字{preview.page_count ? ` · ${preview.page_count} 页` : ''}</p></div>
             {preview.import_state === 'needs_review' ? <label><input type="checkbox" checked={confirmUncertain} onChange={(event) => setConfirmUncertain(event.target.checked)} />预览与原文件一致，确认当前编码</label> : null}
             <button className="global-primary-action" type="button" disabled={isBusy || (preview.import_state === 'needs_review' && !confirmUncertain)} onClick={() => { void importAsset() }}>{assetKind === 'reference' ? '收入全局拆书库' : '入库并生成候选资料卡'}</button>
           </div>
@@ -480,7 +480,7 @@ export function GlobalReferenceLibraryPage({
       <section className="global-pattern-vault" aria-labelledby="global-pattern-vault-title">
         <header>
           <div>
-            <small>CRAFT PATTERN VAULT · 只列摘要</small>
+            <small>写作技法摘要</small>
             <h2 id="global-pattern-vault-title">可跨作品装入的写作模式素材</h2>
             <p>这里保存的是不可变的阶段卡、单书演变与融合素材。展开时才读取技法与抽象证据，不读取参考原文。</p>
           </div>
@@ -586,7 +586,7 @@ export function GlobalReferenceLibraryPage({
 
       <section className="global-harbor-grid">
         <div className="global-asset-column">
-          <header><small>REFERENCE BERTHS</small><h2>参考作品泊位</h2></header>
+          <header><small>拆书原文</small><h2>参考作品泊位</h2></header>
           <label className="global-target-project">当前装船目标<select value={targetProjectId} onChange={(event) => changeTargetProject(event.target.value)}><option value="">选择作品</option>{projects.map((project) => <option value={project.id} key={project.id}>{project.title}</option>)}</select></label>
           {works.map((work) => {
             const linked = Boolean(targetProjectId && work.project_ids.includes(targetProjectId))
@@ -594,7 +594,7 @@ export function GlobalReferenceLibraryPage({
               <div className="passport-spine"><span>{work.source_format.toUpperCase()}</span><strong>{work.segments.length}</strong><small>段</small></div>
               <div className="passport-body">
                 <header><div><small>{rightsLabels[work.rights_basis]} · {work.source_encoding}</small><h3>{work.title}</h3></div><span>{work.total_characters.toLocaleString('zh-CN')} 字</span></header>
-                <p>内容指纹 {work.content_sha256.slice(0, 12)} · 编码置信度 {Math.round(work.encoding_confidence * 100)}%{work.source_spans.length ? ` · ${work.source_spans.length} 个页码来源` : ''}</p>
+                <p>编码置信度 {Math.round(work.encoding_confidence * 100)}%{work.source_spans.length ? ` · ${work.source_spans.length} 个页码来源` : ''}</p>
                 {work.duplicate_of_id ? <p className="duplicate-candidate">内容与库内资产重复；权利声明未自动合并。</p> : null}
                 <div className="passport-projects">{work.project_ids.length ? work.project_ids.map((id) => <span key={id}>{projectById.get(id)?.title ?? '已关联作品'}</span>) : <span>尚未装入作品</span>}</div>
                 <footer><button type="button" disabled={!targetProjectId || isBusy} onClick={() => { void toggleProjectLink(work) }}>{linked ? '从目标作品卸下' : '装入目标作品'}</button><button className="danger-quiet" type="button" onClick={() => { void purgeWork(work).catch((caught) => setError(caught instanceof Error ? caught.message : '清理失败')) }}>查看影响并清理</button></footer>
@@ -605,12 +605,12 @@ export function GlobalReferenceLibraryPage({
         </div>
 
         <aside className="global-source-column">
-          <header><small>REALITY ANCHORS</small><h2>现实资料锚点</h2></header>
+          <header><small>研究素材</small><h2>现实资料锚点</h2></header>
           {documents.map((document) => <article key={document.id}>
             <div><span>{document.source_format.toUpperCase()}</span><small>{document.source_encoding}</small></div>
             <h3>{document.title}</h3>
-            <p>{document.total_characters.toLocaleString('zh-CN')} 字 · {document.source_spans.length ? `${document.source_spans.length} 个页码来源` : '字符范围来源'}</p>
-            <code>{document.content_sha256.slice(0, 12)}</code>
+            <p>{document.total_characters.toLocaleString('zh-CN')} 字 · {document.source_spans.length ? `${document.source_spans.length} 个页码来源` : '原文范围来源'}</p>
+            <details><summary>查看技术详情</summary><code>{document.content_sha256}</code></details>
             <button type="button" disabled={!targetProjectId || isBusy} onClick={() => { void applyDocument(document) }}>为目标作品生成候选卡</button>
             <button className="danger-quiet" type="button" onClick={() => { void purgeDocument(document).catch((caught) => setError(caught instanceof Error ? caught.message : '清理失败')) }}>清理原文</button>
           </article>)}

@@ -23,6 +23,49 @@ from app.writing_patterns.models import (
 WRITING_PATTERN_COMPILER_VERSION = "writing-pattern-compiler-v1"
 
 
+_DIMENSION_LABELS = {
+    CraftPatternDimension.ERA: "时代与世界阶段",
+    CraftPatternDimension.CORE_DESIRE: "核心欲望",
+    CraftPatternDimension.CONFLICT_CAUSALITY: "冲突因果",
+    CraftPatternDimension.RESOURCE_SYSTEM: "资源体系",
+    CraftPatternDimension.KEY_SCENE_SEQUENCE: "关键场景顺序",
+    CraftPatternDimension.ENDING: "阶段与最终结局",
+    CraftPatternDimension.HOOK_MECHANICS: "开篇与章末钩子",
+    CraftPatternDimension.PROMISE_PAYOFF_CADENCE: "承诺与兑现节奏",
+    CraftPatternDimension.EMOTIONAL_RHYTHM: "情绪回报",
+    CraftPatternDimension.INFORMATION_REVEAL: "信息揭示",
+    CraftPatternDimension.FORESHADOWING_CYCLE: "伏笔回收",
+    CraftPatternDimension.SCENE_DESIGN: "场景设计",
+    CraftPatternDimension.POV_NARRATIVE_DISTANCE: "视角与叙事距离",
+    CraftPatternDimension.EXPRESSION_PARAMETERS: "表达参数",
+    CraftPatternDimension.POWER_PROGRESSION: "能力与升级阶梯",
+}
+
+
+def _rule_name(ordinal: int, dimension: CraftPatternDimension) -> str:
+    return f"写作规则 {ordinal:03d} · {_DIMENSION_LABELS[dimension]}"
+
+
+def legacy_profile(profile: ModelSafeWritingPatternProfile) -> ModelSafeWritingPatternProfile:
+    """Keep the v1 fingerprint representation independent of localized labels."""
+    return profile.model_copy(update={
+        "rules": [
+            rule.model_copy(update={"name": f"写作规则 {index:03d} · {rule.dimension.value}"})
+            for index, rule in enumerate(profile.rules, 1)
+        ]
+    })
+
+
+def fingerprint_profile(profile: ModelSafeWritingPatternProfile) -> str:
+    # Normalize only the exact compiler output. Altered or mixed names must fail validation.
+    if all(
+        rule.name == _rule_name(index, rule.dimension)
+        for index, rule in enumerate(profile.rules, 1)
+    ):
+        profile = legacy_profile(profile)
+    return canonical_sha256(profile.model_dump(mode="json"))
+
+
 class InvalidConflictDecisionError(ValueError):
     pass
 
@@ -322,7 +365,7 @@ def compile_writing_pattern_profile(
             ModelSafeWritingPatternRule(
                 source_content_sha256=source.asset_content_sha256,
                 dimension=source.dimension,
-                name=f"写作规则 {ordinal:03d} · {source.dimension.value}",
+                name=_rule_name(ordinal, source.dimension),
                 transferable_rule=source.transferable_rule,
                 adaptation_risk=source.adaptation_risk,
                 purpose=source.purpose,
@@ -341,7 +384,7 @@ def compile_writing_pattern_profile(
         safety_basis=safety_basis,
         rules=rules,
     )
-    fingerprint = canonical_sha256(profile.model_dump(mode="json"))
+    fingerprint = fingerprint_profile(profile)
     return CompiledWritingPatternProfile(
         model_safe_profile=profile,
         conflicts=conflicts,

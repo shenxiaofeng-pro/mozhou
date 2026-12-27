@@ -1,5 +1,5 @@
+import { formatCost, jobLabel } from './authorLabels'
 import type {
-  AiStatus,
   Job,
   TopicDecisionCandidate,
   TopicDecisionCandidateSet,
@@ -11,9 +11,10 @@ import type {
 } from '@mozhou/contracts'
 import { useEffect, useState } from 'react'
 
+import { ModelAction } from './ModelAction'
 import { ApiError, api } from '../api'
 import { useUnsavedChangesGuard, type NavigationGuard } from '../useUnsavedChangesGuard'
-import { ModelSettingsPanel } from './ModelSettingsPanel'
+import { useAiStatus } from '../hooks/useAiStatus'
 
 interface TopicDecisionWorkbenchProps {
   workspace: WorkspaceSummary
@@ -87,10 +88,6 @@ function sameFieldValue(
   field: TopicDecisionField,
 ): boolean {
   return displayFieldValue(left, field) === displayFieldValue(right, field)
-}
-
-function formatCost(value: number | null): string {
-  return value === null ? '当前模型未配置价格' : `$${(value / 1_000_000).toFixed(4)}`
 }
 
 function initialSelections(result: TopicDecisionCandidateSet, locks: Record<TopicDecisionField, boolean>) {
@@ -211,8 +208,7 @@ export function TopicDecisionWorkbench({
     initialTopic?.locks ?? {} as Record<TopicDecisionField, boolean>,
   )
   const [authorIntent, setAuthorIntent] = useState('')
-  const [aiStatus, setAiStatus] = useState<AiStatus | null>(null)
-  const [settingsOpen, setSettingsOpen] = useState(false)
+  const aiStatus = useAiStatus('review')
   const [regenerationField, setRegenerationField] = useState<TopicDecisionField>('premise')
   const [preview, setPreview] = useState<TopicDecisionOutboundPreview | null>(null)
   const [externalConfirmed, setExternalConfirmed] = useState(false)
@@ -243,18 +239,9 @@ export function TopicDecisionWorkbench({
   useEffect(() => {
     let active = true
     const restore = async () => {
-      const [statusResult, jobsResult] = await Promise.allSettled([
-        api.getAiStatus(),
-        api.listJobs(workspace.project.id),
-      ])
+      const jobs = await api.listJobs(workspace.project.id).catch(() => [])
       if (!active) return
-      if (statusResult.status === 'fulfilled') {
-        setAiStatus(statusResult.value)
-      } else {
-        setError(statusResult.reason instanceof Error ? statusResult.reason.message : '无法读取 AI 模型状态')
-      }
-      if (jobsResult.status !== 'fulfilled') return
-      const latestTopicJob = jobsResult.value.find((job) => job.kind === 'topic_decision')
+      const latestTopicJob = jobs.find((job) => job.kind === 'topic_decision')
       if (!latestTopicJob) return
       if (latestTopicJob.state === 'succeeded') {
         try {
@@ -285,11 +272,12 @@ export function TopicDecisionWorkbench({
     let stopped = false
     let timer: number | undefined
     const poll = async () => {
+      let finished = false
       try {
         const job = await api.getJob(activeJobId)
         if (stopped) return
-        setActiveJob(job)
         if (job.state === 'succeeded') {
+          finished = true
           const result = await api.getTopicDecisionCandidates(job.id)
           if (stopped) return
           setCandidateSet(result)
@@ -305,13 +293,18 @@ export function TopicDecisionWorkbench({
             : '已生成 3 个选题方案，请逐字段比较。')
           return
         }
+        setActiveJob(job)
         if (terminalJobStates.has(job.state)) {
+          setNotice(null)
           setError(job.error_message ?? '选题任务已中断，可重试或去任务中心查看。')
           return
         }
         timer = window.setTimeout(poll, 700)
       } catch (caught) {
-        if (!stopped) setError(caught instanceof Error ? caught.message : '无法读取选题任务')
+        if (!stopped) {
+          if (finished) setActiveJob(null)
+          setError(caught instanceof Error ? caught.message : '无法读取选题任务')
+        }
       }
     }
     void poll()
@@ -573,7 +566,7 @@ export function TopicDecisionWorkbench({
     setError(null)
     try {
       setActiveJob(await api.cancelJob(activeJob.id))
-      setNotice('已请求停止选题任务；已有草稿不会改变。')
+      setNotice(null)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '无法停止任务')
     } finally {
@@ -587,7 +580,7 @@ export function TopicDecisionWorkbench({
     setError(null)
     try {
       setActiveJob(await api.retryJob(activeJob.id))
-      setNotice('已从断点重试选题任务。')
+      setNotice(null)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '无法重试任务')
     } finally {
@@ -613,7 +606,7 @@ export function TopicDecisionWorkbench({
 
       <section className="topic-workbench-hero" aria-labelledby="topic-workbench-title">
         <div>
-          <p>EDITORIAL DECISION / REVISION {topic.revision}</p>
+          <p>选题单 · {topic.revision ? `第 ${topic.revision} 版` : '初稿'}</p>
           <h1 id="topic-workbench-title">你定方向，AI 提方案</h1>
           <span>{nextActionCopy(workspace.next_action)}</span>
         </div>
@@ -650,8 +643,8 @@ export function TopicDecisionWorkbench({
 
           <section id="topic-stage-draft" className="topic-stage topic-draft-stage" aria-labelledby="topic-draft-heading">
             <header>
-              <div><small>STAGE 01 · HUMAN DECISION</small><h2 id="topic-draft-heading">先写你的选题判断</h2></div>
-              <span>{hasUnsavedChanges ? `${changedFields.length} 项内容待保存` : '已与服务端同步'}</span>
+              <div><small>第一步 · 定方向</small><h2 id="topic-draft-heading">先写你的选题判断</h2></div>
+              <span>{hasUnsavedChanges ? `${changedFields.length} 项内容待保存` : '已保存到本机'}</span>
             </header>
             <p className="topic-stage-intro">字段右侧的“锁定”表示 AI 后续不能改这一项。你可以全程手写，也可以只把难想的部分交给 AI。</p>
             <div className="topic-field-grid">
@@ -674,7 +667,6 @@ export function TopicDecisionWorkbench({
                     rows={compact ? 2 : 4}
                     maxLength={maxLength}
                     readOnly={locks[field]}
-                    placeholder={prompt}
                     onChange={(event) => setDraft((current) => current ? updateFieldValue(current, field, event.target.value) : current)}
                   />
                   <small>{prompt}</small>
@@ -683,22 +675,16 @@ export function TopicDecisionWorkbench({
             </div>
             {invalidListField ? <p className="topic-inline-warning" role="alert">“{invalidListField.label}”中有一条超过 500 字，请拆成更短的条目后保存。</p> : null}
             <footer>
-              <span>{hasUnsavedChanges ? '保存后，AI 才会读取这一版。' : `版本 ${topic.revision} · 可以生成候选。`}</span>
+              <span>{hasUnsavedChanges ? '保存后，AI 才会读取这一版。' : `草稿已保存，可以生成候选。`}</span>
               <button type="button" disabled={busy || !hasUnsavedChanges || invalidListField !== undefined} onClick={() => { void saveDraft() }}>保存选题草稿</button>
             </footer>
           </section>
 
           <section id="topic-stage-ai" className="topic-stage topic-ai-stage" aria-labelledby="topic-ai-heading">
             <header>
-              <div><small>STAGE 02 · AI PROPOSALS</small><h2 id="topic-ai-heading">让 AI 提三种方案</h2></div>
-              <span>{aiStatus?.configured ? `${aiStatus.profile_name ?? aiStatus.provider} · ${aiStatus.model}` : '模型尚未配置'}</span>
+              <div><small>第二步 · 出方案</small><h2 id="topic-ai-heading">让 AI 提三种方案</h2></div>
+              <span>{aiStatus?.configured ? `${aiStatus.profile_name ?? '当前线路'} · ${aiStatus.model}` : '尚未连接模型'}</span>
             </header>
-            {aiStatus && !aiStatus.configured ? (
-              <div className="topic-ai-setup">
-                <div><strong>先接入你的 AI 模型</strong><p>配置只保存在本机；密钥不会写进作品或导出包。</p></div>
-                <button type="button" onClick={() => setSettingsOpen(true)}>打开模型线路台</button>
-              </div>
-            ) : null}
             <label className="topic-author-intent">
               这轮特别想让 AI 解决什么？
               <textarea
@@ -714,13 +700,13 @@ export function TopicDecisionWorkbench({
               />
             </label>
             <div className="topic-ai-actions">
-              <button
+              <ModelAction task="review"
                 type="button"
-                disabled={busy || hasUnsavedChanges || activeJob !== null || aiStatus?.configured !== true}
+                disabled={busy || hasUnsavedChanges || activeJob !== null}
                 onClick={() => { void showCandidatePreview(null) }}
               >
                 预览完整选题候选
-              </button>
+              </ModelAction>
               <label>
                 只重生成一个未锁字段
                 <select
@@ -735,15 +721,15 @@ export function TopicDecisionWorkbench({
                   {availableRegenerationFields.map(({ field, label }) => <option key={field} value={field}>{label}</option>)}
                 </select>
               </label>
-              <button
+              <ModelAction task="review"
                 type="button"
-                disabled={busy || hasUnsavedChanges || activeJob !== null || availableRegenerationFields.length === 0 || aiStatus?.configured !== true}
+                disabled={busy || hasUnsavedChanges || activeJob !== null || availableRegenerationFields.length === 0}
                 onClick={() => { if (effectiveRegenerationField) void showCandidatePreview(effectiveRegenerationField) }}
               >
                 预览局部候选
-              </button>
+              </ModelAction>
             </div>
-            {hasUnsavedChanges ? <p className="topic-inline-warning">请先保存 Stage 01 的修改，避免 AI 读取旧版本。</p> : null}
+            {hasUnsavedChanges ? <p className="topic-inline-warning">请先保存选题草稿的修改，避免 AI 读取旧版本。</p> : null}
 
             {preview ? (
               <aside className="topic-outbound-preview" aria-label="AI 外发范围与费用">
@@ -755,7 +741,7 @@ export function TopicDecisionWorkbench({
                   <div><dt>模型</dt><dd>{preview.profile_name} · {preview.model}</dd></div>
                   <div><dt>内容范围</dt><dd>{preview.content_scope}</dd></div>
                   <div><dt>数据类型</dt><dd>{preview.data_types.join('、')}</dd></div>
-                  <div><dt>预计调用</dt><dd>{preview.estimated_calls} 次 · 约 {preview.character_count.toLocaleString()} 字符</dd></div>
+                  <div><dt>预计调用</dt><dd>{preview.estimated_calls} 次 · 约 {preview.character_count.toLocaleString()} 字</dd></div>
                 </dl>
                 <label className="topic-external-confirmation">
                   <input
@@ -765,16 +751,22 @@ export function TopicDecisionWorkbench({
                   />
                   我已检查以上范围，并确认把这一版选题信息发送给当前 AI 服务。
                 </label>
-                <button type="button" disabled={busy || !externalConfirmed} onClick={() => { void startCandidateJob() }}>
-                  确认外发并生成 3 个候选
-                </button>
+                <ModelAction task="review" type="button" disabled={busy || !externalConfirmed} onClick={() => { void startCandidateJob() }}>
+                  确认发送并开始
+                </ModelAction>
               </aside>
             ) : null}
 
             {activeJob ? (
               <aside className="topic-job-status" aria-live="polite">
-                <header><div><small>AI 正在工作</small><h3>{activeJob.current_step || '正在生成选题候选'}</h3></div><strong>{progress}%</strong></header>
+                {terminalJobStates.has(activeJob.state) ? (
+                  <header><strong>{jobLabel(activeJob)}</strong>
+                    {activeJob.error_message && error !== activeJob.error_message ? <p role="alert">{activeJob.error_message}</p> : null}
+                  </header>
+                ) : <>
+                <header><div><small>AI 正在工作</small><h3>{jobLabel(activeJob)}</h3></div><strong>{progress}%</strong></header>
                 <progress max={100} value={progress}>{progress}%</progress>
+                </>}
                 <p>{activeJob.completed_calls} / {activeJob.estimated_calls} 次调用 · 原选题草稿保持不变</p>
                 <div>
                   {terminalJobStates.has(activeJob.state) ? (
@@ -790,11 +782,11 @@ export function TopicDecisionWorkbench({
 
           <section id="topic-stage-compare" className="topic-stage topic-compare-stage" aria-labelledby="topic-compare-heading">
             <header>
-              <div><small>STAGE 03 · FIELD-BY-FIELD REVIEW</small><h2 id="topic-compare-heading">并排比较，只拿有用的部分</h2></div>
+              <div><small>第三步 · 逐项取舍</small><h2 id="topic-compare-heading">并排比较，只拿有用的部分</h2></div>
               <span>{candidateSet ? `${candidateSet.candidates.length} 个候选` : '等待候选'}</span>
             </header>
             {!candidateSet ? (
-              <div className="topic-empty-candidates"><strong>候选区还是空的</strong><p>你可以直接手写并确认；需要 AI 时，先在 Stage 02 查看外发范围和费用。</p></div>
+              <div className="topic-empty-candidates"><strong>候选区还是空的</strong><p>你可以直接手写并确认；需要 AI 时，先到第二步查看外发范围和费用。</p></div>
             ) : (
               <>
                 {candidateIsStale ? (
@@ -828,7 +820,7 @@ export function TopicDecisionWorkbench({
 
           <section id="topic-stage-confirm" className="topic-stage topic-confirm-stage" aria-labelledby="topic-confirm-heading">
             <header>
-              <div><small>STAGE 04 · AUTHOR SIGN-OFF</small><h2 id="topic-confirm-heading">最后由你确认选题</h2></div>
+              <div><small>第四步 · 定稿</small><h2 id="topic-confirm-heading">最后由你确认选题</h2></div>
               <span>{isCurrentConfirmation ? '已签字' : '等待作者'}</span>
             </header>
             <div className="topic-confirm-summary">
@@ -862,15 +854,6 @@ export function TopicDecisionWorkbench({
           </section>
         </div>
       </div>
-      <ModelSettingsPanel
-        open={settingsOpen}
-        status={aiStatus}
-        onClose={() => setSettingsOpen(false)}
-        onStatusChanged={(status) => {
-          setAiStatus(status)
-          setError(null)
-        }}
-      />
     </main>
   )
 }

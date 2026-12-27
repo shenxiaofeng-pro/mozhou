@@ -10,15 +10,13 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 from app.database import Database
+from app.manuscript.chapters import insert_chapter
 from app.models import (
-    ChapterStatus,
-    ChapterVersionSource,
     ConfirmManuscriptImportRequest,
     ManuscriptExport,
     Workspace,
 )
 from app.repository import NotFoundError, ProjectRepository, now_iso
-from app.review.repository import ReviewRepository
 
 
 class ManuscriptService:
@@ -81,40 +79,18 @@ class ManuscriptService:
                         content = (
                             f"{request.unrecognized_text.rstrip()}\n\n{content.lstrip()}".strip()
                         )
-                    connection.execute(
-                        """
-                        INSERT INTO chapters (
-                            id, project_id, volume_id, volume_number, chapter_number,
-                            sort_key, title, content, reader_promise, opening_hook,
-                            state_change, emotional_payoff, ending_cliffhanger,
-                            status, revision, deleted_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '', ?, 0, NULL, ?)
-                        """,
-                        (
-                            chapter_id,
-                            project_id,
-                            volume_id,
-                            volume_number,
-                            chapter_number,
-                            volume_chapter_number * 1024,
-                            imported.title,
-                            content,
-                            (
-                                ChapterStatus.DRAFTED.value
-                                if content.strip()
-                                else ChapterStatus.PLANNED.value
-                            ),
-                            timestamp,
-                        ),
-                    )
-                    ReviewRepository.append_chapter_version(
+                    insert_chapter(
                         connection,
                         chapter_id=chapter_id,
-                        chapter_revision=0,
+                        project_id=project_id,
+                        volume_id=volume_id,
+                        volume_number=volume_number,
+                        chapter_number=chapter_number,
+                        sort_key=volume_chapter_number * 1024,
+                        title=imported.title,
                         content=content,
-                        source=ChapterVersionSource.INITIAL,
                         source_id=request.source_sha256,
-                        created_at=timestamp,
+                        timestamp=timestamp,
                     )
         return self.projects.get_workspace(project_id)
 

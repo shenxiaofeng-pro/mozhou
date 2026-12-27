@@ -754,3 +754,27 @@ it('uses the frozen chapter-production routes and forwards every revision guard'
     && String((init as RequestInit).body).includes('"context_packet_sha256"')
   ))).toBe(true)
 })
+
+it('forgets the browser binding on destination changes and uses the same removal boundary on desktop', async () => {
+  const profileId = 'c444fca8-8f4e-4f7e-84f4-fe3c80c20859'
+  const status = {
+    configured: false, provider: 'unavailable' as const, model: '', key_source: null,
+    profile_id: null, profile_name: null,
+  }
+  vi.mocked(isTauri).mockReturnValue(false)
+  const activate = vi.spyOn(api, 'activateAiProfile').mockResolvedValue({ ...status, configured: true })
+  vi.spyOn(api, 'deactivateOneAiProfile').mockResolvedValue(status)
+  await aiCredentialStore.storeAndActivate(profileId, 'old-browser-key')
+  await aiCredentialStore.delete(profileId)
+  await expect(aiCredentialStore.activateSaved(profileId)).rejects.toThrow('重新输入')
+  expect(activate).toHaveBeenCalledOnce()
+
+  vi.mocked(isTauri).mockReturnValue(true)
+  vi.mocked(invoke)
+    .mockResolvedValueOnce({ profileId, stored: false, active: false })
+    .mockResolvedValueOnce({ profileId, stored: true, active: true })
+  await aiCredentialStore.delete(profileId)
+  expect(invoke).toHaveBeenLastCalledWith('delete_ai_credential', { profileId })
+  await aiCredentialStore.storeAndActivate(profileId, 'new-key')
+  expect(invoke).toHaveBeenLastCalledWith('store_ai_credential', { profileId, apiKey: 'new-key' })
+})

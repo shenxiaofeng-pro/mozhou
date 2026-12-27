@@ -10,6 +10,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.database import Database
+from app.manuscript.word_count import manuscript_word_count
 from app.repository import NotFoundError, StaleRevisionError, now_iso
 
 
@@ -193,7 +194,7 @@ class AuthorProductivityService:
         previous: dict[str, int] = {}
         for row in versions:
             chapter_id = str(row["chapter_id"])
-            current = len(str(row["content"]).replace(" ", ""))
+            current = manuscript_word_count(str(row["content"]))
             if bool(row["is_candidate"]):
                 continue
             delta = current - previous.get(chapter_id, 0)

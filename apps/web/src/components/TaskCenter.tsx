@@ -1,3 +1,4 @@
+import { authorLabel, formatCost, jobLabel as jobProgress } from './authorLabels'
 import type {
   Chapter,
   ChapterSummary,
@@ -9,9 +10,15 @@ import type {
   Workspace,
   WorkspaceSummary,
 } from '@mozhou/contracts'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { ApiError, api } from '../api'
+import { useDialogFocus } from '../hooks/useDialogFocus'
+import {
+  craftJobRecoveryAction,
+  isCraftPatternJob,
+  supportsFreshPreflight,
+} from './craftJobRecovery'
 
 interface TaskCenterProps {
   projectId: string
@@ -20,7 +27,7 @@ interface TaskCenterProps {
   onClose: () => void
   onChapterChanged: (chapter: Chapter) => void
   onWorkspaceChanged: (workspace: Workspace | WorkspaceSummary) => void
-  onOpenReferenceLibrary: () => void
+  onOpenReferenceLibrary: (recoveryJobId?: string) => void
   onOpenWritingPatterns?: () => void
   onOpenChapterProduction?: (chapterId: string | null) => void
 }
@@ -50,23 +57,22 @@ const stateLabels: Record<JobState, string> = {
   interrupted: '已中断',
 }
 
+function jobStateLabel(job: Pick<Job, 'state' | 'error_code'>): string {
+  if (job.error_code === 'profile_not_active') return '等待模型连接'
+  return stateLabels[job.state] ?? '未知状态'
+}
+
 const activeStates = new Set<JobState>(['queued', 'running', 'pause_requested'])
-const retryableStates = new Set<JobState>(['failed', 'interrupted', 'cancelled'])
-const craftPatternWorkflows = new Set(['craft_pattern_analysis_v2', 'craft_pattern_fusion_v2'])
+const retryableStates = new Set<JobState>(['failed', 'interrupted'])
 const chapterProductionWorkflows = new Set([
   'chapter_production_outline',
   'chapter_production_draft',
   'chapter_production_rewrite',
   'chapter_production_review',
 ])
-
 function isChapterProductionJob(job: Pick<Job, 'kind' | 'workflow'>): boolean {
   return chapterProductionWorkflows.has(job.workflow)
     || (['chapter_brief', 'chapter_draft'].includes(job.kind) && job.workflow === '')
-}
-
-function needsFreshPreflight(job: Pick<Job, 'kind' | 'workflow'>): boolean {
-  return craftPatternWorkflows.has(job.workflow) || job.kind === 'pattern_adaptation'
 }
 
 function jobLabel(job: Pick<Job, 'kind' | 'workflow'>): string {
@@ -77,7 +83,7 @@ function jobLabel(job: Pick<Job, 'kind' | 'workflow'>): string {
   if (job.workflow === 'canon_reconciliation_v1') return '定稿事实与偏好整理'
   if (job.workflow === 'craft_pattern_analysis_v2') return '单书写作模式拆解'
   if (job.workflow === 'craft_pattern_fusion_v2') return '多书模式融合'
-  return kindLabels[job.kind]
+  return kindLabels[job.kind] ?? '未知状态'
 }
 
 export function TaskCenter({
@@ -125,7 +131,7 @@ export function TaskCenter({
       hasUsage: selected.attempts.some(
         (attempt) => attempt.input_tokens !== null || attempt.output_tokens !== null,
       ),
-      hasCost: selected.attempts.some((attempt) => attempt.estimated_cost_microusd !== null),
+      hasCost: selected.attempts.every((attempt) => attempt.estimated_cost_microusd !== null),
     }
   }, [selected])
   useEffect(() => {
@@ -154,14 +160,8 @@ export function TaskCenter({
     }
   }, [open, projectId])
 
-  useEffect(() => {
-    if (!open) return undefined
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', closeOnEscape)
-    return () => window.removeEventListener('keydown', closeOnEscape)
-  }, [onClose, open])
+  const dialogRef = useRef<HTMLElement>(null)
+  useDialogFocus(dialogRef, () => { if (!busyAction) onClose() }, undefined, open)
 
   async function inspectJob(job: Job) {
     setError(null)
@@ -197,7 +197,7 @@ export function TaskCenter({
       replaceJob(await api.retryJob(job.id))
     } catch (caught) {
       if (
-        needsFreshPreflight(job)
+        supportsFreshPreflight(job)
         && caught instanceof ApiError
         && caught.status === 409
       ) {
@@ -219,13 +219,19 @@ export function TaskCenter({
     else onOpenReferenceLibrary()
   }
 
+  function openModelReconnect(job: Job) {
+    onClose()
+    if (isCraftPatternJob(job)) onOpenReferenceLibrary(job.id)
+    else onOpenWritingPatterns()
+  }
+
   async function viewArtifact(artifactId: string) {
     setBusyAction(`artifact:${artifactId}`)
     setError(null)
     try {
       setArtifact(await api.getJobArtifact(artifactId))
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '读取任务产物失败')
+      setError(caught instanceof Error ? caught.message : '读取任务结果失败')
     } finally {
       setBusyAction(null)
     }
@@ -245,7 +251,7 @@ export function TaskCenter({
         setArtifact(null)
       }
       if (job.kind === 'reference_fusion') {
-        if (craftPatternWorkflows.has(job.workflow)) {
+        if (isCraftPatternJob(job)) {
           onClose()
           onOpenReferenceLibrary()
         } else {
@@ -265,16 +271,18 @@ export function TaskCenter({
   return (
     <>
       <button
+        data-dialog-backdrop=""
         className="task-center-backdrop"
         type="button"
         tabIndex={-1}
         aria-label="关闭任务中心背景"
         data-open={open}
-        onClick={onClose}
+        disabled={Boolean(busyAction)} onClick={onClose}
         hidden={!open}
       />
       <aside
         className="task-center"
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="task-center-title"
@@ -282,8 +290,8 @@ export function TaskCenter({
         hidden={!open}
       >
         <header>
-          <div><small>JOB RUNTIME</small><h2 id="task-center-title">任务中心</h2></div>
-          <button type="button" aria-label="关闭任务中心" onClick={onClose}>×</button>
+          <div><small>本机任务</small><h2 id="task-center-title">任务中心</h2></div>
+          <button type="button" aria-label="关闭任务中心" disabled={Boolean(busyAction)} onClick={onClose}>×</button>
         </header>
         <p className="task-center-summary">
           {activeCount > 0 ? `${activeCount} 个任务仍在执行；退出应用后进度仍会保留。` : '当前没有执行中的任务。'}
@@ -295,9 +303,9 @@ export function TaskCenter({
               <article key={job.id} data-state={job.state} data-selected={selected?.id === job.id}>
                 <button type="button" className="task-main" onClick={() => { void inspectJob(job) }}>
                   <span>{jobLabel(job)}</span>
-                  <strong>{job.error_message || job.current_step || stateLabels[job.state]}</strong>
-                  <small>{stateLabels[job.state]} · {job.progress_current}/{job.progress_total || '—'}</small>
-                  <progress value={job.progress_current} max={Math.max(job.progress_total, 1)} />
+                  {job.error_message || activeStates.has(job.state) ? <strong>{job.error_message || jobProgress(job)}</strong> : null}
+                  <small>{jobStateLabel(job)} · {job.progress_current}/{job.progress_total || '—'}</small>
+                  {activeStates.has(job.state) ? <progress value={job.progress_current} max={Math.max(job.progress_total, 1)} /> : null}
                 </button>
                 <div>
                   {activeStates.has(job.state) ? (
@@ -307,27 +315,32 @@ export function TaskCenter({
                       disabled={busyAction === `cancel:${job.id}`}
                     >停止</button>
                   ) : null}
-                  {retryableStates.has(job.state) && needsFreshPreflight(job) && (
-                    job.error_code === 'restored_requires_resubmission'
-                    || resubmissionJobIds.has(job.id)
+                  {retryableStates.has(job.state) && (
+                    craftJobRecoveryAction(job) === 're_preflight'
+                    || (supportsFreshPreflight(job) && resubmissionJobIds.has(job.id))
                   ) ? (
                     <button
                       type="button"
                       onClick={() => openFreshPreflight(job)}
                     >重新预检</button>
+                  ) : retryableStates.has(job.state) && craftJobRecoveryAction(job) === 'reconnect_model' ? (
+                    <button
+                      type="button"
+                      onClick={() => openModelReconnect(job)}
+                    >前往重新连接模型</button>
                   ) : retryableStates.has(job.state) ? (
                     <button
                       type="button"
                       onClick={() => { void retryJob(job) }}
                       disabled={busyAction === `retry:${job.id}`}
-                    >从断点继续</button>
+                    >{isCraftPatternJob(job) ? '重试当前阶段' : '从断点继续'}</button>
                   ) : null}
                   {job.state === 'succeeded' && (isChapterProductionJob(job) || ['reference_fusion', 'pattern_adaptation'].includes(job.kind)) ? (
                     <button
                       type="button"
                       onClick={() => { void continueResult(job) }}
                       disabled={busyAction === `result:${job.id}`}
-                    >{isChapterProductionJob(job) ? '回到单章生产台' : job.kind === 'pattern_adaptation' ? '查看三套候选' : craftPatternWorkflows.has(job.workflow) ? '查看模式素材' : '继续采用'}</button>
+                    >{isChapterProductionJob(job) ? '回到单章生产台' : job.kind === 'pattern_adaptation' ? '查看三套候选' : isCraftPatternJob(job) ? '查看模式素材' : '继续采用'}</button>
                   ) : null}
                 </div>
               </article>
@@ -336,10 +349,10 @@ export function TaskCenter({
 
           {selected ? (
             <section className="task-detail" aria-label="任务详情">
-              <header><span>{jobLabel(selected)}</span><strong>{stateLabels[selected.state]}</strong></header>
+              <header><span>{jobLabel(selected)}</span><strong>{jobStateLabel(selected)}</strong></header>
               <dl>
-                <div><dt>模型</dt><dd>{selected.provider} · {selected.model}</dd></div>
-                <div><dt>调用</dt><dd>{selected.completed_calls} / 预计 {selected.estimated_calls}</dd></div>
+                <div><dt>模型</dt><dd>{authorLabel(selected.provider)} · {selected.model}</dd></div>
+                <div><dt>已结束调用</dt><dd>{selected.completed_calls}（含失败） / 预计 {selected.estimated_calls}</dd></div>
                 <div><dt>任务块</dt><dd>{selected.chunks.filter((chunk) => chunk.state === 'succeeded').length} / {selected.chunks.length}</dd></div>
                 {usageSummary?.hasUsage ? (
                   <div><dt>Token</dt><dd>{usageSummary.inputTokens.toLocaleString()} 入 / {usageSummary.outputTokens.toLocaleString()} 出</dd></div>
@@ -347,30 +360,32 @@ export function TaskCenter({
                 {usageSummary && selected.attempts.length > 0 ? (
                   <div><dt>耗时</dt><dd>{(usageSummary.durationMs / 1000).toFixed(1)} 秒</dd></div>
                 ) : null}
-                {usageSummary?.hasCost ? (
-                  <div><dt>估算费用</dt><dd>约 ${(usageSummary.estimatedCost / 1_000_000).toFixed(4)}</dd></div>
+                {usageSummary && selected.attempts.length > 0 ? (
+                  <div><dt>估算费用</dt><dd>{formatCost(usageSummary.hasCost ? usageSummary.estimatedCost : null)}</dd></div>
                 ) : null}
               </dl>
               {selected.error_message ? <p className="task-detail-error">{selected.error_message}</p> : null}
               <div className="task-artifacts">
-                <strong>不可变产物</strong>
-                {selected.artifacts.length > 0 ? selected.artifacts.map((item) => (
+                <strong>任务结果</strong>
+                {selected.artifacts.length > 0 ? selected.artifacts.map((item, index) => (
                   <button
                     type="button"
                     key={item.id}
                     onClick={() => { void viewArtifact(item.id) }}
                     disabled={busyAction === `artifact:${item.id}`}
-                  >{item.kind} · {item.payload_sha256.slice(0, 8)}</button>
-                )) : <span>任务完成块尚无产物</span>}
+                  >查看任务结果 {index + 1}</button>
+                )) : <span>暂时没有可查看的结果</span>}
               </div>
               {artifact ? (
-                <details className="task-artifact-preview" open>
-                  <summary>{artifact.kind} · {artifact.content_type}</summary>
+                <details className="task-artifact-preview">
+                  <summary>查看技术详情</summary>
                   <pre>{artifact.payload}</pre>
                 </details>
               ) : null}
             </section>
-          ) : null}
+          ) : <section className="task-detail" aria-label="任务详情">
+            <p className="task-list-empty">选一项任务查看详情</p>
+          </section>}
         </div>
       </aside>
     </>

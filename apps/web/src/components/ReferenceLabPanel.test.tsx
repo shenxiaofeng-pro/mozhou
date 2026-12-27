@@ -185,7 +185,8 @@ describe('reference application lifecycle', () => {
     render(<LifecycleHarness initialWorkspace={workspaceWith(current)} />)
 
     const applicationPanel = screen.getByRole('region', { name: '应用结构到当前作品' })
-    expect(within(applicationPanel).getByText(/V1 历史快照/)).toBeVisible()
+    expect(within(applicationPanel).getByText(/旧版历史快照/)).toBeVisible()
+    expect(within(applicationPanel).queryByText(/originality-rules-v1/)).not.toBeInTheDocument()
     expect(within(applicationPanel).getByRole('region', { name: '历史蓝图快照' })).toBeVisible()
     expect(within(applicationPanel).queryByRole('button', { name: /save|保存并重检/i })).not.toBeInTheDocument()
     expect(within(applicationPanel).queryByRole('button', { name: '查看场景情节图报告' })).not.toBeInTheDocument()

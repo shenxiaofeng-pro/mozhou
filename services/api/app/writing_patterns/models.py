@@ -387,7 +387,15 @@ class PreviewWritingPatternReuseRequest(BaseModel):
     expected_topic_revision: int = Field(gt=0)
 
 
+class ReplaceActiveProfile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    profile_id: UUID
+    expected_lifecycle_revision: int = Field(ge=0)
+
+
 class ReuseWritingPatternRecipeRequest(PreviewWritingPatternReuseRequest):
+    replace_active: ReplaceActiveProfile | None = None
     expected_preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -408,6 +416,8 @@ class WritingPatternProfilePreview(BaseModel):
 
 
 class WritingPatternProfileSummary(BaseModel):
+    recipe_name: str = ""
+    rule_count: int = 0
     id: str
     project_id: str
     recipe_version_id: str

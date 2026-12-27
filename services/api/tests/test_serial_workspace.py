@@ -38,6 +38,16 @@ def test_serial_goal_actual_words_and_optimistic_concurrency(tmp_path: Path) -> 
         assert dashboard["goal"]["target_characters"] == 3200
         assert dashboard["goal"]["actual_characters"] == len(content)
         goal_date = dashboard["goal"]["goal_date"]
+        changed = client.patch(
+            f"/api/chapters/{chapter['id']}",
+            json={"content": content + " \t\n　甲\ufeff🌱", "expected_revision": saved.json()["revision"]},
+        )
+        assert changed.status_code == 200, changed.text
+        dashboard = client.get(f"/api/projects/{project_id}/serial-dashboard").json()
+        assert dashboard["total_characters"] == len(content) + 3
+        assert dashboard["goal"]["actual_characters"] == dashboard["total_characters"]
+        calendar = client.get(f"/api/projects/{project_id}/writing-calendar").json()
+        assert calendar["total_net_characters"] == dashboard["total_characters"]
 
         updated = client.put(
             f"/api/projects/{project_id}/serial-goals/{goal_date}",

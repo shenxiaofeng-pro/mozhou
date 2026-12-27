@@ -35,6 +35,8 @@ from app.migrations import (
     v30,
     v31,
     v32,
+    v33,
+    v34,
 )
 
 MigrationUpgrade = Callable[[Connection, str], None]
@@ -116,6 +118,8 @@ MIGRATIONS = (
         upgrade=v31.upgrade,
     ),
     Migration(version=32, name="project_trash", upgrade=v32.upgrade),
+    Migration(version=33, name="repair_manuscript_chapters", upgrade=v33.upgrade),
+    Migration(version=34, name="skippable_chapter_feedback", upgrade=v34.upgrade),
 )
 
 if tuple(migration.version for migration in MIGRATIONS) != tuple(

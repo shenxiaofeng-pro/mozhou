@@ -4,6 +4,7 @@ import type {
   CraftPatternPreflight,
   Job,
   JobDetail,
+  ModelProfile,
   ReferenceWork,
   WorkspaceSummary,
 } from '@mozhou/contracts'
@@ -11,7 +12,8 @@ import { act, cleanup, render, screen, waitFor, within } from '@testing-library/
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, api } from '../api'
+import { checkModelSetup, mockConnected, mockDisconnected } from '../modelTestHelpers'
+import { aiCredentialStore, ApiError, api } from '../api'
 import { CraftPatternWorkbench } from './CraftPatternWorkbench'
 import { ReferenceLibraryPage } from './ReferenceLibraryPage'
 
@@ -245,6 +247,21 @@ function completedJob(operation: 'analysis' | 'fusion'): Job {
   }
 }
 
+function failedJob(errorCode: string, errorMessage: string): Job {
+  return {
+    ...completedJob('analysis'),
+    state: 'failed',
+    progress_current: 2,
+    progress_total: 121,
+    completed_calls: 3,
+    provider_profile_id: 'profile-1',
+    current_step: errorMessage,
+    error_code: errorCode,
+    error_message: errorMessage,
+    completed_at: '2026-09-11T00:00:02Z',
+  }
+}
+
 beforeEach(() => {
   vi.spyOn(api, 'listReferenceCraftAssets').mockResolvedValue([])
   vi.spyOn(api, 'listJobs').mockResolvedValue([])
@@ -256,6 +273,253 @@ afterEach(() => {
 })
 
 describe('CraftPatternWorkbench', () => {
+  beforeEach(mockConnected)
+
+  it('opens settings for both analysis and fusion without resetting the research focus', async () => {
+    mockDisconnected()
+    render(<CraftPatternWorkbench workspace={workspace([workA])} onWorkspaceChanged={vi.fn()} />)
+    const focus = screen.getByLabelText('这次想重点研究什么？')
+    await userEvent.type(focus, '人物动机')
+    await checkModelSetup()
+    await checkModelSetup(1)
+    expect(focus).toHaveValue('人物动机')
+  })
+
+  it('restores a stale failed job as a fresh-preflight action without retrying it', async () => {
+    const job = failedJob('profile_changed', '模型配置已变化，请重新预览')
+    vi.mocked(api.listJobs).mockResolvedValue([job])
+    const retry = vi.spyOn(api, 'retryJob')
+    const user = userEvent.setup()
+
+    render(<CraftPatternWorkbench workspace={workspace([workA])} onWorkspaceChanged={vi.fn()} />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(job.error_message ?? '')
+    await user.click(screen.getByRole('button', { name: '重新预检' }))
+    expect(retry).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: '重试当前阶段' })).not.toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('旧任务和已完成产物已保留')
+  })
+
+  it('separates an inactive model route from a changed preflight and preserves progress', async () => {
+    const job = failedJob(
+      'profile_not_active',
+      '模型线路未激活；重新连接后可从已完成的断点继续',
+    )
+    vi.mocked(api.listJobs).mockResolvedValue([job])
+    vi.spyOn(api, 'getAiStatus').mockResolvedValue({
+      configured: false,
+      provider: 'unavailable',
+      model: '',
+      key_source: null,
+      profile_id: null,
+      profile_name: null,
+    })
+
+    render(<CraftPatternWorkbench workspace={workspace([workA])} onWorkspaceChanged={vi.fn()} />)
+
+    expect(await screen.findByRole('button', { name: '重新连接并继续' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: '重新预检' })).not.toBeInTheDocument()
+    expect(screen.getByText(/已完成\s*2\s*个任务块/)).toBeVisible()
+    expect(screen.getByText(/不会重复处理/)).toBeVisible()
+  })
+
+  it('restores the exact craft job requested by the task center instead of the newest job', async () => {
+    const requested = {
+      ...failedJob(
+        'profile_not_active',
+        '模型线路未激活；重新连接后可从已完成的断点继续',
+      ),
+      id: 'requested-recovery-job',
+      updated_at: '2026-09-11T00:00:01Z',
+    }
+    const newer = {
+      ...failedJob('profile_changed', '较新任务需要重新预检'),
+      id: 'newer-job',
+      updated_at: '2026-09-11T00:00:03Z',
+    }
+    vi.mocked(api.listJobs).mockResolvedValue([newer, requested])
+    vi.spyOn(api, 'getAiStatus').mockResolvedValue({
+      configured: false,
+      provider: 'unavailable',
+      model: '',
+      key_source: null,
+      profile_id: null,
+      profile_name: null,
+    })
+
+    render(
+      <CraftPatternWorkbench
+        workspace={workspace([workA])}
+        recoveryJobId={requested.id}
+        onWorkspaceChanged={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByRole('button', { name: '重新连接并继续' })).toBeVisible()
+    expect(screen.getAllByRole('status').some(
+      (status) => status.textContent?.includes(requested.error_message ?? ''),
+    )).toBe(true)
+    expect(screen.queryByRole('button', { name: '重新预检' })).not.toBeInTheDocument()
+  })
+
+  it('automatically resumes the pending craft job after reconnecting its profile', async () => {
+    const job = failedJob(
+      'profile_not_active',
+      '模型线路未激活；重新连接后可从已完成的断点继续',
+    )
+    const profile: ModelProfile = {
+      id: 'profile-1',
+      name: 'DeepSeek 拆书线路',
+      provider: 'openai_compatible',
+      base_url: 'https://api.deepseek.com',
+      model: 'deepseek-v4-pro',
+      capabilities: {
+        structured_output: true,
+        streaming: false,
+        server_cancellation: false,
+        usage: true,
+      },
+      input_cost_microusd_per_million: null,
+      output_cost_microusd_per_million: null,
+      revision: 2,
+      created_at: '2026-09-11T00:00:00Z',
+      updated_at: '2026-09-11T00:00:00Z',
+    }
+    const inactiveStatus = {
+      configured: false,
+      provider: 'unavailable' as const,
+      model: '',
+      key_source: null,
+      profile_id: null,
+      profile_name: null,
+    }
+    const activeStatus = {
+      configured: true,
+      provider: profile.provider,
+      model: profile.model,
+      key_source: 'runtime',
+      profile_id: profile.id,
+      profile_name: profile.name,
+    }
+    vi.mocked(api.listJobs).mockResolvedValue([job])
+    vi.spyOn(api, 'getAiStatus')
+      .mockResolvedValueOnce(inactiveStatus)
+      .mockResolvedValueOnce(inactiveStatus)
+      .mockResolvedValue(activeStatus)
+    vi.spyOn(api, 'listAiProfiles').mockResolvedValue([profile])
+    vi.spyOn(api, 'listAiTaskDefaults').mockResolvedValue([])
+    vi.spyOn(aiCredentialStore, 'status').mockResolvedValue({
+      profileId: profile.id,
+      stored: false,
+      active: false,
+    })
+    vi.spyOn(aiCredentialStore, 'activateSaved').mockRejectedValue(
+      new Error('该线路的会话密钥已清除，请重新输入 API Key'),
+    )
+    vi.spyOn(aiCredentialStore, 'storeAndActivate').mockResolvedValue({
+      profileId: profile.id,
+      stored: true,
+      active: true,
+    })
+    const resumedJob: Job = {
+      ...job,
+      state: 'queued',
+      error_code: null,
+      error_message: null,
+      completed_at: null,
+    }
+    const retry = vi.spyOn(api, 'retryJob').mockResolvedValue(resumedJob)
+    vi.spyOn(api, 'getJob').mockResolvedValue({
+      ...resumedJob,
+      chunks: [],
+      attempts: [],
+      artifacts: [],
+      events: [],
+    })
+    const user = userEvent.setup()
+
+    render(<CraftPatternWorkbench workspace={workspace([workA])} onWorkspaceChanged={vi.fn()} />)
+    await user.click(await screen.findByRole('button', { name: '重新连接并继续' }))
+    const dialog = await screen.findByRole('dialog', { name: '模型线路台' })
+    await waitFor(() => expect(within(dialog).getByLabelText('线路名称')).toHaveValue(profile.name))
+    await user.type(within(dialog).getByLabelText('模型 API Key'), 'test-session-key-abcdefghijklmnopqrstuvwxyz')
+    await user.click(within(dialog).getByRole('button', { name: '保存并启用' }))
+
+    await waitFor(() => expect(retry).toHaveBeenCalledWith(job.id))
+    expect(await within(dialog).findByText(`当前使用：${profile.name} · ${profile.model}`)).toBeVisible()
+    await user.click(within(dialog).getByRole('button', { name: '返回继续创作' }))
+    expect(await screen.findByText(/已从 2\/121 恢复/)).toBeVisible()
+    expect(screen.queryByRole('dialog', { name: '模型线路台' })).not.toBeInTheDocument()
+  })
+
+  it('opens the general model settings entry on the currently active profile', async () => {
+    const firstProfile: ModelProfile = {
+      id: 'profile-1',
+      name: '拆书备用线路',
+      provider: 'openai_compatible',
+      base_url: 'https://example.invalid/v1',
+      model: 'backup-model',
+      capabilities: {
+        structured_output: false,
+        streaming: false,
+        server_cancellation: false,
+        usage: false,
+      },
+      input_cost_microusd_per_million: null,
+      output_cost_microusd_per_million: null,
+      revision: 1,
+      created_at: '2026-09-11T00:00:00Z',
+      updated_at: '2026-09-11T00:00:00Z',
+    }
+    const activeProfile: ModelProfile = {
+      ...firstProfile,
+      id: 'profile-2',
+      name: '当前使用线路',
+      model: 'active-model',
+    }
+    vi.mocked(api.listJobs).mockResolvedValue([
+      failedJob('provider_error', '备用线路的历史任务失败'),
+    ])
+    vi.spyOn(api, 'getAiStatus').mockResolvedValue({
+      configured: true,
+      provider: activeProfile.provider,
+      model: activeProfile.model,
+      key_source: 'session',
+      profile_id: activeProfile.id,
+      profile_name: activeProfile.name,
+    })
+    vi.spyOn(api, 'listAiProfiles').mockResolvedValue([firstProfile, activeProfile])
+    vi.spyOn(api, 'listAiTaskDefaults').mockResolvedValue([])
+    vi.spyOn(aiCredentialStore, 'status').mockImplementation(async (profileId) => ({
+      profileId,
+      stored: false,
+      active: profileId === activeProfile.id,
+    }))
+    const user = userEvent.setup()
+
+    render(<CraftPatternWorkbench workspace={workspace([workA])} onWorkspaceChanged={vi.fn()} />)
+    await user.click(screen.getByRole('button', { name: '模型线路设置' }))
+
+    const dialog = await screen.findByRole('dialog', { name: '模型线路台' })
+    await waitFor(() => expect(within(dialog).getByLabelText('线路名称')).toHaveValue(activeProfile.name))
+    expect(within(dialog).getByText('正在使用')).toBeVisible()
+  })
+
+  it('turns a retry conflict into a fresh-preflight action in the workbench', async () => {
+    const job = failedJob('provider_error', '模型服务未完成本次任务')
+    vi.mocked(api.listJobs).mockResolvedValue([job])
+    vi.spyOn(api, 'retryJob').mockRejectedValue(
+      new ApiError('该拆书任务需要从写作模式工作台重新预检并提交', 409),
+    )
+    const user = userEvent.setup()
+
+    render(<CraftPatternWorkbench workspace={workspace([workA])} onWorkspaceChanged={vi.fn()} />)
+
+    await user.click(await screen.findByRole('button', { name: '重试当前阶段' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('原预检依据已过期')
+    expect(screen.getByRole('button', { name: '重新预检' })).toBeVisible()
+  })
+
   it('reports real asset progress and carries selected multi-book assets into recipe inspection', async () => {
     const user = userEvent.setup()
     const fusion = asset('fusion-result', '多书技法融合', workA.id, { asset_type: 'fusion_material' })
@@ -383,7 +647,7 @@ describe('CraftPatternWorkbench', () => {
     render(<CraftPatternWorkbench workspace={workspace([workA])} onWorkspaceChanged={vi.fn()} />)
     await user.click(await screen.findByRole('checkbox', { name: '选择长篇甲第 1 阶段' }))
     await user.click(screen.getByRole('button', { name: '预检“拆一本书”' }))
-    expect(await screen.findByText('费用未知')).toBeVisible()
+    expect(await screen.findByText('未配置价格，无法估算')).toBeVisible()
 
     await user.click(screen.getByRole('checkbox', { name: /确认按上述范围发送/ }))
     expect(screen.getByRole('button', { name: '确认预检并开始拆书' })).toBeDisabled()

@@ -44,7 +44,7 @@ export const AUTHOR_WORKFLOW_STEPS: readonly AuthorWorkflowStepDefinition[] = [
     id: 'review',
     label: '审校定稿',
     shortLabel: '定稿',
-    description: '作者调整、确认 Canon，再进入下一章',
+    description: '作者调整、确认故事事实，再进入下一章',
   },
 ] as const
 
@@ -70,7 +70,7 @@ export function presentAuthorAction(action: AuthorNextAction | null | undefined)
     return {
       label: '打开本章计划',
       detail: '先确认这一章会改变什么，再让 AI 写候选。',
-      operation: 'production',
+      operation: 'director',
       disabled: false,
     }
   }
@@ -100,7 +100,7 @@ export function presentAuthorAction(action: AuthorNextAction | null | undefined)
     plan_chapter: {
       label: `规划${chapter}`,
       detail: '补齐本章钩子、状态变化、情绪回报和悬念。',
-      operation: 'production',
+      operation: 'director',
     },
     generate_chapter_candidate: {
       label: `生成${chapter}候选`,
@@ -121,7 +121,7 @@ export function presentAuthorAction(action: AuthorNextAction | null | undefined)
       label: action.blocked ? '正在整理定稿变化' : `确认${chapter}事实与偏好`,
       detail: action.blocked
         ? '后台正在从最终正文提取候选事实，完成后可确认。'
-        : '接受或拒绝候选事实与写作偏好，再补齐后续计划。',
+        : '确认想留下的事实与写作偏好，也可以先跳过本章。',
       operation: 'director',
     },
     review_rolling_plan: {
@@ -131,7 +131,7 @@ export function presentAuthorAction(action: AuthorNextAction | null | undefined)
     },
     create_next_chapter: {
       label: action.chapter_number ? `创建第 ${action.chapter_number} 章` : '创建下一章',
-      detail: '按已确认的滚动计划建立下一章，不生成正文。',
+      detail: action.rolling_plan_id ? '按已确认的滚动计划建立下一章，不生成正文。' : '新建空白章节，接着写下一章。',
       operation: 'create',
     },
     project_complete: {

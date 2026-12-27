@@ -11,6 +11,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, api } from '../api'
+import { ChapterFeedbackNavigation } from './chapterFeedbackNavigation'
 import { ChapterFeedbackPanel } from './ChapterFeedbackPanel'
 
 const chapter: Chapter = {
@@ -196,6 +197,7 @@ afterEach(() => {
   cleanup()
   vi.useRealTimers()
   vi.restoreAllMocks()
+  localStorage.clear()
 })
 
 describe('ChapterFeedbackPanel', () => {
@@ -212,7 +214,7 @@ describe('ChapterFeedbackPanel', () => {
     await act(async () => undefined)
 
     expect(request).not.toHaveBeenCalled()
-    expect(screen.queryByRole('heading', { name: '定稿回流审签' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '这一章留下了什么' })).not.toBeInTheDocument()
   })
 
   it('retries a failed reconciliation and polls until ready without retrying a stale archive', async () => {
@@ -253,7 +255,8 @@ describe('ChapterFeedbackPanel', () => {
     })
 
     expect(request).toHaveBeenCalledTimes(3)
-    expect(screen.getByText('已生成 0 条事实与 0 条偏好候选。')).toBeVisible()
+    expect(screen.getByText('已生成 0 条事实候选。')).toBeVisible()
+    expect(screen.queryByText(/与 0 条偏好候选/)).toBeNull()
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_400)
@@ -414,7 +417,7 @@ describe('ChapterFeedbackPanel', () => {
       preference_decisions: [],
     })
     expect(onWorkspaceChanged).toHaveBeenCalledWith(refreshedWorkspace)
-    expect(await screen.findByText('已记录 1 条事实决定，正式账本已刷新。')).toBeVisible()
+    expect(await screen.findByText('已写入 1 条，忽略 0 条。')).toBeVisible()
   })
 
   it('submits preference edits as a separate atomic batch', async () => {
@@ -489,7 +492,7 @@ describe('ChapterFeedbackPanel', () => {
     await user.type(summary, '保留下来的本地事实编辑')
     await user.click(screen.getByRole('button', { name: '提交 1 条事实决定' }))
 
-    expect(await screen.findByText('候选已有新版本。你的选择和编辑仍保留，请刷新后核对再提交。')).toBeVisible()
+    expect(await screen.findByText('候选已有新版本。请先核对本地编辑，刷新后失效的选择将清除。')).toBeVisible()
     expect(within(card).getByLabelText('事实摘要')).toHaveValue('保留下来的本地事实编辑')
 
     await user.click(screen.getByRole('button', { name: '提交 1 条事实决定' }))
@@ -531,5 +534,357 @@ describe('ChapterFeedbackPanel', () => {
       expect.stringMatching(/^canon-feedback:/),
     )
     expect(await screen.findByText('已采用未来 3 章滚动计划。')).toBeVisible()
+  })
+})
+
+const saved = {
+  batch_id: 'saved', reconciliation_id: 'reconciliation-1', reconciliation_revision: 2,
+  replayed: false, accepted_canon_record_ids: [], confirmed_preference_ids: [],
+  rejected_candidate_ids: [], rolling_plan_replenishment_id: null,
+}
+
+function renderFeedback(initial: CanonReconciliationSnapshot, after = snapshot('decided')) {
+  const request = vi.spyOn(api, 'getLatestCanonReconciliation').mockResolvedValueOnce(initial).mockResolvedValue(after)
+  const decide = vi.spyOn(api, 'decideCanonReconciliation').mockResolvedValue(saved)
+  vi.spyOn(api, 'getProjectSummary').mockResolvedValue(refreshedWorkspace)
+  const changed = vi.fn()
+  const enter = vi.fn()
+  const view = render(
+    <ChapterFeedbackNavigation.Provider value={{ enter, disabled: false }}>
+      <ChapterFeedbackPanel project={project} chapter={chapter} onWorkspaceChanged={changed} />
+    </ChapterFeedbackNavigation.Provider>,
+  )
+  return { request, decide, changed, enter, view }
+}
+
+function layeredFeedback() {
+  const facts = Array.from({ length: 5 }, (_, i) => canonCandidate({
+    id: `fact-${i}`, conflicts: [], summary: `已核实的变化${i}`,
+  }))
+  const clues = [1, 2].map((i) => canonCandidate({
+    id: `clue-${i}`, revision: i, summary: `待判断的原句${i}`, conflicts: [],
+    evidence: { ...canonCandidate().evidence, uncertain: true },
+  }))
+  const initial = snapshot('ready', { canon_candidates: [...facts, ...clues] })
+  const remaining = snapshot('ready', {
+    reconciliation: { ...initial.reconciliation, revision: 2 },
+    canon_candidates: [...facts.map((item) => ({ ...item, state: 'accepted' as const })), ...clues],
+  })
+  return { initial, remaining }
+}
+
+describe('chapter feedback choices', () => {
+  it('covers the space above the sticky actions and wraps the controls within the panel', async () => {
+    const { readFileSync } = await vi.importActual<{ readFileSync(path: string, encoding: 'utf8'): string }>('node:fs')
+    const css = ['src/components/ChapterFeedbackPanel.css', 'src/styles.css']
+      .map((path) => readFileSync(path, 'utf8')).join('\n')
+    render(<style>{css}</style>)
+    renderFeedback(layeredFeedback().initial)
+    const accept = await screen.findByRole('button', { name: '全部接受' })
+    const batch = getComputedStyle(accept.closest('.chapter-feedback-batch')!)
+    expect(batch.position).toBe('sticky')
+    expect(batch.top).toBe('0px')
+    expect(batch.backgroundColor).toBe(getComputedStyle(accept.closest('.chapter-feedback-panel')!).backgroundColor)
+    expect(batch.boxShadow).toBe('0 -1.4rem 0 #fffdf8')
+    expect(getComputedStyle(accept.closest('.chapter-feedback-review')!).gridTemplateColumns).toBe('minmax(0, 1fr)')
+    expect(getComputedStyle(accept.parentElement!).flexWrap).toBe('wrap')
+    fireEvent.click(accept)
+    const submit = screen.getByRole('button', { name: '提交 5 条事实决定' })
+    expect(getComputedStyle(submit).maxWidth).toBe('100%')
+    expect(getComputedStyle(submit).whiteSpace).toBe('normal')
+  })
+
+  it('reports the submitted facts once and rejects only the remaining clues before navigating', async () => {
+    const { initial, remaining } = layeredFeedback()
+    const { request, decide, enter } = renderFeedback(initial, remaining)
+    fireEvent.click(await screen.findByRole('button', { name: '全部接受' }))
+    expect(screen.getByText(/将写入 5 条，忽略 0 条。/)).toHaveTextContent('不太确定的 2 条需逐条接受')
+    fireEvent.click(screen.getByRole('button', { name: '提交 5 条事实决定' }))
+    expect(await screen.findByText(/已写入 5 条；还剩 2 条不太确定的线索未处理，已收起/)).toHaveTextContent('展开逐条判断')
+    expect(screen.getAllByText(/已写入/)).toHaveLength(1)
+    expect(screen.queryByRole('article')).toBeNull()
+    expect(screen.queryByRole('button', { name: /全部接受|接受其余|全部忽略|提交/ })).toBeNull()
+    expect(screen.getByRole('button', { name: '查看这 2 条' })).toHaveAttribute('aria-expanded', 'false')
+    expect(decide).toHaveBeenCalledOnce()
+    expect(decide.mock.calls[0][2].canon_decisions.map((item) => item.candidate_id)).toEqual(
+      ['fact-0', 'fact-1', 'fact-2', 'fact-3', 'fact-4'],
+    )
+    expect(enter).not.toHaveBeenCalled()
+    request.mockResolvedValue(snapshot('decided'))
+    fireEvent.click(screen.getByRole('button', { name: '忽略其余 2 条并写下一章' }))
+    await waitFor(() => expect(enter).toHaveBeenCalledOnce())
+    expect(decide).toHaveBeenCalledTimes(2)
+    expect(decide.mock.calls[1][2]).toEqual({
+      reconciliation_id: 'reconciliation-1', expected_reconciliation_revision: 2,
+      idempotency_key: expect.stringMatching(/^canon-feedback:/), preference_decisions: [],
+      canon_decisions: [
+        { candidate_id: 'clue-1', expected_revision: 1, action: 'reject' },
+        { candidate_id: 'clue-2', expected_revision: 2, action: 'reject' },
+      ],
+    })
+    expect(decide.mock.calls[1][2].idempotency_key).not.toEqual(decide.mock.calls[0][2].idempotency_key)
+  })
+
+  it('expands remaining clues for individual decisions and protects a collapsed choice', async () => {
+    const { remaining } = layeredFeedback()
+    const { decide, enter } = renderFeedback(remaining)
+    fireEvent.click(await screen.findByRole('button', { name: '查看这 2 条' }))
+    expect(screen.getAllByRole('article')).toHaveLength(2)
+    expect(screen.queryByText(/已收起/)).toBeNull()
+    fireEvent.click(screen.getAllByRole('button', { name: '接受' })[0])
+    fireEvent.click(screen.getByRole('button', { name: '收起不太确定的线索' }))
+    expect(screen.queryByRole('button', { name: /全部接受|接受其余|并写下一章/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '忽略其余' }))
+    expect(screen.getByText(/将写入 1 条，忽略 1 条。/)).toHaveTextContent('本次将写入 1 条，忽略 1 条。')
+    expect(decide).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '提交 2 条事实决定' }))
+    await screen.findByText('已写入 1 条，忽略 1 条。')
+    expect(decide.mock.calls[0][2].canon_decisions).toEqual([
+      { candidate_id: 'clue-1', expected_revision: 1, action: 'accept', reviewed_clue: true },
+      { candidate_id: 'clue-2', expected_revision: 2, action: 'reject' },
+    ])
+    expect(enter).not.toHaveBeenCalled()
+  })
+
+  it('keeps a newly proposed rolling plan separate from ignoring the clues', async () => {
+    const { remaining } = layeredFeedback()
+    const { decide, enter } = renderFeedback(remaining, snapshot('decided', { rolling_plan_replenishment: rollingPlan() }))
+    const adopt = vi.spyOn(api, 'adoptRollingPlanReplenishment')
+    fireEvent.click(await screen.findByRole('button', { name: '忽略其余 2 条并写下一章' }))
+    expect(await screen.findByText('已忽略剩余 2 条线索。')).toBeVisible()
+    expect(screen.getByRole('button', { name: '采用未来 3 章计划' })).toBeEnabled()
+    expect(decide).toHaveBeenCalledOnce()
+    expect(adopt).not.toHaveBeenCalled()
+    expect(enter).not.toHaveBeenCalled()
+  })
+
+  it('reuses the rejection key on retry and never navigates past a version conflict', async () => {
+    const { remaining } = layeredFeedback()
+    const { decide, enter } = renderFeedback(remaining, snapshot('decided', { rolling_plan_replenishment: rollingPlan() }))
+    decide.mockRejectedValueOnce(new Error('网络中断')).mockRejectedValueOnce(new ApiError('冲突', 409))
+    const ignore = await screen.findByRole('button', { name: '忽略其余 2 条并写下一章' })
+    fireEvent.click(ignore)
+    expect(await screen.findByRole('alert')).toHaveTextContent('网络中断')
+    fireEvent.click(ignore)
+    expect(await screen.findByRole('button', { name: '刷新候选' })).toBeVisible()
+    expect(decide.mock.calls[1][2]).toEqual(decide.mock.calls[0][2])
+    expect(enter).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '刷新候选' }))
+    expect(await screen.findByRole('button', { name: '采用未来 3 章计划' })).toBeVisible()
+    expect(enter).not.toHaveBeenCalled()
+  })
+
+  it('shows twelve suggestions across kinds, keeps extra clues and discloses only human-readable sources', async () => {
+    const uuid = '0e3247fa-05ca-45cd-b8b9-438e677d6064'
+    const items = Array.from({ length: 13 }, (_, i) => canonCandidate({
+      id: `c-${i}`, ordinal: i + 1, summary: `人物变化${i + 1}`, conflicts: [],
+      evidence: { ...canonCandidate().evidence, approval_version_id: uuid },
+    }))
+    items[0].summary = '同一对象仅保留最后一次变化，请核对前序事件；沈砚离开工厂。'
+    renderFeedback(snapshot('ready', {
+      approval_number: 3, canon_candidates: items, preference_candidates: [preferenceCandidate()],
+    }))
+    expect(await screen.findAllByRole('article')).toHaveLength(12)
+    const panel = screen.getByRole('region', { name: '这一章留下了什么' })
+    expect(panel.textContent).not.toMatch(/CANON|PREFERENCE|ROLLING PLAN|字符位置|候选序号|归档对象|前序事件/)
+    expect(panel.textContent).not.toContain(uuid)
+    const card = screen.getByRole('article', { name: '沈砚离开工厂。' })
+    expect(within(card).getByText(items[0].evidence.excerpt)).toBeVisible()
+    fireEvent.click(within(card).getByRole('button', { name: '查看出处' }))
+    expect(within(card).getByText('第 3 次定稿')).toBeVisible()
+    expect(within(card).getByText('字符位置')).toBeVisible()
+    expect(panel.textContent).not.toContain(uuid)
+    const more = screen.getByRole('button', { name: '另有 2 条不太确定的线索' })
+    fireEvent.click(more)
+    expect(screen.getAllByRole('article')).toHaveLength(14)
+    expect(screen.getByText(preferenceCandidate().compact_rule)).toBeVisible()
+    fireEvent.click(more)
+    expect(screen.getAllByRole('article')).toHaveLength(12)
+  })
+
+  it('previews a single combined batch and never bulk accepts a conflict', async () => {
+    const items = [canonCandidate(), canonCandidate({ id: 'safe', summary: '林川抵达南平', conflicts: [] })]
+    const { decide, changed } = renderFeedback(snapshot('ready', {
+      canon_candidates: items, preference_candidates: [preferenceCandidate()],
+    }))
+    fireEvent.click(await screen.findByRole('button', { name: '全部接受' }))
+    expect(decide).not.toHaveBeenCalled()
+    const conflict = screen.getByRole('article', { name: items[0].summary })
+    expect(within(conflict).getByRole('button', { name: '接受' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByText(/将写入 2 条，忽略 0 条。/)).toHaveTextContent('需单独核对')
+    expect(document.querySelectorAll('.chapter-feedback-panel .state-primary')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: '提交 2 条决定' }))
+    await waitFor(() => expect(changed).toHaveBeenCalledWith(refreshedWorkspace))
+    expect(decide).toHaveBeenCalledOnce()
+    expect(decide.mock.calls[0][2]).toMatchObject({
+      canon_decisions: [{ candidate_id: 'safe', action: 'accept', expected_revision: 2 }],
+      preference_decisions: [{ candidate_id: 'preference-1', action: 'accept', expected_revision: 1 }],
+    })
+    expect(localStorage.length).toBe(0)
+  })
+
+  it('allows a blank rejection and preserves a shortcut when accepting the rest', async () => {
+    const items = [canonCandidate(), canonCandidate({ id: 'c2', summary: '林川签约。', conflicts: [] }),
+      canonCandidate({ id: 'c3', summary: '林川辞职。', conflicts: [] })]
+    const { decide } = renderFeedback(snapshot('ready', { canon_candidates: items }))
+    const reject = await screen.findAllByRole('button', { name: '拒绝' })
+    fireEvent.click(reject[0])
+    expect(screen.getByRole('button', { name: '提交 1 条事实决定' })).toBeEnabled()
+    for (const reason of ['不是事实', '重复', '说法不准', '只是角色说法']) {
+      expect(screen.getByRole('button', { name: reason })).toBeEnabled()
+    }
+    fireEvent.click(screen.getByRole('button', { name: '只是角色说法' }))
+    fireEvent.click(reject[1])
+    fireEvent.click(screen.getByRole('button', { name: '接受其余' }))
+    expect(screen.getByText('将写入 1 条，忽略 2 条。')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '提交 3 条事实决定' }))
+    await screen.findByText('已写入 1 条，忽略 2 条。')
+    expect(decide.mock.calls[0][2].canon_decisions).toEqual([
+      { candidate_id: 'canon-1', action: 'reject', expected_revision: 2, rejection_reason: '只是角色说法' },
+      { candidate_id: 'c2', action: 'reject', expected_revision: 2 },
+      { candidate_id: 'c3', action: 'accept', expected_revision: 2 },
+    ])
+  })
+
+  it('ignores every candidate including conflicts and collapsed clues with one confirmation', async () => {
+    const items = Array.from({ length: 13 }, (_, i) => canonCandidate({ id: `c-${i}` }))
+    const { decide } = renderFeedback(snapshot('ready', { canon_candidates: items }))
+    fireEvent.click(await screen.findByRole('button', { name: '全部忽略' }))
+    expect(screen.getByText(/将写入 0 条，忽略 13 条/)).toBeVisible()
+    expect(decide).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '提交 13 条事实决定' }))
+    await screen.findByText('已写入 0 条，忽略 13 条。')
+    expect(decide.mock.calls[0][2].canon_decisions).toEqual(items.map((candidate) => ({
+      candidate_id: candidate.id, action: 'reject', expected_revision: candidate.revision,
+    })))
+  })
+
+  it('skips even selected items without writing them and allows a later individual acceptance', async () => {
+    const initial = snapshot('ready', { canon_candidates: [canonCandidate()] })
+    const after = snapshot('decided', {
+      reconciliation: { ...snapshot('decided').reconciliation, revision: 2 },
+      canon_candidates: [canonCandidate({ state: 'skipped', revision: 3 })],
+    })
+    const { decide, enter, request } = renderFeedback(initial, after)
+    fireEvent.click(await screen.findByRole('button', { name: '接受' }))
+    fireEvent.click(screen.getByRole('button', { name: '这一章先不处理，继续写下一章' }))
+    fireEvent.click(await screen.findByRole('button', { name: '进入下一章' }))
+    expect(enter).toHaveBeenCalledOnce()
+    expect(localStorage.length).toBe(0)
+    expect(decide.mock.calls[0][2]).toMatchObject({
+      skip_remaining: true, expected_reconciliation_revision: 1, canon_decisions: [], preference_decisions: [],
+    })
+    request.mockResolvedValue(snapshot('decided'))
+    fireEvent.click(screen.getByRole('button', { name: '查看已跳过的 1 条线索' }))
+    const button = screen.getByRole('button', { name: '接受' })
+    expect(button).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(button)
+    fireEvent.click(screen.getByRole('button', { name: '提交 1 条事实决定' }))
+    await screen.findByText('已写入 1 条，忽略 0 条。')
+    expect(decide.mock.calls[1][2]).toMatchObject({
+      expected_reconciliation_revision: 2,
+      canon_decisions: [{ candidate_id: 'canon-1', action: 'accept', expected_revision: 3 }],
+    })
+  })
+
+  it('retains drafts after remount and chapter switches, discarding a superseded version', async () => {
+    const initial = snapshot('ready', { canon_candidates: [canonCandidate()], preference_candidates: [preferenceCandidate()] })
+    const read = vi.spyOn(api, 'getLatestCanonReconciliation').mockResolvedValue(initial)
+    const panel = (id: string) => <ChapterFeedbackPanel project={project} chapter={{ ...chapter, id }} onWorkspaceChanged={vi.fn()} />
+    const view = render(panel(chapter.id))
+    fireEvent.click((await screen.findAllByRole('button', { name: '编辑后接受' }))[0])
+    fireEvent.change(screen.getByLabelText('事实摘要'), { target: { value: '保留这个改动' } })
+    fireEvent.click(screen.getAllByRole('button', { name: '拒绝' })[1])
+    view.rerender(panel('another-chapter'))
+    await screen.findByText(preferenceCandidate().compact_rule)
+    expect(screen.queryByLabelText('事实摘要')).not.toBeInTheDocument()
+    view.unmount()
+    const reopened = render(panel(chapter.id))
+    expect(await screen.findByLabelText('事实摘要')).toHaveValue('保留这个改动')
+    expect(screen.getAllByRole('button', { name: '拒绝' })[1]).toHaveAttribute('aria-pressed', 'true')
+    reopened.unmount()
+    read.mockResolvedValue({ ...initial, reconciliation: { ...initial.reconciliation, revision: 10 } })
+    render(panel(chapter.id))
+    await screen.findByText(preferenceCandidate().compact_rule)
+    expect(screen.queryByLabelText('事实摘要')).not.toBeInTheDocument()
+    expect(localStorage.length).toBe(0)
+  })
+
+  it('still lets the author submit when local storage is unavailable', async () => {
+    const fail = () => { throw new Error('unavailable') }
+    for (const action of ['getItem', 'setItem', 'removeItem'] as const) {
+      vi.spyOn(Object.getPrototypeOf(localStorage), action).mockImplementation(fail)
+    }
+    const { decide } = renderFeedback(snapshot('ready', { canon_candidates: [canonCandidate()] }))
+    fireEvent.click(await screen.findByRole('button', { name: '接受' }))
+    fireEvent.click(screen.getByRole('button', { name: '提交 1 条事实决定' }))
+    await screen.findByText('已写入 1 条，忽略 0 条。')
+    expect(decide).toHaveBeenCalledOnce()
+  })
+})
+
+describe('feedback version and confirmation safeguards', () => {
+  it('marks a conflict as reviewed only after the author accepts that card individually', async () => {
+    const { decide } = renderFeedback(snapshot('ready', {
+      canon_candidates: [canonCandidate(), canonCandidate({ id: 'safe', conflicts: [], summary: '林川抵达南平。' })],
+    }))
+    fireEvent.click((await screen.findAllByRole('button', { name: '接受' }))[0])
+    fireEvent.click(screen.getByRole('button', { name: '接受其余' }))
+    expect(decide).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '提交 2 条事实决定' }))
+    await screen.findByText('已写入 2 条，忽略 0 条。')
+    expect(decide.mock.calls[0][2].canon_decisions).toEqual([
+      { candidate_id: 'canon-1', action: 'accept', expected_revision: 2, reviewed_conflict: true },
+      { candidate_id: 'safe', action: 'accept', expected_revision: 2 },
+    ])
+  })
+
+  it('clears stale drafts and never offers a write or plan for an older approval', async () => {
+    const initial = snapshot('ready', { canon_candidates: [canonCandidate()] })
+    const { view, decide } = renderFeedback(initial, { ...initial, rolling_plan_replenishment: rollingPlan() })
+    fireEvent.click(await screen.findByRole('button', { name: '接受' }))
+    expect(localStorage.length).toBe(1)
+    view.unmount()
+    render(<ChapterFeedbackPanel project={project} chapter={{ ...chapter, revision: 8 }} onWorkspaceChanged={vi.fn()} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('正文版本已变化')
+    expect(localStorage.length).toBe(0)
+    fireEvent.click(screen.getByRole('button', { name: '查看 1 条已失效记录' }))
+    expect(screen.getByText(canonCandidate().summary)).toBeVisible()
+    expect(screen.queryByRole('button', { name: /接受|提交|采用/ })).not.toBeInTheDocument()
+    expect(decide).not.toHaveBeenCalled()
+  })
+
+  it('clears saved choices on success even when the subsequent refresh needs retrying', async () => {
+    const { decide, request } = renderFeedback(snapshot('ready', { preference_candidates: [preferenceCandidate()] }))
+    fireEvent.click(await screen.findByRole('button', { name: '拒绝' }))
+    request.mockRejectedValueOnce(new Error('fetch_failed'))
+    fireEvent.click(screen.getByRole('button', { name: '提交 1 条偏好决定' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('决定已保存')
+    expect(localStorage.length).toBe(0)
+    expect(screen.queryByRole('button', { name: /提交/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '刷新候选' }))
+    expect(await screen.findByRole('button', { name: '进入下一章' })).toBeEnabled()
+    expect(decide).toHaveBeenCalledOnce()
+    expect(decide.mock.calls[0][2].preference_decisions).toEqual([
+      { candidate_id: 'preference-1', action: 'reject', expected_revision: 1 },
+    ])
+  })
+
+  it('shows the proposed plan after skipping and keeps adoption separate from the skip', async () => {
+    const plan = rollingPlan({ source_canon_record_ids: [] })
+    const { decide } = renderFeedback(snapshot('ready', { canon_candidates: [canonCandidate()] }), snapshot('decided', {
+      canon_candidates: [canonCandidate({ state: 'skipped', revision: 3 })],
+      rolling_plan_replenishment: plan,
+    }))
+    const adopt = vi.spyOn(api, 'adoptRollingPlanReplenishment').mockResolvedValue({ ...plan, state: 'adopted', revision: 1 })
+    fireEvent.click(await screen.findByRole('button', { name: '这一章先不处理，继续写下一章' }))
+    const primary = await screen.findByRole('button', { name: '采用未来 3 章计划' })
+    expect(decide).toHaveBeenCalledOnce()
+    expect(adopt).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: '进入下一章' })).not.toBeInTheDocument()
+    expect(primary).toHaveClass('state-primary')
+    fireEvent.click(primary)
+    expect(await screen.findByRole('button', { name: '进入下一章' })).toBeEnabled()
+    expect(adopt).toHaveBeenCalledOnce()
   })
 })

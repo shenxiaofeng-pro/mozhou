@@ -5,6 +5,11 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import { ContextPacketPanel } from './ContextPacketPanel'
 
+// Vitest stubs stylesheet imports. Load the actual cascade for computed contrast checks.
+const { readFileSync } = await vi.importActual<{ readFileSync(path: string, encoding: 'utf8'): string }>('node:fs')
+const panelCss = ['src/components/ContextPacketPanel.css', 'src/styles.css']
+  .map((path) => readFileSync(path, 'utf8')).join('\n')
+
 const packet: ContextPacket = {
   id: '7e4dbbc5-af7d-40a5-a8ee-69322bc8b667',
   project_id: '05f14cb8-d0ed-4489-bc20-31c44c1efbba',
@@ -143,13 +148,15 @@ it('explains selected and excluded sources and protects hard constraints', async
   )
 
   expect(screen.getByRole('heading', { name: '本次模型真正会读到什么' })).toBeVisible()
+  await user.click(screen.getByText('查看完整发送内容'))
   expect(screen.getByText('硬约束 · 不可静默移除')).toBeVisible()
-  expect(screen.getByText(/字符 220–246/)).toBeVisible()
+  expect(screen.getByText(/原文位置 220–246/)).toBeVisible()
   await user.click(screen.getByRole('button', { name: '本章固定' }))
   expect(onSetDirective).toHaveBeenCalledWith(packet.items[1], 'pin')
 
   await user.click(screen.getByText('未入选与原因 · 1'))
-  expect(screen.getByText(/candidate_invalid/)).toBeVisible()
+  expect(screen.getByText('未来知识状态为分歧后待复核，禁止作为确定事实')).toBeVisible()
+  expect(screen.queryByText(/candidate_invalid/)).not.toBeInTheDocument()
 })
 
 it('allows an author-pinned item to be cleared after it becomes required', async () => {
@@ -181,11 +188,12 @@ it('allows an author-pinned item to be cleared after it becomes required', async
     />,
   )
 
+  await user.click(screen.getByText('查看完整发送内容'))
   await user.click(screen.getByRole('button', { name: '取消固定' }))
   expect(onClearDirective).toHaveBeenCalledWith(pinnedItem)
 })
 
-it('never renders reference titles, source text, evidence coordinates or identifiers', () => {
+it('never renders reference titles, source text, evidence coordinates or identifiers', async () => {
   const protectedItem = {
     ...packet.items[1],
     id: 'writing-pattern-profile:secret-id',
@@ -214,12 +222,49 @@ it('never renders reference titles, source text, evidence coordinates or identif
     />,
   )
 
+  await userEvent.click(screen.getByText('查看完整发送内容'))
   expect(screen.getByText('写作模式规则')).toBeVisible()
   expect(screen.getByText(/不会显示参考作品原文/)).toBeVisible()
   expect(screen.queryByText(/秘密畅销书/)).not.toBeInTheDocument()
   expect(screen.queryByText(/绝不能出现在/)).not.toBeInTheDocument()
   expect(screen.queryByText(/秘密证据句/)).not.toBeInTheDocument()
   expect(screen.queryByText(/秘密作品冲突/)).not.toBeInTheDocument()
-  expect(screen.queryByText(/字符 100/)).not.toBeInTheDocument()
+  expect(screen.queryByText(/原文位置 100/)).not.toBeInTheDocument()
   expect(screen.queryByText(/secret-profile-id/)).not.toBeInTheDocument()
+})
+
+function luminance(color: string) {
+  const [r, g, b] = Array.from(color.matchAll(/\d+/g), ([component]) => {
+    const value = Number(component) / 255
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+it.each(['#19262a', '#fffefa'])('keeps full context legible against %s in the collapsed and expanded preview', async (background) => {
+  const content = '待发送的章节内容'.repeat(100) + '清单结尾'
+  const { container } = render(<div className={background === '#19262a' ? 'ai-outbound-preview' : 'review-preview'} style={{ background }}>
+    <style>{panelCss}</style>
+    <ContextPacketPanel packet={{ ...packet, items: [{ ...packet.items[0], content }, ...packet.items.slice(1)] }}
+      onSetDirective={vi.fn()} onClearDirective={vi.fn()} />
+  </div>)
+  const details = screen.getByText('查看完整发送内容').closest('details')
+  expect(details).not.toHaveAttribute('open')
+  await userEvent.click(screen.getByText('查看完整发送内容'))
+  await userEvent.click(screen.getByText('未入选与原因 · 1'))
+  expect(screen.getByText(content)).toBeVisible()
+  const elements = container.querySelectorAll<HTMLElement>('.context-packet-panel *')
+  for (const element of elements) {
+    if (![...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())) continue
+    const style = getComputedStyle(element)
+    expect(parseFloat(style.fontSize), element.tagName).toBeGreaterThanOrEqual(12)
+    let surface = element
+    while (getComputedStyle(surface).backgroundColor === 'rgba(0, 0, 0, 0)' && surface.parentElement) {
+      surface = surface.parentElement
+    }
+    const ink = luminance(style.color)
+    const paper = luminance(getComputedStyle(surface).backgroundColor)
+    const ratio = (Math.max(ink, paper) + 0.05) / (Math.min(ink, paper) + 0.05)
+    expect(ratio, element.outerHTML.slice(0, 80)).toBeGreaterThanOrEqual(4.5)
+  }
 })

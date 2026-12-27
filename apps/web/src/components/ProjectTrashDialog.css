@@ -55,7 +55,7 @@
 .project-trash-legacy p:first-child { margin-top: 0; }
 .project-trash-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.5rem; margin: 1.25rem 0; }
 .project-trash-counts div { padding: 0.65rem; background: var(--mist); border-radius: 0.35rem; }
-.project-trash-counts dt { font-size: 0.7rem; color: var(--slate); }
+.project-trash-counts dt { font-size: var(--text-xs); color: var(--slate); }
 .project-trash-counts dd { margin: 0.15rem 0 0; font-size: 1.25rem; font-weight: 750; }
 .project-trash-title-input { display: grid; gap: 0.4rem; margin: 1rem 0; }
 .project-trash-title-input input { width: 100%; min-width: 0; border: 1px solid var(--line); padding: 0.7rem; background: var(--paper); color: var(--ink); font: inherit; }

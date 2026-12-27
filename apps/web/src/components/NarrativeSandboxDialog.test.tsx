@@ -12,8 +12,9 @@ import type {
 } from '@mozhou/contracts'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { checkModelSetup, mockConnected, mockDisconnected } from '../modelTestHelpers'
 import { api } from '../api'
 import { NarrativeSandboxDialog } from './NarrativeSandboxDialog'
 
@@ -163,6 +164,22 @@ afterEach(() => {
 })
 
 describe('NarrativeSandboxDialog', () => {
+  beforeEach(mockConnected)
+
+  it('connects from AI mode without closing the sandbox or blocking local runs', async () => {
+    mockDisconnected()
+    vi.spyOn(api, 'listSandboxTemplates').mockResolvedValue([template])
+    vi.spyOn(api, 'getSandboxWorkspace').mockResolvedValue({ ...empty, snapshots: [snapshot], branches: [branch] })
+    const onClose = vi.fn()
+    render(<NarrativeSandboxDialog project={project} onClose={onClose} />)
+    const mode = await screen.findByLabelText('推演模式')
+    expect(screen.getByRole('button', { name: '建立受约束推演' })).toBeEnabled()
+    await userEvent.selectOptions(mode, 'ai')
+    await checkModelSetup()
+    expect(mode).toHaveValue('ai')
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
   it('shows only templates compatible with the current fantasy genre', async () => {
     const fantasyTemplate: SandboxTemplate = {
       ...template,
@@ -214,12 +231,32 @@ describe('NarrativeSandboxDialog', () => {
     expect(screen.getByText(report.disclaimer)).toBeVisible()
     expect(api.advanceSandboxRun).toHaveBeenCalledTimes(3)
     await user.click(screen.getByRole('button', { name: '形成章纲候选' }))
-    expect(await screen.findByText('章纲候选 · candidate')).toBeVisible()
+    expect(await screen.findByText('章纲候选 · 待确认')).toBeVisible()
     await user.click(screen.getByRole('button', { name: '批准为创作参考' }))
 
-    await waitFor(() => expect(screen.getByText('章纲候选 · approved')).toBeVisible())
+    await waitFor(() => expect(screen.getByText('章纲候选 · 已批准')).toBeVisible())
     expect(api.decideSandboxCandidate).toHaveBeenCalledWith(candidate.id, 'approve')
     expect(screen.getByRole('heading', { name: '批准也不会直接写正文、事实或时间线' })).toBeVisible()
+  })
+
+  it('numbers same-branch runs and marks only the replay even after reopening', async () => {
+    const first = run('completed', 3)
+    const next = { ...run('ready', 0), id: 'replay-test' }
+    const history = { ...empty, snapshots: [snapshot], branches: [branch] }
+    vi.spyOn(api, 'listSandboxTemplates').mockResolvedValue([template])
+    vi.spyOn(api, 'getSandboxWorkspace')
+      .mockResolvedValueOnce({ ...history, runs: [first] })
+      .mockResolvedValue({ ...history, runs: [next, first] })
+    vi.spyOn(api, 'replaySandboxRun').mockResolvedValue(next)
+    const user = userEvent.setup()
+    const view = render(<NarrativeSandboxDialog project={project} onClose={vi.fn()} />)
+    await user.click(await screen.findByRole('button', { name: '同种子重放' }))
+    expect(await screen.findByText('第 2 次 · 重放 · ' + branch.label)).toBeVisible()
+    expect(screen.getByText('第 1 次 · ' + branch.label)).toBeVisible()
+    view.unmount()
+    render(<NarrativeSandboxDialog project={project} onClose={vi.fn()} />)
+    expect(await screen.findByText('第 2 次 · 重放 · ' + branch.label)).toBeVisible()
+    localStorage.removeItem('mozhou:sandbox-replays:' + project.id)
   })
 
   it('supports cancelling a durable run before the next round', async () => {

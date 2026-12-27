@@ -59,6 +59,7 @@ from app.review.repository import ReviewRepository
 from app.review.rules import (
     EXTERNAL_REVIEW_DIMENSIONS,
     LOCAL_REVIEW_DIMENSIONS,
+    LOCAL_RULES_VERSION,
     build_local_findings,
     make_finding,
 )
@@ -71,7 +72,7 @@ def _canonical_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _estimated_cost(
+def estimated_cost(
     input_tokens: int,
     output_tokens: int,
     input_rate: int | None,
@@ -146,7 +147,7 @@ class ReviewService:
             for dimension in request.dimensions
             if dimension in LOCAL_REVIEW_DIMENSIONS
         ]
-        profile, profile_name, provider, model = self._preview_profile(bool(external))
+        profile, profile_name, provider, model = self.preview_profile(bool(external))
         base_tokens = estimate_tokens(context_text)
         input_tokens = base_tokens * len(external)
         output_tokens = 1_200 * len(external)
@@ -172,7 +173,7 @@ class ReviewService:
             estimated_input_tokens=input_tokens,
             estimated_output_tokens=output_tokens,
             estimated_calls=len(external),
-            estimated_cost_microusd=_estimated_cost(
+            estimated_cost_microusd=estimated_cost(
                 input_tokens,
                 output_tokens,
                 (
@@ -235,6 +236,7 @@ class ReviewService:
             _canonical_json(
                 {
                     **input_payload,
+                    **({"local_rules": LOCAL_RULES_VERSION} if preview.local_dimensions else {}),
                     "profile_id": preview.profile_id,
                     "model": preview.model,
                     "parent_job_id": request.parent_job_id,
@@ -367,7 +369,13 @@ class ReviewService:
                     dimension,
                     job.id,
                 )
-                self._save_dimension_artifact(job, chunk.id, dimension, findings, "local", "review-rules-v1")
+                decisions = self.reviews.finding_decisions(target.id, target.revision)
+                for finding in findings:
+                    if finding.dedupe_key in decisions:
+                        finding.state = decisions[finding.dedupe_key]
+                self._save_dimension_artifact(
+                    job, chunk.id, dimension, findings, "local", LOCAL_RULES_VERSION,
+                )
                 self.jobs.transition_chunk(chunk.id, ChunkState.SUCCEEDED)
                 completed += 1
                 self.jobs.update_progress(
@@ -561,12 +569,12 @@ class ReviewService:
         )
         return workspace, target, review_window, packet
 
-    def _preview_profile(
+    def preview_profile(
         self,
         needs_external: bool,
     ) -> tuple[ModelProfile | None, str, str, str]:
         if not needs_external:
-            return None, "本地规则", "local", "review-rules-v1"
+            return None, "本地规则", "local", LOCAL_RULES_VERSION
         profile = (
             self.profiles.get_task_profile(AiTaskType.REVIEW)
             if self.profiles is not None

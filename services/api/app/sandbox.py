@@ -355,6 +355,23 @@ class SandboxWorkspace(BaseModel):
     candidates: list[SandboxCandidate]
 
 
+SANDBOX_LABELS = {
+    "observe": "观察", "negotiate": "谈判", "invest": "投入", "investigate": "打探",
+    "relocate": "转移", "mobilize": "调集", "publicize": "造势", "trade": "交易",
+    "influence": "影响力", "capital": "资金", "goods": "物资", "logistics": "后勤",
+    "intelligence": "情报", "diplomacy": "外交", "mobility": "机动",
+    "organization": "组织", "media": "传播", "commerce": "商贸",
+    "total_momentum": "总动量", "remaining_resources": "剩余资源",
+    "relationship_balance": "关系总值",
+}
+
+
+def _variable_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return "发生" if value else "不发生"
+    return str(value)
+
+
 ACTION_RULES: dict[SandboxActionKind, dict[str, Any]] = {
     "observe": {"capability": None, "costs": {}, "target": False, "remote": True},
     "negotiate": {
@@ -964,7 +981,7 @@ class NarrativeSandboxService:
             assumptions = [
                 "本轮只依据快照内知识、位置、能力、资源与分支变量",
                 *[
-                    f"变量“{key}”设为“{value}”"
+                    f"变量“{key}”设为“{_variable_text(value)}”"
                     for key, value in sorted(json.loads(str(branch["variables_json"])).items())
                 ],
             ]
@@ -1250,7 +1267,7 @@ class NarrativeSandboxService:
                 "模型只提出行动，知识、位置、能力、资源和结果均由本地规则裁决",
                 f"模型本轮假设：{proposal.round_assumption}",
                 *[
-                    f"变量“{key}”设为“{value}”"
+                    f"变量“{key}”设为“{_variable_text(value)}”"
                     for key, value in sorted(json.loads(str(branch["variables_json"])).items())
                 ],
             ]
@@ -1351,8 +1368,14 @@ class NarrativeSandboxService:
                         for action in round_item.actions
                         if action.actor_id == outcome.actor_id
                     ),
-                    self._change_summary(outcome),
-                    "可能改变下一轮的可用资源、关系或位置选择",
+                    self._change_summary(
+                        outcome,
+                        next(
+                            action.target_actor_name
+                            for action in round_item.actions
+                            if action.actor_id == outcome.actor_id
+                        ),
+                    ),
                 ],
                 counterexample="若分支变量、他方目标或现实约束改变，本结论可能不成立。",
             )
@@ -1394,6 +1417,7 @@ class NarrativeSandboxService:
             key=lambda item: (item[1], item[0]),
             default=("", 0),
         )
+        names = {item.id: item.name for item in actors}
         feasible = self._feasible_actions(actor, actor_state)
         return SandboxInterview(
             run_id=run_id,
@@ -1419,7 +1443,7 @@ class NarrativeSandboxService:
                 SandboxInterviewAnswer(
                     question="下一步最可行的行动是什么？",
                     answer=(
-                        f"在{actor_state['location']}优先考虑“{feasible[0]}”行动。"
+                        f"在{actor_state['location']}优先考虑“{SANDBOX_LABELS[feasible[0]]}”行动。"
                         if feasible
                         else "当前资源不足，只能观察并等待条件变化。"
                     ),
@@ -1429,7 +1453,7 @@ class NarrativeSandboxService:
                 SandboxInterviewAnswer(
                     question="谁最可能阻碍你？",
                     answer=(
-                        f"关系值最低的是 {lowest_relation[0]}（{lowest_relation[1]}）。"
+                        f"关系值最低的是{names.get(lowest_relation[0], '未知参与方')}（{lowest_relation[1]}）。"
                         if lowest_relation[0]
                         else "快照没有足够关系证据判断。"
                     ),
@@ -1561,8 +1585,9 @@ class NarrativeSandboxService:
             values = [scores[run_id].get(key, 0) for run_id in run_ids]
             if len(set(values)) > 1:
                 differences.append(
-                    f"{key}：" + "；".join(
-                        f"{run_id[:8]}={scores[run_id].get(key, 0)}" for run_id in run_ids
+                    f"{SANDBOX_LABELS[key]}：" + "；".join(
+                        f"第{index}次推演 {scores[run_id].get(key, 0)}"
+                        for index, run_id in enumerate(run_ids, 1)
                     )
                 )
         return SandboxComparison(
@@ -1760,17 +1785,17 @@ class NarrativeSandboxService:
         actor_state = state["actors"][actor.id]
         rule = ACTION_RULES[action_kind]
         if action_kind != "observe" and action_kind not in actor.allowed_actions:
-            raise SandboxValidationError(f"{actor.name}不允许执行“{action_kind}”")
+            raise SandboxValidationError(f"{actor.name}不允许执行“{SANDBOX_LABELS[action_kind]}”")
         capability = rule["capability"]
         if capability is not None and capability not in actor.capabilities:
-            raise SandboxValidationError(f"{actor.name}缺少行动能力“{capability}”")
+            raise SandboxValidationError(f"{actor.name}缺少行动能力“{SANDBOX_LABELS[capability]}”")
         missing_knowledge = set(required_knowledge) - set(actor_state["knowledge"])
         if missing_knowledge:
             raise SandboxValidationError(f"{actor.name}不知道“{min(missing_knowledge)}”")
         if action_kind != "relocate" and location != actor_state["location"]:
             raise SandboxValidationError(f"{actor.name}不在行动地点“{location}”")
         if rule["target"] and target is None:
-            raise SandboxValidationError(f"行动“{action_kind}”需要有效目标")
+            raise SandboxValidationError(f"行动“{SANDBOX_LABELS[action_kind]}”需要有效目标")
         if target is not None and target.id == actor.id:
             raise SandboxValidationError("行动目标不能是自己")
         if target is not None and not rule["remote"]:
@@ -1779,11 +1804,11 @@ class NarrativeSandboxService:
                 raise SandboxValidationError(f"{actor.name}与{target.name}不在同一地点")
         for resource, amount in rule["costs"].items():
             if int(actor_state["resources"].get(resource, 0)) < int(amount):
-                raise SandboxValidationError(f"{actor.name}的资源“{resource}”不足")
+                raise SandboxValidationError(f"{actor.name}的资源“{SANDBOX_LABELS[resource]}”不足")
         target_name = target.name if target is not None else None
         destination = location if action_kind == "relocate" else actor_state["location"]
         summary = (
-            f"{actor.name}在{destination}执行“{action_kind}”"
+            f"{actor.name}在{destination}执行“{SANDBOX_LABELS[action_kind]}”"
             + (f"，目标为{target_name}" if target_name else "")
         )
         return SandboxAction(
@@ -1818,7 +1843,9 @@ class NarrativeSandboxService:
             actor_state["relationships"][action.target_actor_id] = max(
                 -100, min(100, current + delta)
             )
-            relationship_changes[action.target_actor_id] = delta
+            relationship_changes[action.target_actor_id] = (
+                actor_state["relationships"][action.target_actor_id] - current
+            )
         location_change = None
         if action.action_kind == "relocate" and action.location != actor_state["location"]:
             actor_state["location"] = action.location
@@ -1831,15 +1858,19 @@ class NarrativeSandboxService:
             signal = f"第{ordinal}轮局势信号"
             if signal not in actor_state["knowledge"]:
                 actor_state["knowledge"].append(signal)
-        return SandboxOutcome(
+        outcome = SandboxOutcome(
             actor_id=action.actor_id,
-            summary=f"{action.summary}；行动改变了可用资源或局势动量。",
+            summary=action.summary,
             resource_changes=resource_changes,
             relationship_changes=relationship_changes,
             location_change=location_change,
             momentum_change=momentum_change,
             confidence=0.62 if action.action_kind == "observe" else 0.72,
         )
+
+        changes = NarrativeSandboxService._change_summary(outcome, action.target_actor_name)
+        outcome.summary = f"{action.summary}；{changes}。"
+        return outcome
 
     @staticmethod
     def _feasible_actions(actor: SandboxActor, actor_state: dict[str, Any]) -> list[SandboxActionKind]:
@@ -2001,15 +2032,22 @@ class NarrativeSandboxService:
         )
 
     @staticmethod
-    def _change_summary(outcome: SandboxOutcome) -> str:
+    def _change_summary(outcome: SandboxOutcome, target: str | None) -> str:
+        def change(label: str, amount: int) -> str:
+            return f"{label}{'增加' if amount > 0 else '减少'} {abs(amount)}"
+
         parts = [
-            *[f"{key}{value:+d}" for key, value in outcome.resource_changes.items()],
-            *[f"关系 {key}{value:+d}" for key, value in outcome.relationship_changes.items()],
+            change(SANDBOX_LABELS.get(key, "资源"), value)
+            for key, value in sorted(outcome.resource_changes.items()) if value
         ]
+        for value in outcome.relationship_changes.values():
+            if value:
+                parts.append(change(f"与{target or '对方'}的关系值", value))
         if outcome.location_change:
-            parts.append(f"位置→{outcome.location_change}")
-        parts.append(f"动量{outcome.momentum_change:+d}")
-        return "、".join(parts)
+            parts.append(f"转移至{outcome.location_change}")
+        if outcome.momentum_change:
+            parts.append(change("局势动量", outcome.momentum_change))
+        return "，".join(parts) or "资源和局势均未变化"
 
     @staticmethod
     def _scores(state: dict[str, Any]) -> dict[str, int]:

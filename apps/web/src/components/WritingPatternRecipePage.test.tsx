@@ -334,7 +334,7 @@ describe('WritingPatternRecipePage', () => {
       purpose: 'learn',
       strategy: 'transform',
       weight: 60,
-      applicable_stages: ['startup'],
+      applicable_stages: ['startup', 'rolling', 'chapter_brief', 'chapter_draft', 'review'],
       chapter_start: null,
       chapter_end: null,
       note: '',
@@ -404,6 +404,72 @@ describe('WritingPatternRecipePage', () => {
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   })
 
+  it('leaves the saved recipe unapplied when the reuse preview no longer matches the topic', async () => {
+    vi.mocked(api.previewWritingPatternRecipeReuse).mockResolvedValueOnce({ ...profilePreview, topic_revision: 5 })
+    const user = userEvent.setup()
+    render(<WritingPatternRecipePage workspace={workspace} onBack={vi.fn()} />)
+    await user.click(await screen.findByText('查看技法与来源证据'))
+    await user.click(await screen.findByRole('button', { name: '加入配方' }))
+    await user.click(screen.getByRole('button', { name: '编译配方预览' }))
+    await user.click(await screen.findByRole('button', { name: '保存并用于当前作品' }))
+    expect(await screen.findByText(/装入规则或选题已变化/)).toBeVisible()
+    expect(screen.getByText(/配方第 1 版已保存/)).toBeVisible()
+    expect(api.reuseWritingPatternRecipe).not.toHaveBeenCalled()
+  })
+
+  it('shows the active rules, cancels without writes and retries a guarded replacement without saving twice', async () => {
+    const old = { ...activeProfile, id: 'old', recipe_name: '旧版节奏', rule_count: 1, lifecycle_revision: 3,
+      model_safe_profile: { ...profilePreview.model_safe_profile, rules: [
+        { ...profilePreview.model_safe_profile.rules[0], name: '写作规则 001 · emotional_rhythm' },
+      ] } }
+    vi.mocked(api.listWritingPatternProfiles).mockResolvedValue([old])
+    vi.spyOn(api, 'getWritingPatternProfile').mockResolvedValue(old)
+    vi.mocked(api.reuseWritingPatternRecipe).mockRejectedValueOnce(new Error('装入失败'))
+    const user = userEvent.setup()
+    render(<WritingPatternRecipePage workspace={workspace} onBack={vi.fn()} />)
+    expect(await screen.findByText('写作规则 001 · 情绪回报')).toBeVisible()
+    await user.click(await screen.findByText('查看技法与来源证据'))
+    await user.click(await screen.findByRole('button', { name: '加入配方' }))
+    await user.click(screen.getByRole('button', { name: '编译配方预览' }))
+    expect(await screen.findByText(/将替换正在使用的《旧版节奏》（1 条规则）/)).toBeVisible()
+    expect(screen.getByText('原规则：写作规则 001 · 情绪回报。')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '保存并用于当前作品' }))
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    expect(api.createWritingPatternRecipe).not.toHaveBeenCalled()
+    expect(api.updateWritingPatternProfileLifecycle).not.toHaveBeenCalled()
+    expect(api.reuseWritingPatternRecipe).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '保存并用于当前作品' }))
+    await user.click(screen.getByRole('button', { name: '确认替换并装入' }))
+    expect(await screen.findByText('装入失败')).toBeVisible()
+    expect(screen.getByText('写作规则 001 · 情绪回报')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '重试装入已保存版本' }))
+    await user.click(screen.getByRole('button', { name: '确认替换并装入' }))
+    expect(await screen.findByText('写作模式已装入当前作品，并绑定当前确认选题。')).toBeVisible()
+    expect(api.createWritingPatternRecipe).toHaveBeenCalledTimes(1)
+    expect(api.reuseWritingPatternRecipe).toHaveBeenLastCalledWith(projectId, recipeVersionId,
+      expect.objectContaining({ replace_active: { profile_id: 'old', expected_lifecycle_revision: 3 } }))
+  })
+
+  it('saves and installs with both preview guards in a single author action', async () => {
+    const user = userEvent.setup()
+    render(<WritingPatternRecipePage workspace={workspace} onBack={vi.fn()} />)
+    await user.click(await screen.findByText('查看技法与来源证据'))
+    await user.click(await screen.findByRole('button', { name: '加入配方' }))
+    await user.click(screen.getByRole('button', { name: '编译配方预览' }))
+    expect(await screen.findByText('将用于当前作品的规则')).toBeVisible()
+    expect(api.reuseWritingPatternRecipe).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '保存并用于当前作品' }))
+    expect(await screen.findByText('写作模式已装入当前作品，并绑定当前确认选题。')).toBeVisible()
+    expect(api.createWritingPatternRecipe).toHaveBeenCalledWith(projectId, expect.objectContaining({
+      expected_preview_sha256: recipePreview.preview_sha256,
+    }))
+    expect(api.reuseWritingPatternRecipe).toHaveBeenCalledWith(projectId, recipeVersionId, {
+      expected_recipe_content_sha256: savedVersion.content_sha256,
+      expected_topic_revision: 4,
+      expected_preview_sha256: profilePreview.preview_sha256,
+    })
+  })
+
   it('requires every compiler conflict to be resolved and recompiled before saving', async () => {
     const user = userEvent.setup()
     const secondItem = {
@@ -454,6 +520,8 @@ describe('WritingPatternRecipePage', () => {
     await user.click(screen.getByRole('button', { name: '编译配方预览' }))
 
     expect(await screen.findByText('同一阶段有多条需要保留的规则')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '保存并用于当前作品' })).toBeDisabled()
+    expect(api.reuseWritingPatternRecipe).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: '保存为全局配方' })).toBeDisabled()
     await user.click(screen.getByRole('radio', { name: '只采用一条来源规则' }))
     await user.selectOptions(screen.getByLabelText('选择保留的来源'), sha('1'))
@@ -469,7 +537,7 @@ describe('WritingPatternRecipePage', () => {
         }],
       }),
     ))
-    expect(await screen.findByText('规则已稳定，可以保存为不可变版本。')).toBeInTheDocument()
+    expect(await screen.findByText('规则已通过检查，可以保存并用于当前作品。')).toBeInTheDocument()
   })
 
   it('opens a global immutable version before reuse and manages the project profile lifecycle', async () => {
@@ -495,7 +563,8 @@ describe('WritingPatternRecipePage', () => {
     await user.click(screen.getByRole('button', { name: '确认装入为当前模式' }))
 
     expect(await screen.findByText('当前写作模式')).toBeInTheDocument()
-    expect(screen.getByText('模式快照 ffffffffff')).toBeInTheDocument()
+    expect(screen.getByText('写作规则快照')).toBeInTheDocument()
+    expect(screen.queryByText(/ffffffffff/)).not.toBeInTheDocument()
     expect(api.reuseWritingPatternRecipe).toHaveBeenCalledWith(projectId, recipeVersionId, {
       expected_recipe_content_sha256: sha('r'),
       expected_topic_revision: 4,

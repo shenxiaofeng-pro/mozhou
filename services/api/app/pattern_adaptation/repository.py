@@ -255,16 +255,60 @@ class PatternAdaptationRepository:
                 (reason[:200], _now(), proposal_id),
             )
 
-    def mark_invalid(self, proposal_id: str, reason: str) -> None:
-        with self.database.connect() as connection:
-            connection.execute(
-                """
-                UPDATE writing_pattern_adaptation_proposals
-                SET result_state = 'invalid', stale_reason = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (reason[:200], _now(), proposal_id),
-            )
+    @staticmethod
+    def adoption_version_id(
+        connection: Connection,
+        candidate: PatternAdaptationCandidate,
+        content: BookBlueprintContent,
+        timestamp: str,
+    ) -> str:
+        """Bind the archive and originality check to the exact adopted text.
+
+        Keeping the project title is an author choice. Preserve the proposed
+        version and store a separate snapshot when the effective title differs.
+        """
+        version = candidate.current_version
+        current = connection.execute(
+            "SELECT current_revision, current_content_sha256 "
+            "FROM writing_pattern_adaptation_candidates WHERE id = ?",
+            (candidate.id,),
+        ).fetchone()
+        if current is None or tuple(current) != (version.revision, version.content_sha256):
+            raise PatternAdaptationConflictError("candidate_changed")
+        if content == version.blueprint:
+            return version.id
+        digest = candidate_content_sha256(
+            content, version.key_scene_sequence, version.transformation_notes
+        )
+        prior = connection.execute(
+            "SELECT id FROM writing_pattern_adaptation_candidate_versions "
+            "WHERE candidate_id = ? AND content_sha256 = ?",
+            (candidate.id, digest),
+        ).fetchone()
+        if prior is not None:
+            return str(prior["id"])
+        version_id = str(uuid4())
+        connection.execute(
+            """
+            INSERT INTO writing_pattern_adaptation_candidate_versions (
+                id, candidate_id, revision, blueprint_json,
+                key_scene_sequence_json, transformation_notes_json,
+                content_sha256, changed_fields_json, source, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'author_edit', ?)
+            """,
+            (
+                version_id,
+                candidate.id,
+                version.revision + 1,
+                content.model_dump_json(),
+                _json(version.key_scene_sequence),
+                _json(version.transformation_notes),
+                digest,
+                _json([BookBlueprintField.TITLE.value]),
+                timestamp,
+            ),
+        )
+        return version_id
 
     def edit_candidate(
         self,

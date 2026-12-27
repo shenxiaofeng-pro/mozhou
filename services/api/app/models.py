@@ -496,6 +496,10 @@ class Project(BaseModel):
     updated_at: str
 
 
+class ShelfProject(Project):
+    last_written_chapter: int | None
+
+
 class TopicDecision(BaseModel):
     id: str
     project_id: str
@@ -823,6 +827,8 @@ class DirectorStartupRequest(BaseModel):
 class SelectDirectorCandidateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    adopt_title: bool = False
+
     job_id: str = Field(min_length=36, max_length=36)
     candidate_id: str = Field(min_length=36, max_length=36)
     expected_blueprint_revision: int | None = Field(default=None, ge=0)
@@ -942,6 +948,8 @@ class VolumePlan(VolumePlanContent):
 class RollingChapterPlanContent(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
+    volume_number: int | None = Field(default=None, ge=1, le=100, exclude_if=lambda v: v is None)
+
     chapter_number: int = Field(ge=1, le=10_000)
     title: str = Field(min_length=1, max_length=120)
     reader_promise: str = Field(min_length=1, max_length=300)
@@ -952,6 +960,7 @@ class RollingChapterPlanContent(BaseModel):
     ending_cliffhanger: str = Field(min_length=1, max_length=300)
     verification: str = Field(min_length=1, max_length=500)
     scene_beats: list[DirectorSceneBeat] = Field(min_length=1, max_length=20)
+    foreshadowing: str = Field(default="", max_length=500, exclude_if=lambda v: not v)
 
 
 class RollingChapterPlan(RollingChapterPlanContent):
@@ -994,6 +1003,11 @@ class DirectorExpansionDraft(BaseModel):
             raise ValueError("卷级计划编号不能重复")
         if len(set(chapter_numbers)) != len(chapter_numbers):
             raise ValueError("滚动章纲编号不能重复")
+        if any(
+            item.volume_number is not None and item.volume_number not in volume_numbers
+            for item in self.chapters
+        ):
+            raise ValueError("章纲所属的卷不在本次计划中")
         return self
 
 
@@ -1758,6 +1772,11 @@ class AiStatus(BaseModel):
     profile_name: str | None = None
 
 
+class AiConnectionStatus(AiStatus):
+    needs_key: bool = False
+    task_routes: dict[str, AiStatus] = Field(default_factory=dict)
+
+
 class ConfigureAiRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -2156,13 +2175,25 @@ class CraftPatternMapEvidenceDraft(BaseModel):
 
     work_id: str = Field(min_length=1, max_length=100)
     segment_id: str = Field(min_length=1, max_length=100)
-    evidence_text: str = Field(min_length=8, max_length=240)
+    source_anchor_id: str = Field(pattern=r"^E[0-9]{4}$")
     evidence_summary: str = Field(min_length=1, max_length=160)
     confidence: float = Field(ge=0, le=1)
 
-    @field_validator("work_id", "segment_id", "evidence_text", "evidence_summary")
+    @field_validator("source_anchor_id", mode="before")
     @classmethod
-    def reject_unsafe_evidence_text(cls, value: str) -> str:
+    def normalize_source_anchor_id(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        normalized = value.strip().upper()
+        if normalized.startswith("E") and normalized[1:].isdigit():
+            ordinal = int(normalized[1:])
+            if 1 <= ordinal <= 9999:
+                return f"E{ordinal:04d}"
+        return normalized
+
+    @field_validator("work_id", "segment_id", "source_anchor_id", "evidence_summary")
+    @classmethod
+    def reject_unsafe_evidence_value(cls, value: str) -> str:
         if "\x00" in value:
             raise ValueError("证据不能包含空字节")
         return value
@@ -2213,6 +2244,13 @@ class CraftPatternReductionItemDraft(CraftPatternItemFields):
         if len(set(value)) != len(value):
             raise ValueError("证据标识不能重复")
         for item in value:
+            if (
+                len(item) == 7
+                and item.startswith("R")
+                and item[1:].isdigit()
+                and item != "R000000"
+            ):
+                continue
             try:
                 UUID(item)
             except (TypeError, ValueError) as error:

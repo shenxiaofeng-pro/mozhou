@@ -17,6 +17,7 @@ from app.creative_safety import CreativeSafetyGate, CreativeSafetyProvenance
 from app.database import Database
 from app.director.repository import DirectorRepository
 from app.fake_model import ChapterContext
+from app.manuscript.chapters import insert_chapter
 from app.models import (
     AcknowledgeOriginalityReportRequest,
     AppliedReferenceDimension,
@@ -68,6 +69,7 @@ from app.models import (
     SceneOriginalityCheck,
     SceneOriginalityFinding,
     SetSourceCardConfirmationRequest,
+    ShelfProject,
     SourceCard,
     SourceDocument,
     StoryEntity,
@@ -262,29 +264,15 @@ class ProjectRepository:
                 """,
                 (volume_id, project_id, timestamp, timestamp),
             )
-            connection.execute(
-                """
-                INSERT INTO chapters (
-                    id, project_id, volume_id, volume_number, chapter_number,
-                    sort_key, title, content, status, revision, updated_at
-                ) VALUES (?, ?, ?, 1, 1, 1024, ?, '', ?, 0, ?)
-                """,
-                (
-                    chapter_id,
-                    project_id,
-                    volume_id,
-                    "第一章 未命名",
-                    ChapterStatus.PLANNED.value,
-                    timestamp,
-                ),
-            )
-            ReviewRepository.append_chapter_version(
+            insert_chapter(
                 connection,
                 chapter_id=chapter_id,
-                chapter_revision=0,
-                content="",
-                source=ChapterVersionSource.INITIAL,
-                created_at=timestamp,
+                project_id=project_id,
+                volume_id=volume_id,
+                volume_number=1,
+                chapter_number=1,
+                title="第一章 未命名",
+                timestamp=timestamp,
             )
             from app.topic_decisions import insert_initial_topic_decision
 
@@ -297,13 +285,21 @@ class ProjectRepository:
             )
         return self.get_workspace(project_id)
 
-    def list_projects(self) -> list[Project]:
+    def list_projects(self) -> list[ShelfProject]:
         with self.database.connect() as connection:
             rows = connection.execute(
-                f"SELECT * FROM projects WHERE {visible_project_clause(connection)} "
-                "ORDER BY updated_at DESC, id DESC"
+                f"""
+                SELECT projects.*, (
+                    SELECT chapter_number FROM chapters
+                    WHERE chapters.project_id = projects.id AND deleted_at IS NULL
+                      AND length(trim(content, '　 ' || char(9, 10, 13))) > 0
+                    ORDER BY chapter_number DESC LIMIT 1
+                ) AS last_written_chapter
+                FROM projects WHERE {visible_project_clause(connection)}
+                ORDER BY updated_at DESC, id DESC
+                """
             ).fetchall()
-        return [self._project(row) for row in rows]
+        return [ShelfProject.model_validate(dict(row)) for row in rows]
 
     def project_exists(self, project_id: str) -> bool:
         with self.database.connect() as connection:
@@ -506,13 +502,29 @@ class ProjectRepository:
                 WHERE type = 'table' AND name = 'canon_reconciliations'
                 """
             ).fetchone()
+            completed_chapter_id = None
             if has_reconciliation_schema is not None:
+                completed = connection.execute(
+                    """
+                    SELECT c.id FROM canon_reconciliations r
+                    JOIN chapters c ON c.id = r.chapter_id
+                    JOIN chapter_approvals a ON a.id = r.approval_id
+                    WHERE r.project_id = ? AND r.state = 'decided' AND r.analysis_sha256 IS NOT NULL
+                      AND c.deleted_at IS NULL AND c.revision = a.chapter_revision
+                    ORDER BY c.chapter_number DESC LIMIT 1
+                    """,
+                    (project_id,),
+                ).fetchone()
+                if completed is not None:
+                    completed_chapter_id = str(completed["id"])
                 reconciliation_row = connection.execute(
                     """
                     SELECT reconciliation.id, reconciliation.chapter_id,
                            reconciliation.state
                     FROM canon_reconciliations reconciliation
                     JOIN chapters chapter ON chapter.id = reconciliation.chapter_id
+                    JOIN chapter_approvals approval ON approval.id = reconciliation.approval_id
+                      AND approval.chapter_revision = chapter.revision
                     WHERE reconciliation.project_id = ?
                       AND reconciliation.state IN ('pending', 'ready', 'failed')
                       AND chapter.deleted_at IS NULL
@@ -530,6 +542,9 @@ class ProjectRepository:
                     SELECT replenishment.id, replenishment.source_chapter_id
                     FROM rolling_plan_replenishments replenishment
                     JOIN chapters chapter ON chapter.id = replenishment.source_chapter_id
+                    JOIN canon_reconciliations r ON r.id = replenishment.reconciliation_id
+                    JOIN chapter_approvals a ON a.id = r.approval_id
+                      AND a.chapter_revision = chapter.revision
                     WHERE replenishment.project_id = ?
                       AND replenishment.state = 'candidate'
                       AND chapter.deleted_at IS NULL
@@ -642,6 +657,7 @@ class ProjectRepository:
                 rolling_plans=rolling_plans,
                 reconciliation=reconciliation,
                 rolling_replenishment=rolling_replenishment,
+                completed_feedback_chapter_id=completed_chapter_id,
             ),
             "volume_plans": [DirectorRepository.parse_volume_plan(row) for row in volume_plan_rows],
             "rolling_chapter_plans": rolling_plans,
@@ -2817,39 +2833,16 @@ class ProjectRepository:
             ).fetchone()
             if volume is None:
                 raise NotFoundError(project_id)
-            last_sort_key = int(
-                connection.execute(
-                    "SELECT COALESCE(MAX(sort_key), 0) FROM chapters "
-                    "WHERE volume_id = ?",
-                    (volume["id"],),
-                ).fetchone()[0]
-            )
-            connection.execute(
-                """
-                INSERT INTO chapters (
-                    id, project_id, volume_id, volume_number, chapter_number,
-                    sort_key, title, content,
-                    reader_promise, opening_hook, state_change, emotional_payoff,
-                    ending_cliffhanger,
-                    status, revision, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (
-                    chapter_id,
-                    project_id,
-                    volume["id"],
-                    volume["volume_number"],
-                    next_number,
-                    last_sort_key + 1024,
-                    title,
-                    request.reader_promise,
-                    request.opening_hook,
-                    request.state_change,
-                    request.emotional_payoff,
-                    request.ending_cliffhanger,
-                    ChapterStatus.PLANNED.value,
-                    timestamp,
-                ),
+            insert_chapter(
+                connection,
+                chapter_id=chapter_id,
+                project_id=project_id,
+                volume_id=volume["id"],
+                volume_number=volume["volume_number"],
+                chapter_number=next_number,
+                title=title,
+                brief=request,
+                timestamp=timestamp,
             )
             connection.execute(
                 "UPDATE projects SET updated_at = ? WHERE id = ?",
@@ -2858,14 +2851,6 @@ class ProjectRepository:
             row = connection.execute(
                 "SELECT * FROM chapters WHERE id = ?", (chapter_id,)
             ).fetchone()
-            ReviewRepository.append_chapter_version(
-                connection,
-                chapter_id=chapter_id,
-                chapter_revision=0,
-                content="",
-                source=ChapterVersionSource.INITIAL,
-                created_at=timestamp,
-            )
         if row is None:
             raise NotFoundError(chapter_id)
         return self._chapter(row)

@@ -111,7 +111,7 @@ class BetaMetrics(BaseModel):
     review_accepted_count: int = Field(ge=0)
     review_acceptance_rate: float | None
     median_seconds_to_approved_chapter: float | None
-    estimated_cost_microusd: int = Field(ge=0)
+    estimated_cost_microusd: int | None = Field(ge=0)
     failed_or_interrupted_jobs: int = Field(ge=0)
     recovered_retry_jobs: int = Field(ge=0)
     retry_recovery_rate: float | None
@@ -208,7 +208,7 @@ class BetaCounts(TypedDict):
     review_findings: int
     review_accepted: int
     critical_findings: int
-    estimated_cost_microusd: int
+    estimated_cost_microusd: int | None
     failed_jobs: int
     recovered_jobs: int
     originality_blocked: int
@@ -443,10 +443,12 @@ class BetaEvaluationService:
                 "SELECT COUNT(*) FROM review_findings WHERE project_id = ? "
                 "AND severity = 'critical' AND state = 'open'"
             ),
-            "estimated_cost_microusd": scalar(
-                "SELECT COALESCE(SUM(a.estimated_cost_microusd), 0) FROM job_attempts a "
-                "JOIN jobs j ON j.id = a.job_id WHERE j.project_id = ?"
-            ),
+            "estimated_cost_microusd": connection.execute(
+                "SELECT CASE WHEN COUNT(*) = COUNT(a.estimated_cost_microusd) "
+                "THEN COALESCE(SUM(a.estimated_cost_microusd), 0) END FROM job_attempts a "
+                "JOIN jobs j ON j.id = a.job_id WHERE j.project_id = ?",
+                (project_id,),
+            ).fetchone()[0],
             "failed_jobs": scalar(
                 "SELECT COUNT(*) FROM jobs WHERE project_id = ? AND state IN ('failed', 'interrupted')"
             ),

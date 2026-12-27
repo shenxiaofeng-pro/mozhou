@@ -44,6 +44,12 @@ from app.providers import (
     ProviderCallMetrics,
 )
 from app.repository import NotFoundError, OriginalityGateBlockedError, ProjectRepository
+from app.review.rules import (
+    EXTERNAL_REVIEW_DIMENSIONS,
+    LOCAL_REVIEW_DIMENSIONS,
+    LOCAL_RULES_VERSION,
+    build_local_findings,
+)
 
 from .models import (
     PREWRITE_FIELDS,
@@ -95,13 +101,14 @@ REVIEW_WORKFLOW = "chapter_production_review"
 OUTLINE_PROMPT_VERSION = "chapter-production-outline-v1"
 DRAFT_PROMPT_VERSION = "chapter-production-draft-v1"
 REWRITE_PROMPT_VERSION = "chapter-production-rewrite-v1"
-REVIEW_PROMPT_VERSION = "chapter-production-review-v1"
+REVIEW_PROMPT_VERSION = "chapter-production-review-v2"
+_CONTEXT_WINDOW_SIZE = 3
 
 _OUTPUT_TOKENS = {
     OUTLINE_WORKFLOW: 1_200,
     DRAFT_WORKFLOW: 12_000,
     REWRITE_WORKFLOW: 4_000,
-    REVIEW_WORKFLOW: 1_200 * len(ReviewDimension),
+    REVIEW_WORKFLOW: 1_200 * len(EXTERNAL_REVIEW_DIMENSIONS),
 }
 
 _REWRITE_INSTRUCTIONS = """You are editing one selected passage in a Chinese web novel.
@@ -154,6 +161,8 @@ class _Plan:
     profile_id: str | None
     profile_name: str
     model: str
+    estimated_calls: int
+    estimated_input_tokens: int
     estimated_cost_microusd: int | None
 
 
@@ -595,21 +604,23 @@ class ChapterProductionService:
                     revision=chapter.revision,
                 ),
                 token_budget=token_budget,
-                window_size=3,
+                window_size=_CONTEXT_WINDOW_SIZE,
                 author_intent=author_intent,
             ),
         )
         self.creative_context.require_usable(packet)
         profile, provider, profile_id, profile_name, model = self._selected_model(workflow)
+        calls = len(EXTERNAL_REVIEW_DIMENSIONS) if workflow == REVIEW_WORKFLOW else 1
+        input_tokens = packet.used_tokens * calls
         input_rate = profile.input_cost_microusd_per_million if profile is not None else None
         output_rate = profile.output_cost_microusd_per_million if profile is not None else None
         if input_rate is not None and output_rate is not None:
             cost = (
-                packet.used_tokens * input_rate
+                input_tokens * input_rate
                 + _OUTPUT_TOKENS[workflow] * output_rate
                 + 999_999
             ) // 1_000_000
-        elif self.adapter is not None or self._is_local(profile):
+        elif self.adapter is not None:
             cost = 0
         else:
             cost = None
@@ -623,6 +634,8 @@ class ChapterProductionService:
             profile_id=profile_id,
             profile_name=profile_name,
             model=model,
+            estimated_calls=calls,
+            estimated_input_tokens=input_tokens,
             estimated_cost_microusd=cost,
         )
 
@@ -632,7 +645,10 @@ class ChapterProductionService:
             OUTLINE_WORKFLOW: "只生成本章章纲候选，不修改章节正文",
             DRAFT_WORKFLOW: "只生成完整正文候选，不自动采用",
             REWRITE_WORKFLOW: "只生成选区替换候选，不覆盖正文",
-            REVIEW_WORKFLOW: "只审校当前候选 revision，不修改任何文本",
+            REVIEW_WORKFLOW: (
+                f"只审校当前候选稿，{len(LOCAL_REVIEW_DIMENSIONS)} 项在本地检查，"
+                f"调用模型 {plan.estimated_calls} 次，不修改任何文本"
+            ),
         }[workflow]
         return ChapterProductionOutboundPreview(
             purpose=plan.packet.purpose,
@@ -643,7 +659,8 @@ class ChapterProductionService:
             data_types=included_kinds,
             content_scope=scope,
             character_count=len(plan.packet.rendered_context),
-            estimated_input_tokens=plan.packet.used_tokens,
+            estimated_calls=plan.estimated_calls,
+            estimated_input_tokens=plan.estimated_input_tokens,
             estimated_output_tokens=_OUTPUT_TOKENS[workflow],
             estimated_cost_microusd=plan.estimated_cost_microusd,
             context_packet_id=plan.packet.id,
@@ -702,7 +719,6 @@ class ChapterProductionService:
                 }
             ).encode("utf-8")
         ).hexdigest()
-        estimated_calls = len(ReviewDimension) if workflow == REVIEW_WORKFLOW else 1
         job, _created = self.jobs.create_job(
             project_id=plan.production.project_id,
             chapter_id=plan.production.chapter_id,
@@ -713,8 +729,8 @@ class ChapterProductionService:
             provider=plan.provider,
             provider_profile_id=plan.profile_id,
             model=plan.model,
-            progress_total=estimated_calls,
-            estimated_calls=estimated_calls,
+            progress_total=len(ReviewDimension) if workflow == REVIEW_WORKFLOW else 1,
+            estimated_calls=plan.estimated_calls,
         )
         self._ensure_context_artifact(job, plan.packet, task.creative_safety)
         if workflow == REVIEW_WORKFLOW:
@@ -831,23 +847,33 @@ class ChapterProductionService:
                     job.id,
                     current=ordinal,
                     total=len(chunks),
-                    step=f"正在审校：{dimension.value}",
+                    step=f"正在审校第 {ordinal + 1} 项，共 {len(chunks)} 项",
                 )
-                attempt = self.jobs.start_attempt(
-                    job.id,
-                    chunk_id=chunk.id,
-                    provider=job.provider,
-                    provider_profile_id=job.provider_profile_id,
-                    model=job.model,
+                local = dimension in LOCAL_REVIEW_DIMENSIONS
+                attempt = (
+                    None
+                    if local
+                    else self.jobs.start_attempt(
+                        job.id,
+                        chunk_id=chunk.id,
+                        provider=job.provider,
+                        provider_profile_id=job.provider_profile_id,
+                        model=job.model,
+                    )
                 )
                 try:
-                    result, metrics = self._call_review_dimension(
-                        job, packet, candidate, dimension
-                    )
+                    if local:
+                        result = self._local_review_dimension(task, job, candidate, dimension)
+                        metrics = None
+                    else:
+                        result, metrics = self._call_review_dimension(
+                            job, packet, candidate, dimension
+                        )
                     self._require_worker_current(task)
                     self._require_packet_current(task, packet)
                 except Exception as error:
-                    self._fail_attempt(attempt.id, chunk.id, error)
+                    if attempt is not None:
+                        self._fail_attempt(attempt.id, chunk.id, error)
                     raise self._execution_error(error) from error
                 artifact, _created = self.jobs.put_artifact(
                     job.id,
@@ -857,11 +883,12 @@ class ChapterProductionService:
                     payload=result.model_dump_json(),
                     content_type="application/json",
                     metadata={"dimension": dimension.value},
-                    provider=job.provider,
-                    provider_profile_id=job.provider_profile_id,
-                    model=job.model,
+                    provider="local" if local else job.provider,
+                    provider_profile_id=None if local else job.provider_profile_id,
+                    model=LOCAL_RULES_VERSION if local else job.model,
                 )
-                self._finish_attempt(attempt.id, metrics)
+                if attempt is not None:
+                    self._finish_attempt(attempt.id, metrics)
                 self.jobs.transition_chunk(chunk.id, ChunkState.SUCCEEDED)
             else:
                 self._complete_chunk(chunk)
@@ -950,6 +977,34 @@ class ChapterProductionService:
             metrics,
         )
 
+    def _local_review_dimension(
+        self,
+        task: _JobInput,
+        job: Job,
+        candidate: DraftCandidate,
+        dimension: ReviewDimension,
+    ) -> CandidateReviewDraft:
+        _, workspace, chapter = self._load_current(task.production_id)
+        target = chapter.model_copy(update={"content": candidate.current_version.content})
+        chapters = [target if item.id == target.id else item for item in workspace.chapters]
+        window = [item for item in chapters if item.chapter_number <= target.chapter_number][
+            -_CONTEXT_WINDOW_SIZE:
+        ]
+        findings = build_local_findings(
+            workspace.model_copy(update={"chapters": chapters}), target, window, dimension, job.id
+        )
+        return CandidateReviewDraft(
+            findings=[
+                CandidateReviewFinding(
+                    dimension=dimension,
+                    severity=item.severity,
+                    summary=f"{item.title}。{item.explanation}"[:1_200],
+                    suggestion=item.suggestion[:1_200],
+                )
+                for item in findings
+            ]
+        )
+
     def _call_review_dimension(
         self,
         job: Job,
@@ -958,7 +1013,7 @@ class ChapterProductionService:
         dimension: ReviewDimension,
     ) -> tuple[CandidateReviewDraft, ProviderCallMetrics | None]:
         if self.adapter is not None:
-            # The demo adapter returns all seven dimensions in one deterministic call.
+            # The demo adapter returns all model dimensions in one deterministic call.
             complete = self.adapter.review_candidate(
                 ReviewGenerationInput(
                     context=self._snapshot(packet),
@@ -1248,6 +1303,11 @@ class ChapterProductionService:
         profile = self.profiles.get_task_profile(task_type)
         gateway = self.manager.gateway_for(profile.id) if profile is not None else self.manager.gateway()
         status = gateway.status()
+        if profile is None and status.profile_id is not None:
+            try:
+                profile = self.profiles.get_profile(status.profile_id)
+            except ModelProfileNotFoundError as error:
+                raise AiNotConfiguredError from error
         if not status.configured or (
             profile is not None
             and (status.profile_id != profile.id or status.model != profile.model)
@@ -1438,7 +1498,7 @@ class ChapterProductionService:
             return JobExecutionError(error.category.value, error.safe_message)
         if isinstance(error, ChapterProductionConflictError):
             return JobExecutionError(str(error), "候选或章节已变化，模型结果未写入")
-        return JobExecutionError("provider_error", "模型服务未完成本次单章任务")
+        return JobExecutionError("local_processing_failed", "单章任务在本地处理失败，请重试")
 
     def _require_result_job(self, production_id: str, job_id: str, workflow: str) -> Job:
         job = self.jobs.get_job(job_id)

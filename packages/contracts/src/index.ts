@@ -270,6 +270,7 @@ export interface DeleteTrashedProjectInput extends MoveProjectToTrashInput {
 }
 
 export interface Project {
+  last_written_chapter?: number | null
   id: string
   title: string
   genre: Genre
@@ -478,7 +479,7 @@ export interface BetaMetrics {
   review_accepted_count: number
   review_acceptance_rate: number | null
   median_seconds_to_approved_chapter: number | null
-  estimated_cost_microusd: number
+  estimated_cost_microusd: number | null
   failed_or_interrupted_jobs: number
   recovered_retry_jobs: number
   retry_recovery_rate: number | null
@@ -927,6 +928,8 @@ export interface VolumePlan extends VolumePlanContent {
 }
 
 export interface RollingChapterPlanContent {
+  foreshadowing?: string
+  volume_number?: number | null
   chapter_number: number
   title: string
   reader_promise: string
@@ -1575,6 +1578,8 @@ export interface ResumeCard {
 }
 
 export interface AiStatus {
+  needs_key?: boolean
+  task_routes?: Partial<Record<AiTaskType, AiStatus>>
   configured: boolean
   provider: AiProvider
   model: string
@@ -1736,6 +1741,20 @@ export interface CreateModelProfileInput {
   model: string
   input_cost_microusd_per_million: number | null
   output_cost_microusd_per_million: number | null
+}
+
+export interface CheckModelConnectionInput {
+  provider: ProviderKind
+  base_url: string
+  model: string
+  api_key?: string
+  profile_id?: string
+}
+
+export interface ModelConnectionResult {
+  success: boolean
+  duration_ms: number
+  message: string
 }
 
 export interface UpdateModelProfileInput extends CreateModelProfileInput {
@@ -2500,6 +2519,7 @@ export interface PreviewWritingPatternReuseInput {
 }
 
 export interface ReuseWritingPatternRecipeInput extends PreviewWritingPatternReuseInput {
+  replace_active?: { profile_id: string; expected_lifecycle_revision: number }
   expected_preview_sha256: string
 }
 
@@ -2520,6 +2540,8 @@ export interface WritingPatternProfilePreview {
 }
 
 export interface WritingPatternProfileSummary {
+  recipe_name?: string
+  rule_count?: number
   id: string
   project_id: string
   recipe_version_id: string
@@ -3706,8 +3728,8 @@ export type CanonKind =
   | 'timeline_event'
 
 export type CanonReconciliationState = 'pending' | 'ready' | 'decided' | 'stale' | 'failed'
-export type CanonCandidateState = 'candidate' | 'accepted' | 'rejected' | 'stale'
-export type PreferenceCandidateState = 'candidate' | 'confirmed' | 'rejected' | 'stale'
+export type CanonCandidateState = 'candidate' | 'skipped' | 'accepted' | 'rejected' | 'stale'
+export type PreferenceCandidateState = 'candidate' | 'skipped' | 'confirmed' | 'rejected' | 'stale'
 export type CanonDecisionAction = 'accept' | 'edit' | 'reject'
 export type PreferenceScopeKind = 'project' | 'genre' | 'chapter'
 export type AuthorPreferenceDimension =
@@ -3788,6 +3810,8 @@ export type CanonPayload =
   | TimelineEventCanonPayload
 
 export interface CanonEvidence {
+  source?: 'local' | 'ai'
+  uncertain?: boolean
   approval_version_id: string
   chapter_id: string
   chapter_revision: number
@@ -3920,7 +3944,40 @@ export interface RollingPlanReplenishment {
   decided_at: string | null
 }
 
+export interface CanonReadingPreview {
+  profile_name: string
+  model: string
+  character_count: number
+  entity_count: number
+  thread_count: number
+  estimated_cost_microusd: number | null
+  preview_sha256: string
+  has_result: boolean
+}
+
+export interface CanonReadingInput {
+  expected_revision: number
+  preview_sha256: string
+  confirm_external_processing: true
+  reread: boolean
+  protected_ids: string[]
+}
+
+export interface CanonReadingStatus {
+  id: string
+  state: JobState
+  current_step: string
+  error_message: string | null
+  missing_evidence?: number
+  invalid_payloads?: number
+  base_revision?: number | null
+}
+
 export interface CanonReconciliationSnapshot {
+  reading?: CanonReadingStatus | null
+  local_rules_version?: number | null
+  reorganized?: boolean
+  approval_number?: number
   approval: ChapterApproval
   reconciliation: CanonReconciliation
   canon_candidates: CanonDeltaCandidate[]
@@ -3929,6 +3986,8 @@ export interface CanonReconciliationSnapshot {
 }
 
 export interface CanonCandidateDecisionInput {
+  reviewed_clue?: boolean
+  reviewed_conflict?: boolean
   candidate_id: string
   expected_revision: number
   action: CanonDecisionAction
@@ -3951,6 +4010,7 @@ export interface PreferenceCandidateDecisionInput {
 }
 
 export interface CanonDecisionBatchInput {
+  skip_remaining?: boolean
   reconciliation_id: string
   expected_reconciliation_revision: number
   idempotency_key: string

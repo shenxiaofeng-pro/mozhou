@@ -222,7 +222,7 @@ describe('GlobalReferenceLibraryPage', () => {
 
     await user.click(await screen.findByRole('button', { name: '查看影响并清理' }))
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining('原文、区段与 7 项缓存会删除'))
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('3 张抽象模式素材及其证据哈希会保留'))
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('3 张抽象模式素材及其证据校验信息会保留'))
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining('2 个运行中拆解任务会停止或失效'))
     expect(purge).not.toHaveBeenCalled()
   })
@@ -280,7 +280,9 @@ describe('GlobalReferenceLibraryPage', () => {
 
     expect(await screen.findByRole('heading', { name: document.title })).toBeVisible()
     expect(screen.getByText(/1 个页码来源/)).toBeVisible()
-    expect(screen.getByText(document.content_sha256.slice(0, 12))).toBeVisible()
+    expect(screen.getByText(document.content_sha256)).not.toBeVisible()
+    await user.click(screen.getByText('查看技术详情'))
+    expect(screen.getByText(document.content_sha256)).toBeVisible()
     await user.click(screen.getByRole('button', { name: '为目标作品生成候选卡' }))
     expect(apply).toHaveBeenCalledWith(project.id, document.id, expect.objectContaining({
       title: document.title,
@@ -374,7 +376,7 @@ describe('GlobalReferenceLibraryPage', () => {
     expect(childCard).not.toBeNull()
     await user.click(within(childCard as HTMLElement).getByText('查看技法与来源证据'))
     await user.click(await within(childCard as HTMLElement).findByRole('button', {
-      name: `查看来源素材 ${parentSummary.id.slice(0, 8)}`,
+      name: '查看来源素材 1',
     }))
 
     const previewPanel = await screen.findByRole('complementary', { name: '来源素材预览' })

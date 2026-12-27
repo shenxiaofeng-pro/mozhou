@@ -1,7 +1,8 @@
 import type { AuthorNextAction } from '@mozhou/contracts'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { checkModelSetup, mockConnected, mockDisconnected } from '../modelTestHelpers'
 import { AuthorWorkflowRail } from './AuthorWorkflowRail'
 
 const action: AuthorNextAction = {
@@ -17,9 +18,19 @@ const action: AuthorNextAction = {
   blocked: false,
 }
 
-afterEach(cleanup)
+beforeEach(mockConnected)
+afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
 describe('AuthorWorkflowRail', () => {
+  it.each(['plan_book', 'generate_chapter_candidate'] as const)('connects before opening the suggested %s action', async (kind) => {
+    mockDisconnected()
+    const primary = vi.fn()
+    render(<AuthorWorkflowRail action={{ ...action, kind }} activeStage="candidate" busy={false}
+      onSelectStage={vi.fn()} onPrimaryAction={primary} onOpenLastApproved={vi.fn()} />)
+    await checkModelSetup()
+    expect(primary).not.toHaveBeenCalled()
+  })
+
   it('shows one server-selected primary action and four named stages', () => {
     render(
       <AuthorWorkflowRail
@@ -38,6 +49,15 @@ describe('AuthorWorkflowRail', () => {
     expect(screen.getByRole('button', { name: /3，AI 候选/ })).toHaveAttribute('aria-current', 'step')
   })
 
+  it('offers review directly alongside a drafted chapter', () => {
+    const selectStage = vi.fn()
+    render(<AuthorWorkflowRail action={{ ...action, kind: 'continue_chapter_draft' }}
+      activeStage="candidate" busy={false} onSelectStage={selectStage}
+      onPrimaryAction={vi.fn()} onOpenLastApproved={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '正文已满意，去审校定稿' }))
+    expect(selectStage).toHaveBeenCalledWith('review', action.chapter_id)
+  })
+
   it('supports stage navigation and the secondary approved-chapter action', () => {
     const selectStage = vi.fn()
     const openLastApproved = vi.fn()
@@ -53,7 +73,9 @@ describe('AuthorWorkflowRail', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: /4，审校定稿/ }))
-    fireEvent.click(screen.getByRole('button', { name: '查看上一已定稿' }))
+    const previous = screen.getByRole('button', { name: '查看上一章定稿' })
+    expect(previous).toHaveTextContent('查看上一章定稿')
+    fireEvent.click(previous)
 
     expect(selectStage).toHaveBeenCalledWith('review')
     expect(openLastApproved).toHaveBeenCalledWith('chapter-1')

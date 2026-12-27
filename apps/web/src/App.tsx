@@ -10,6 +10,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 
 import { api } from './api'
 import { CreateProjectForm } from './components/CreateProjectForm'
+import { ModelAction } from './components/ModelAction'
 import { ProjectLibraryPage } from './components/ProjectLibraryPage'
 import { ProjectTrashDialog } from './components/ProjectTrashDialog'
 import { WorkspaceShell } from './components/WorkspaceShell'
@@ -127,6 +128,7 @@ export function App() {
   const [initialRoute] = useState(readWorkspaceRoute)
   const [workspace, setWorkspace] = useState<WorkspaceSummary | null>(null)
   const [initialChapter, setInitialChapter] = useState<Chapter | null>(null)
+  const [importedId, setImportedId] = useState<string | null>(null)
   const [projects, setProjects] = useState<Project[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [openingProjectId, setOpeningProjectId] = useState<string | null>(null)
@@ -139,6 +141,7 @@ export function App() {
   const [activeStage, setActiveStage] = useState<AuthorWorkflowStage>(initialRoute.stage ?? 'plan')
   const [routeChapterId, setRouteChapterId] = useState<string | null>(initialRoute.chapterId)
   const [isTaskCenterOpen, setIsTaskCenterOpen] = useState(false)
+  const [referenceRecoveryJobId, setReferenceRecoveryJobId] = useState<string | null>(null)
   const [recipeEntry, setRecipeEntry] = useState<{ projectId: string; assetIds: string[] } | null>(null)
   const [chapterProductionRequest, setChapterProductionRequest] = useState<{
     chapterId: string | null
@@ -282,6 +285,7 @@ export function App() {
   ) => {
     navigationGenerationRef.current += 1
     setOpeningProjectId(null)
+    if (view !== 'reference-library') setReferenceRecoveryJobId(null)
     const stage = options.stage ?? activeStage
     const chapterId = options.chapterId === undefined ? routeChapterId : options.chapterId
     setActiveView(view)
@@ -294,6 +298,11 @@ export function App() {
       chapterId,
     }, options.mode ?? 'push')
   }, [activeStage, routeChapterId, workspace?.project.id])
+
+  const openReferenceLibrary = useCallback((recoveryJobId?: string) => {
+    setReferenceRecoveryJobId(recoveryJobId ?? null)
+    navigateWorkspace('reference-library')
+  }, [navigateWorkspace])
 
   const restoreRequestedChapterRoute = useCallback((previousChapterId: string) => {
     navigationGenerationRef.current += 1
@@ -315,6 +324,7 @@ export function App() {
     async function restoreFromHistory() {
       const generation = ++navigationGenerationRef.current
       setOpeningProjectId(null)
+      setReferenceRecoveryJobId(null)
       const route = readWorkspaceRoute()
       const previousRoute = workspaceRouteRef.current
       const currentWorkspace = workspaceRef.current
@@ -418,12 +428,14 @@ export function App() {
     setChapterProductionRequest(null)
   }, [])
 
-  const handleProjectAdded = useCallback((added: Workspace) => {
+  const handleProjectAdded = useCallback((added: Workspace, manuscript = false) => {
+    setImportedId(manuscript ? added.project.id : null)
+    if (manuscript) setIsCreatingProject(false)
     setProjects((current) => [
-      added.project,
+      { ...added.project, last_written_chapter: added.chapters.filter((item) => item.content.trim()).at(-1)?.chapter_number ?? null },
       ...current.filter((project) => project.id !== added.project.id),
     ])
-    setLibraryNotice(`《${added.project.title}》已恢复为新副本。`)
+    setLibraryNotice(manuscript ? `《${added.project.title}》已从稿件创建。` : `《${added.project.title}》已恢复为新副本。`)
   }, [])
 
   const handleProjectTrashed = useCallback((projectId: string) => {
@@ -433,6 +445,10 @@ export function App() {
 
   const handleProjectRestored = useCallback((project: Project) => {
     setProjects((current) => [project, ...current.filter((item) => item.id !== project.id)])
+    void api.listProjects().then((list) => {
+      const restored = list.find((item) => item.id === project.id)
+      if (restored) setProjects((current) => current.map((item) => item === project ? restored : item))
+    }).catch(() => undefined)
     setLibraryNotice(`《${project.title}》已恢复到书架。`)
   }, [])
 
@@ -477,6 +493,11 @@ export function App() {
     const shouldRefreshAuthorRoute = previous !== undefined && (
       previous.status !== summary.status
       || previous.has_content !== summary.has_content
+      || previous.reader_promise !== summary.reader_promise
+      || previous.opening_hook !== summary.opening_hook
+      || previous.state_change !== summary.state_change
+      || previous.emotional_payoff !== summary.emotional_payoff
+      || previous.ending_cliffhanger !== summary.ending_cliffhanger
     )
     setInitialChapter((current) => current?.id === saved.id ? saved : current)
     setWorkspace((current) => current?.project.id === saved.project_id ? {
@@ -493,8 +514,11 @@ export function App() {
         : current
     })
     if (shouldRefreshAuthorRoute) {
+      const inputRevision = authorInputRevisionRef.current
       void api.getProjectSummary(saved.project_id).then((refreshed) => {
-        if (!isCurrentWorkspaceRequest(saved.project_id, generation)) return
+        if (!isCurrentWorkspaceRequest(saved.project_id, generation)
+          || authorInputRevisionRef.current !== inputRevision
+          || workspaceRef.current?.chapters.some((item) => item.id === saved.id && item.revision > saved.revision)) return
         setWorkspace(refreshed)
         followAuthorRecommendation(refreshed)
       }).catch(() => undefined)
@@ -502,6 +526,13 @@ export function App() {
   }, [followAuthorRecommendation, isCurrentWorkspaceRequest, workspace?.chapters])
 
   const handleClose = useCallback(() => {
+    setImportedId(null)
+    const closing = workspaceRef.current
+    if (closing) {
+      const last = closing.chapters.filter((item) => item.has_content).at(-1)
+      setProjects((items) => items.map((item) => item.id === closing.project.id
+        ? { ...closing.project, last_written_chapter: last?.chapter_number ?? null } : item))
+    }
     navigationGenerationRef.current += 1
     setOpeningProjectId(null)
     clearActiveProjectId()
@@ -535,12 +566,22 @@ export function App() {
     ))
   }, [followAuthorRecommendation])
 
-  const refreshAuthorRoute = useCallback(async () => {
+  const refreshAuthorRoute = useCallback(async (background = false) => {
     const projectId = workspaceRef.current?.project.id
     if (!projectId) throw new Error('当前作品已关闭，无法刷新下一步。')
     const generation = navigationGenerationRef.current
+    const previous = workspaceRef.current
+    const inputRevision = authorInputRevisionRef.current
     const refreshed = await api.getProjectSummary(projectId)
     if (!isCurrentWorkspaceRequest(projectId, generation)) return
+    if (background) {
+      // A task finishing must never navigate or replace a newer local chapter or form.
+      if (authorInputRevisionRef.current !== inputRevision) return
+      setWorkspace((current) => current === previous && current
+        ? { ...current, author_next_action: refreshed.author_next_action }
+        : current)
+      return
+    }
     setWorkspace(refreshed)
     followAuthorRecommendation(refreshed)
   }, [followAuthorRecommendation, isCurrentWorkspaceRequest])
@@ -589,6 +630,7 @@ export function App() {
           onOpen={(projectId) => { void handleOpenProject(projectId) }}
           onCreate={() => beginShelfDestination('create')}
           onOpenGlobalLibrary={() => beginShelfDestination('global-library')}
+          importedId={importedId}
           onProjectAdded={handleProjectAdded}
           onProjectTrashed={handleProjectTrashed}
           onProjectRestored={handleProjectRestored}
@@ -599,7 +641,7 @@ export function App() {
     return (
       <>
         {loadError ? <p className="load-notice" role="status">{loadError}，可以新建作品继续。</p> : null}
-        <div className="empty-library-tools"><button type="button" onClick={() => {
+        <div className="empty-library-tools"><ModelAction task="settings">模型设置</ModelAction><button type="button" onClick={() => {
           setIsCreatingProject(true)
           setIsEmptyShelfTrashOpen(true)
         }}>作品回收站</button></div>
@@ -634,7 +676,7 @@ export function App() {
           workspace={workspace}
           initialAssetIds={recipeEntry?.projectId === workspace.project.id ? recipeEntry.assetIds : undefined}
           onNavigationGuardChanged={handleNavigationGuardChanged}
-          onOpenReferenceLibrary={() => navigateWorkspace('reference-library')}
+          onOpenReferenceLibrary={openReferenceLibrary}
           onBack={() => navigateWorkspace('writing')}
           onOpenTopicDecision={() => navigateWorkspace('topic-decision', { stage: 'topic' })}
           onWorkspaceChanged={handleWorkspaceChanged}
@@ -646,6 +688,7 @@ export function App() {
         <ReferenceLibraryPage
           key={`references:${workspace.project.id}`}
           workspace={workspace}
+          recoveryJobId={referenceRecoveryJobId}
           onWorkspaceChanged={handleWorkspaceChanged}
           onBack={() => navigateWorkspace('writing')}
           onOpenTaskCenter={() => setIsTaskCenterOpen(true)}
@@ -693,7 +736,7 @@ export function App() {
         onRequestedChapterLoadFailed={restoreRequestedChapterRoute}
         onOpenTopicDecision={() => navigateWorkspace('topic-decision', { stage: 'topic' })}
         onOpenWritingPatterns={() => navigateWorkspace('writing-patterns')}
-        onOpenReferenceLibrary={() => navigateWorkspace('reference-library')}
+        onOpenReferenceLibrary={openReferenceLibrary}
         onOpenResearch={() => navigateWorkspace('research')}
         onOpenComicDrama={() => navigateWorkspace('comic-drama')}
         onOpenTaskCenter={() => setIsTaskCenterOpen(true)}
@@ -716,7 +759,7 @@ export function App() {
             onClose={() => setIsTaskCenterOpen(false)}
             onChapterChanged={handleChapterChanged}
             onWorkspaceChanged={handleWorkspaceChanged}
-            onOpenReferenceLibrary={() => navigateWorkspace('reference-library')}
+            onOpenReferenceLibrary={openReferenceLibrary}
             onOpenWritingPatterns={() => navigateWorkspace('writing-patterns')}
             onOpenChapterProduction={(chapterId) => {
               navigateWorkspace('writing', { stage: 'candidate', chapterId })

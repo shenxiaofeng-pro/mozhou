@@ -34,6 +34,8 @@ from .models import (
     CanonDeltaCandidateDraft,
     CanonEvidence,
     CanonKind,
+    CanonReconciliationSnapshot,
+    CanonRecord,
     MetricValue,
     PreferenceScopeKind,
     ReconciliationAnalysis,
@@ -41,10 +43,12 @@ from .models import (
 )
 from .repository import (
     CANON_RECONCILIATION_WORKFLOW,
+    LOCAL_RULES_VERSION,
     CanonReconciliationConflictError,
     CanonReconciliationNotFoundError,
     CanonReconciliationRepository,
     CanonReconciliationSourceChangedError,
+    CanonReconciliationStaleError,
     canonical_sha256,
     model_preference_baseline,
 )
@@ -54,10 +58,25 @@ class _ReconciliationJobInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: int = Field(default=1, ge=1, le=1)
+    local_rules_version: int | None = None
+    reorganized: bool = False
     approval_id: str = Field(min_length=1, max_length=200)
     chapter_version_id: str = Field(min_length=1, max_length=200)
     chapter_revision: int = Field(gt=0)
     chapter_content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def record_conflicts(record: CanonRecord | None, payload: dict[str, object]) -> list[CanonConflict]:
+    if record is None:
+        return []
+    same = record.payload.model_dump(mode="json") == payload
+    return [CanonConflict(
+        kind=CanonConflictKind.DUPLICATE if same else CanonConflictKind.SUPERSEDES,
+        summary=record.description(),
+        existing_record_id=record.id,
+        existing_record_revision=record.revision,
+        existing_record_payload_sha256=record.payload_sha256,
+    )]
 
 
 class CanonReconciliationService:
@@ -192,6 +211,48 @@ class CanonReconciliationService:
             self._mark_failed(job, str(error))
             raise JobExecutionError("invalid_reconciliation", "定稿候选整理失败，可重试") from error
 
+    def open_snapshot(
+        self, project_id: str, chapter_id: str, *, has_drafts: bool,
+    ) -> CanonReconciliationSnapshot:
+        snapshot = self.reconciliations.get_latest_snapshot(
+            project_id=project_id, chapter_id=chapter_id,
+        )
+        current = snapshot.reconciliation
+        if (
+            has_drafts or current.state not in {"ready", "decided"} or snapshot.reading
+            or not snapshot.untouched
+            or (snapshot.local_rules_version or 0) >= LOCAL_RULES_VERSION
+        ):
+            return snapshot
+        approval = snapshot.approval
+        workspace = self.projects.get_workspace(project_id)
+        chapter = next((c for c in workspace.chapters if c.id == chapter_id), None)
+        if (
+            chapter is None or chapter.status != ChapterStatus.APPROVED
+            or chapter.revision != approval.chapter_revision
+            or text_sha256(chapter.content) != approval.chapter_content_sha256
+        ):
+            return snapshot
+        drafts = self._canon_candidates(
+            project_id=project_id, chapter_id=chapter_id,
+            chapter_revision=approval.chapter_revision,
+            approval_version_id=approval.chapter_version_id,
+            approved_body=chapter.content, approved_sha256=approval.chapter_content_sha256,
+            default_event_year=workspace.project.rebirth_year,
+            character_names=[e.name for e in workspace.story_entities
+                             if e.kind == StoryEntityKind.CHARACTER],
+        )
+        try:
+            self.reconciliations.revise_candidates(
+                snapshot, drafts, {c.id for c in snapshot.canon_candidates},
+            )
+        except CanonReconciliationStaleError:
+            # Another opener or an author decision won the write lock.
+            pass
+        return self.reconciliations.get_latest_snapshot(
+            project_id=project_id, chapter_id=chapter_id,
+        )
+
     def decide_batch(
         self,
         *,
@@ -220,12 +281,12 @@ class CanonReconciliationService:
             project_id=project_id,
             reconciliation_id=reconciliation.id,
         )
-        if not accepted_record_ids:
-            return result
         snapshot = self.reconciliations.get_latest_snapshot(
             project_id=project_id,
             chapter_id=reconciliation.chapter_id,
         )
+        if snapshot.reconciliation.id != reconciliation.id:
+            return result
         if snapshot.rolling_plan_replenishment is not None:
             return result.model_copy(
                 update={
@@ -340,7 +401,7 @@ class CanonReconciliationService:
                 base_blueprint_id=base_blueprint_id,
                 base_blueprint_revision=base_blueprint_revision,
                 base_blueprint_content_sha256=base_blueprint_content_sha256,
-                protected_chapter_numbers=protected_numbers,
+                protected_chapter_numbers=protected_numbers[:100],
                 plans=[],
                 blocked_reason="rolling_buffer_already_has_three_chapters",
             )
@@ -428,7 +489,7 @@ class CanonReconciliationService:
             title=f"第{chapter_number}章 新局",
             reader_promise=f"承接《{source_title}》的结果，让读者看到新事实如何改变选择。"[:300],
             opening_hook=f"以“{anchor}”的立即后果开场。"[:300],
-            state_change=f"主角因已确认事实做出第 {ordinal} 步不可逆选择。"[:300],
+            state_change=f"主角承接上章变化，做出第 {ordinal} 步不可逆选择。"[:300],
             resource_change="获得一项推进当前卷目标的条件，同时付出可追踪代价。",
             emotional_payoff="先兑现一个小胜利，再暴露更难的后果。",
             ending_cliffhanger=f"卷方向“{direction}”出现新阻力或新机会。"[:300],
@@ -489,27 +550,6 @@ class CanonReconciliationService:
             character_names=character_names,
         ):
             kind = CanonKind(extracted.kind)
-            record = existing.get((kind, extracted.subject_key.casefold()))
-            conflicts: list[CanonConflict] = []
-            if record is not None:
-                same = record.payload.model_dump(mode="json") == extracted.payload
-                conflicts.append(
-                    CanonConflict(
-                        kind=(
-                            CanonConflictKind.DUPLICATE
-                            if same
-                            else CanonConflictKind.SUPERSEDES
-                        ),
-                        summary=(
-                            "与已确认事实一致"
-                            if same
-                            else "可能替换同一对象的已确认事实"
-                        ),
-                        existing_record_id=record.id,
-                        existing_record_revision=record.revision,
-                        existing_record_payload_sha256=record.payload_sha256,
-                    )
-                )
             span = extracted.evidence
             candidates.append(
                 CanonDeltaCandidateDraft(
@@ -522,12 +562,15 @@ class CanonReconciliationService:
                         chapter_id=chapter_id,
                         chapter_revision=chapter_revision,
                         chapter_content_sha256=approved_sha256,
+                        uncertain=extracted.uncertain,
                         start_char=span.start_char,
                         end_char=span.end_char,
                         excerpt=span.excerpt,
                         excerpt_sha256=text_sha256(span.excerpt),
                     ),
-                    conflicts=conflicts,
+                    conflicts=record_conflicts(
+                        existing.get((kind, extracted.subject_key.casefold())), extracted.payload,
+                    ),
                 )
             )
         return candidates

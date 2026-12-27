@@ -13,9 +13,13 @@ from app.providers.base import (
     ProviderUsage,
     StructuredOutput,
 )
-from app.providers.errors import normalize_provider_error
+from app.providers.errors import TruncatedProviderResponseError, normalize_provider_error
 from app.providers.models import ModelCapabilities, ProviderKind
-from app.providers.validation import OPENAI_BASE_URL
+from app.providers.validation import (
+    OPENAI_BASE_URL,
+    is_official_deepseek_endpoint,
+    resolved_capabilities,
+)
 
 
 class OpenAiResponsesAdapter:
@@ -85,7 +89,7 @@ class OpenAiResponsesAdapter:
     ) -> ProviderResult[StructuredOutput]:
         started = perf_counter()
         try:
-            response = self.client.responses.parse(
+            raw_response = self.client.responses.with_raw_response.parse(
                 model=self.config.model,
                 instructions=instructions,
                 input=input_text,
@@ -93,6 +97,12 @@ class OpenAiResponsesAdapter:
                 max_output_tokens=max_output_tokens,
                 store=False,
             )
+            # The SDK validates even partial JSON during parse(), which would
+            # otherwise hide the provider's explicit reason for stopping.
+            match raw_response.http_response.json():
+                case {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}:
+                    raise TruncatedProviderResponseError("structured response was truncated")
+            response = raw_response.parse()
             output = response.output_parsed
             if not isinstance(output, output_model):
                 raise TypeError("missing structured provider response")
@@ -149,11 +159,22 @@ class OpenAiCompatibleChatAdapter:
         *,
         client: OpenAI | None = None,
     ) -> None:
+        effective_capabilities = ModelCapabilities.model_validate(
+            resolved_capabilities(
+                ProviderKind.OPENAI_COMPATIBLE,
+                base_url,
+                capabilities.model_dump(),
+            )
+        )
         self._config = ProviderAdapterConfig(
             provider=ProviderKind.OPENAI_COMPATIBLE,
             base_url=base_url,
             model=model,
-            capabilities=capabilities,
+            capabilities=effective_capabilities,
+        )
+        self._official_deepseek = is_official_deepseek_endpoint(
+            ProviderKind.OPENAI_COMPATIBLE,
+            base_url,
         )
         self.client = client or OpenAI(
             api_key=api_key,
@@ -174,12 +195,17 @@ class OpenAiCompatibleChatAdapter:
         max_output_tokens: int | None = None,
     ) -> ProviderResult[str]:
         started = perf_counter()
+        request: dict[str, Any] = {
+            "model": self.config.model,
+            "messages": _messages(instructions, input_text),
+        }
+        _set_chat_output_limit(
+            request,
+            max_output_tokens,
+            official_deepseek=self._official_deepseek,
+        )
         try:
-            completion = self.client.chat.completions.create(
-                model=self.config.model,
-                messages=_messages(instructions, input_text),
-                max_completion_tokens=max_output_tokens,
-            )
+            completion = self.client.chat.completions.create(**request)
             output = completion.choices[0].message.content
             if not isinstance(output, str) or not output.strip():
                 raise ValueError("empty provider response")
@@ -200,6 +226,7 @@ class OpenAiCompatibleChatAdapter:
         max_output_tokens: int | None = None,
     ) -> ProviderResult[StructuredOutput]:
         started = perf_counter()
+        usage: ProviderUsage | None = None
         schema_instruction = (
             f"\n只返回一个 JSON 对象，必须通过以下 JSON Schema："
             f"{json.dumps(output_model.model_json_schema(), ensure_ascii=False, separators=(',', ':'))}"
@@ -208,23 +235,38 @@ class OpenAiCompatibleChatAdapter:
             "model": self.config.model,
             "messages": _messages(instructions + schema_instruction, input_text),
         }
-        if max_output_tokens is not None:
-            request["max_completion_tokens"] = max_output_tokens
+        _set_chat_output_limit(
+            request,
+            max_output_tokens,
+            official_deepseek=self._official_deepseek,
+        )
         if self.config.capabilities.structured_output:
             request["response_format"] = {"type": "json_object"}
+        if self._official_deepseek:
+            # DeepSeek V4 enables thinking by default. Structured extraction needs
+            # the output budget for the JSON object rather than hidden reasoning.
+            request["extra_body"] = {"thinking": {"type": "disabled"}}
         try:
             completion = self.client.chat.completions.create(**request)
-            raw = completion.choices[0].message.content
+            usage = _chat_usage(completion.usage)
+            choice = completion.choices[0]
+            if choice.finish_reason == "length":
+                raise TruncatedProviderResponseError("structured response was truncated")
+            raw = choice.message.content
             if not isinstance(raw, str):
                 raise TypeError("missing structured provider response")
-            output = output_model.model_validate(json.loads(raw))
+            output = output_model.model_validate(_load_json_object(raw))
             return ProviderResult(
                 output=output,
-                usage=_chat_usage(completion.usage),
+                usage=usage,
                 duration_ms=_duration_ms(started),
             )
         except Exception as error:
-            raise normalize_provider_error(error, duration_ms=_duration_ms(started)) from error
+            raise normalize_provider_error(
+                error,
+                duration_ms=_duration_ms(started),
+                usage=usage,
+            ) from error
 
     def generate_text_stream(
         self,
@@ -246,13 +288,18 @@ class OpenAiCompatibleChatAdapter:
         chunks: list[str] = []
         usage = ProviderUsage()
         try:
-            stream = self.client.chat.completions.create(
-                model=self.config.model,
-                messages=_messages(instructions, input_text),
-                max_completion_tokens=max_output_tokens,
-                stream=True,
-                stream_options={"include_usage": True},
+            request: dict[str, Any] = {
+                "model": self.config.model,
+                "messages": _messages(instructions, input_text),
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            _set_chat_output_limit(
+                request,
+                max_output_tokens,
+                official_deepseek=self._official_deepseek,
             )
+            stream = self.client.chat.completions.create(**request)
             try:
                 for chunk in stream:
                     if chunk.usage is not None:
@@ -276,6 +323,38 @@ class OpenAiCompatibleChatAdapter:
             raise
         except Exception as error:
             raise normalize_provider_error(error, duration_ms=_duration_ms(started)) from error
+
+
+def _set_chat_output_limit(
+    request: dict[str, Any],
+    max_output_tokens: int | None,
+    *,
+    official_deepseek: bool,
+) -> None:
+    if max_output_tokens is None:
+        return
+    request["max_tokens" if official_deepseek else "max_completion_tokens"] = (
+        max_output_tokens
+    )
+
+
+def _load_json_object(raw: str) -> object:
+    stripped = raw.strip()
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        lines = stripped.splitlines()
+        if (
+            len(lines) < 3
+            or lines[0].strip().casefold() not in {"```", "```json"}
+            or lines[-1].strip() != "```"
+        ):
+            raise
+        # Some compatible endpoints wrap an otherwise valid JSON object in one
+        # Markdown fence despite explicit JSON-only instructions. Accept only a
+        # single fence with no surrounding prose; ambiguous extra output remains
+        # an invalid response.
+        return json.loads("\n".join(lines[1:-1]).strip())
 
 
 def _messages(instructions: str, input_text: str) -> list[ChatCompletionMessageParam]:

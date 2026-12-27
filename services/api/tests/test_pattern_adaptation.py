@@ -5,15 +5,18 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from test_director import DirectorGateway
+from test_provider_adapters import openai_client
 from test_writing_patterns import (
     _create_confirmed_project,
     _create_recipe,
     _materialize_stage,
 )
 
-from app.ai import AiGatewayManager
+from app.ai import AiGatewayManager, AiProviderError, OpenAiGateway
 from app.database import Database
 from app.main import create_app
 from app.models import (
@@ -22,6 +25,7 @@ from app.models import (
     BookBlueprintContent,
     BookBlueprintField,
     CraftPatternDimension,
+    DirectorStartupCandidate,
     Genre,
     TopicDecisionContent,
 )
@@ -408,6 +412,15 @@ def test_full_pattern_adaptation_job_adopt_and_guard_journey(tmp_path: Path) -> 
         )
         assert adopted.status_code == 200, adopted.text
         blueprint = adopted.json()["blueprint"]
+        assert blueprint["content"]["title"] == "原创迁移项目"
+        assert adopted.json()["adoption"]["candidate_version_id"] != version["id"]
+        saved = service.repository.get_by_job(job["id"]).candidates[0]
+        assert saved.current_version.id == version["id"]
+        assert saved.current_version.blueprint.title == version["blueprint"]["title"]
+        assert client.app.state.repository.get_workspace(project_id).project.title == "原创迁移项目"
+        assert adopted.json()["adoption"]["blueprint_content_sha256"] == canonical_sha256(
+            blueprint["content"]
+        )
         pending_gate = client.get(f"/api/projects/{project_id}/pattern-originality-gate")
         assert pending_gate.status_code == 200, pending_gate.text
         assert pending_gate.json()["state"] == "needs_check"
@@ -426,6 +439,7 @@ def test_full_pattern_adaptation_job_adopt_and_guard_journey(tmp_path: Path) -> 
         )
         assert report_response.status_code == 200, report_response.text
         report = report_response.json()
+        assert report["candidate_version_id"] == adopted.json()["adoption"]["candidate_version_id"]
         assert report["status"] in {"passed", "review_required", "blocked"}
         current_gate = client.get(f"/api/projects/{project_id}/pattern-originality-gate")
         assert current_gate.status_code == 200, current_gate.text
@@ -599,6 +613,131 @@ def test_full_pattern_adaptation_job_adopt_and_guard_journey(tmp_path: Path) -> 
             assert prohibited not in job_input
 
 
+def test_second_adoption_rechecks_originality_and_expires_downstream_plans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class RebuildGateway(PatternGateway):
+        def propose_pattern_adaptations(self, context_text: str) -> PatternAdaptationDraftSet:
+            drafts = super().propose_pattern_adaptations(context_text)
+            if self.calls == 2:
+                for number, draft in enumerate(drafts.candidates, 1):
+                    draft.blueprint.relationship_design = f"第 {number} 路由师徒转为合伙人"
+            return drafts
+
+    path = tmp_path / "two-adoptions.db"
+    gateway = RebuildGateway()
+    with TestClient(create_app(path, AiGatewayManager(gateway), defer_job_runtime=True)) as client:
+        pid = _create_confirmed_project(client)
+        profile = _activate_profile(client, Database(path), pid)
+        service = client.app.state.pattern_adaptation_service
+        base = f"/api/projects/{pid}"
+        gate_url = f"{base}/pattern-originality-gate"
+        request = _adaptation_request(profile)
+        adoptions = []
+        reports = []
+        for revision in (0, 1):
+            preview = client.post(f"{base}/pattern-adaptations/preview", json=request)
+            assert preview.status_code == 200, preview.text
+            submitted = client.post(
+                f"{base}/pattern-adaptations",
+                json={**request, "expected_preview_sha256": preview.json()["preview_sha256"]},
+            )
+            assert submitted.status_code == 202, submitted.text
+            job_id = submitted.json()["id"]
+            assert client.app.state.job_runtime.run_once()
+            result = client.get(f"{base}/pattern-adaptation-jobs/{job_id}/result").json()
+            assert result["result_state"] == "available" and len(result["candidates"]) == 3
+            candidate = result["candidates"][revision]
+            version = candidate["current_version"]
+            if revision:
+                current = client.get(gate_url).json()
+                assert current["state"] == "passed" and current["latest_report"] == reports[0]
+                # A local clock adjustment must not make an older adoption current.
+                monkeypatch.setattr(
+                    "app.pattern_adaptation.service.now_iso", lambda: "2020-01-01T00:00:00+00:00"
+                )
+            response = client.post(
+                f"{base}/pattern-adaptation-candidates/{candidate['id']}/adopt",
+                json={
+                    **{key: value for key, value in request.items() if key.startswith("expected_")},
+                    "expected_candidate_revision": version["revision"],
+                    "expected_candidate_content_sha256": version["content_sha256"],
+                    "expected_recipe_content_sha256": profile["recipe_content_sha256"],
+                    "idempotency_key": f"pattern-adopt:{candidate['id']}:{version['id']}",
+                },
+            )
+            assert response.status_code == 200, response.text
+            blueprint = response.json()["blueprint"]
+            adoption = response.json()["adoption"]
+            adoptions.append(adoption)
+            assert adoption["proposal_id"] == result["id"]
+            assert blueprint["revision"] == adoption["blueprint_revision"] == revision
+            assert blueprint["plan_stale"] is True
+            pending = client.get(gate_url).json()
+            assert pending["adoption"] == adoption
+            assert pending["state"] == "needs_check" and pending["latest_report"] is None
+            with pytest.raises(OriginalityGateBlockedError):
+                client.app.state.repository.require_creative_safety(pid)
+            checked = client.post(
+                f"{base}/pattern-originality-checks",
+                json={
+                    f"expected_{field}": adoption[field]
+                    for field in (
+                        "blueprint_revision", "blueprint_content_sha256",
+                        "profile_fingerprint_sha256", "recipe_content_sha256",
+                    )
+                },
+            )
+            assert checked.status_code == 200, checked.text
+            report = checked.json()
+            reports.append(report)
+            assert report["adoption_id"] == adoption["id"] and report["status"] == "passed"
+            client.app.state.repository.require_creative_safety(pid)
+            if revision == 0:
+                expansion = DirectorGateway().expand_book_blueprint('{"chapter_count": 3}')
+                service.director.apply_expansion(pid, expansion, revision)
+                bound = client.app.state.plan_rebase_service.bind_current_planning(pid)
+                assert not bound.reasons
+                request.update(
+                    expected_base_blueprint_revision=revision,
+                    expected_base_blueprint_content_sha256=adoption["blueprint_content_sha256"],
+                )
+
+        assert adoptions[0]["blueprint_id"] == adoptions[1]["blueprint_id"]
+        assert adoptions[0]["proposal_id"] != adoptions[1]["proposal_id"]
+        assert reports[0]["id"] != reports[1]["id"]
+        assert client.post(
+            f"/api/pattern-originality-reports/{reports[0]['id']}/acknowledgements"
+        ).status_code == 409
+        impact = client.get(f"{base}/creative-context/impact").json()
+        assert impact["can_rebase"] is True
+        downstream = [t for t in impact["targets"] if t["kind"] != "book_blueprint"]
+        assert [t["kind"] for t in downstream] == ["volume_plan", *(["rolling_plan"] * 3)]
+        for target in downstream:
+            assert target["state"] == "stale"
+            assert "base_blueprint_dependency_changed" in target["stale_reasons"]
+
+        archive = client.get(f"{base}/export", params={"include_reference_assets": "true"})
+        assert archive.status_code == 200, archive.text
+        imported = client.post("/api/project-imports", json=archive.json())
+        assert imported.status_code == 201, imported.text
+        restored = imported.json()["project"]["id"]
+        gate = client.get(f"/api/projects/{restored}/pattern-originality-gate").json()
+        assert gate["state"] == "passed" and gate["report_is_current"]
+        assert gate["adoption"]["blueprint_revision"] == 1
+        assert gate["latest_report"]["adoption_id"] == gate["adoption"]["id"]
+        with service.database.connect() as connection:
+            pairs = connection.execute(
+                "SELECT a.blueprint_content_sha256, r.blueprint_content_sha256 "
+                "FROM writing_pattern_adoptions a JOIN writing_pattern_originality_reports r "
+                "ON r.adoption_id = a.id WHERE a.project_id = ? ORDER BY a.blueprint_revision",
+                (restored,),
+            ).fetchall()
+            hashes = [item["blueprint_content_sha256"] for item in adoptions]
+            assert [tuple(row) for row in pairs] == [(digest, digest) for digest in hashes]
+            assert not connection.execute("PRAGMA foreign_key_check").fetchall()
+
+
 def test_unknown_remote_cost_refuses_submit_before_provider_call(tmp_path: Path) -> None:
     gateway = PatternGateway(local=False)
     database_path = tmp_path / "unknown-cost.db"
@@ -629,6 +768,20 @@ def test_unknown_remote_cost_refuses_submit_before_provider_call(tmp_path: Path)
         assert refused.status_code == 409
         assert refused.json()["detail"]["code"] == "cost_unavailable"
         assert gateway.calls == 0
+        confirmed = {
+            **request,
+            "expected_preview_sha256": preview["preview_sha256"],
+            "confirm_unknown_cost": True,
+        }
+        url = f"/api/projects/{project_id}/pattern-adaptations"
+        missing_scope = client.post(url, json=confirmed)
+        assert missing_scope.status_code == 409
+        assert missing_scope.json()["detail"]["code"] == "external_processing_not_confirmed"
+        submitted = client.post(url, json={**confirmed, "confirm_external_processing": True})
+        assert submitted.status_code == 202, submitted.text
+        assert client.app.state.job_runtime.run_once()
+        assert gateway.calls == 1
+        assert client.get(f"/api/jobs/{submitted.json()['id']}").json()["state"] == "succeeded"
 
 
 def test_server_rejects_model_claimed_but_not_actual_candidate_differences() -> None:
@@ -655,3 +808,211 @@ def test_server_rejects_model_claimed_but_not_actual_candidate_differences() -> 
         match="candidates_not_structurally_distinct",
     ):
         PatternAdaptationService._validate_structural_distinctness(drafts)
+
+
+def test_default_model_without_routing_generates_three_candidates_and_opt_in_title(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "default.db"
+    manager = AiGatewayManager()
+    with TestClient(create_app(path, manager, defer_job_runtime=True)) as client:
+        pid = _create_confirmed_project(client)
+        profile = _activate_profile(client, Database(path), pid)
+        settings = {
+            "name": "默认线路",
+            "provider": "openai_compatible",
+            "base_url": "https://provider.test/v1",
+            "model": "compatible-test",
+            "input_cost_microusd_per_million": 100,
+            "output_cost_microusd_per_million": 200,
+        }
+        line = client.post("/api/ai/profiles", json=settings).json()
+        updated = client.put(
+            f"/api/ai/profiles/{line['id']}",
+            json={
+                **settings,
+                "name": "已启用线路",
+                "expected_revision": line["revision"],
+            },
+        ).json()
+        service = client.app.state.pattern_adaptation_service
+        manager.activate_profile(
+            service.profiles.get_profile(line["id"]), "fixture", key_source="session"
+        )
+        gateway = manager.gateway()
+        assert isinstance(gateway, OpenAiGateway)
+        fake = PatternGateway()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/v1/chat/completions"
+            drafts = fake.propose_pattern_adaptations("{}")
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl_fixture",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": line["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": drafts.model_dump_json()},
+                        }
+                    ],
+                },
+            )
+
+        gateway.adapter.client = openai_client(handler)
+        request = _adaptation_request(profile)
+        url = f"/api/projects/{pid}/pattern-adaptations"
+        preview = client.post(f"{url}/preview", json=request).json()
+        assert preview["provider_profile_id"] == line["id"]
+        assert preview["provider_profile_revision"] == updated["revision"] == 1
+        assert preview["cost_status"] == "known"
+        submit = {
+            **request,
+            "expected_preview_sha256": preview["preview_sha256"],
+            "confirm_external_processing": True,
+            "confirm_unknown_cost": True,
+        }
+        missing = client.post(url, json=submit)
+        assert missing.json()["detail"]["code"] == "cost_limit_required"
+        refused = client.post(url, json={**submit, "max_estimated_cost_microusd": 0})
+        assert refused.json()["detail"]["code"] == "estimated_cost_exceeds_limit"
+        assert fake.calls == 0
+        response = client.post(
+            url,
+            json={
+                **submit,
+                "max_estimated_cost_microusd": preview["estimated_cost_microusd"],
+            },
+        )
+        assert response.status_code == 202, response.text
+        job_id = response.json()["id"]
+        assert client.app.state.job_runtime.run_once()
+        assert client.get(f"/api/jobs/{job_id}").json()["state"] == "succeeded"
+        result = client.get(f"/api/projects/{pid}/pattern-adaptation-jobs/{job_id}/result").json()
+        assert result["result_state"] == "available" and result["provider_profile_revision"] == 1
+        assert fake.calls == 1 and len(result["candidates"]) == 3
+        candidate = result["candidates"][1]
+        version = candidate["current_version"]
+        assert service.director.get_book_blueprint(pid) is None
+        adopted = client.post(
+            f"/api/projects/{pid}/pattern-adaptation-candidates/{candidate['id']}/adopt",
+            json={
+                **{key: value for key, value in request.items() if key.startswith("expected_")},
+                "expected_candidate_revision": version["revision"],
+                "expected_candidate_content_sha256": version["content_sha256"],
+                "expected_recipe_content_sha256": profile["recipe_content_sha256"],
+                "adopt_title": True,
+                "idempotency_key": "opt-in-title",
+            },
+        )
+        assert adopted.status_code == 200, adopted.text
+        assert adopted.json()["blueprint"]["content"]["title"] == version["blueprint"]["title"]
+        assert (
+            client.app.state.repository.get_workspace(pid).project.title
+            == version["blueprint"]["title"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("duplicate", "三套方案过于相似"),
+        ("malformed", "完整的三套方案"),
+        ("relationship", "沿用了原来的人物关系"),
+        ("provider", "模型服务"),
+        ("local", "本地处理失败"),
+        ("stale", "依赖已变化"),
+        ("cancel", None),
+    ],
+)
+def test_failed_proposal_leaves_pending_and_repreview_can_retry(
+    tmp_path: Path,
+    failure: str,
+    reason: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "failed.db"
+    gateway = PatternGateway()
+    with TestClient(create_app(path, AiGatewayManager(gateway), defer_job_runtime=True)) as client:
+        pid = _create_confirmed_project(client)
+        profile = _activate_profile(client, Database(path), pid)
+        service = client.app.state.pattern_adaptation_service
+        request = _adaptation_request(profile)
+        if failure == "relationship":
+            blueprint = service.director.select_startup_candidate(
+                pid,
+                "开书",
+                DirectorStartupCandidate(
+                    id="first",
+                    ordinal=1,
+                    label="旧稿",
+                    blueprint=_blueprint(),
+                    why_distinct="旧关系",
+                ),
+                None,
+            )
+            request.update(
+                expected_base_blueprint_revision=blueprint.revision,
+                expected_base_blueprint_content_sha256=canonical_sha256(
+                    blueprint.content.model_dump(mode="json")
+                ),
+            )
+        url = f"/api/projects/{pid}/pattern-adaptations"
+
+        def submit() -> str:
+            preview = client.post(f"{url}/preview", json=request).json()
+            response = client.post(
+                url,
+                json={
+                    **request,
+                    "expected_preview_sha256": preview["preview_sha256"],
+                },
+            )
+            assert response.status_code == 202, response.text
+            return response.json()["id"]
+
+        job_id = submit()
+        original = gateway.propose_pattern_adaptations
+
+        def fail(context: str) -> PatternAdaptationDraftSet:
+            if failure == "provider":
+                raise AiProviderError("不可泄露的来源")
+            if failure == "local":
+                raise KeyError("不可泄露的来源")
+            drafts = original(context)
+            if failure == "malformed":
+                return PatternAdaptationDraftSet.model_validate({"candidates": ["不可泄露的来源"]})
+            if failure == "relationship":
+                drafts.candidates[
+                    0
+                ].blueprint.relationship_design = _blueprint().relationship_design
+            else:
+                drafts.candidates[1] = drafts.candidates[0]
+            return drafts
+
+        if failure == "cancel":
+            service.jobs.request_cancel(job_id)
+        else:
+            if failure == "stale":
+                client.patch(
+                    f"/api/projects/{pid}/writing-pattern-profiles/{profile['id']}/lifecycle",
+                    json={"state": "archived", "expected_lifecycle_revision": 0},
+                )
+            with monkeypatch.context() as patch:
+                patch.setattr(gateway, "propose_pattern_adaptations", fail)
+                assert client.app.state.job_runtime.run_once()
+            failed = client.get(f"/api/jobs/{job_id}").json()
+            assert failed["state"] == "failed"
+            assert reason in failed["error_message"]
+            assert "不可泄露" not in json.dumps(failed, ensure_ascii=False)
+        proposal = service.repository.get_by_job(job_id)
+        assert proposal.result_state in {"stale", "invalid"}
+        assert "不可泄露" not in proposal.model_dump_json()
+        if failure != "stale":
+            retried = submit()
+            assert client.app.state.job_runtime.run_once()
+            assert service.repository.get_by_job(retried).result_state == "available"

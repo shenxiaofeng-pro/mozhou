@@ -68,8 +68,8 @@ def test_project_trash_migration_is_additive_and_installs_write_guards(tmp_path:
     database = Database(tmp_path / "trash.db")
     database.initialize()
     with database.connect() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 32
-        assert CURRENT_SCHEMA_VERSION == 32
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 34
+        assert CURRENT_SCHEMA_VERSION == 34
         columns = connection.execute("PRAGMA table_info(project_trash)").fetchall()
         assert [row["name"] for row in columns] == ["project_id", "trashed_at", "trash_token"]
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -116,10 +116,15 @@ def test_v31_upgrade_preserves_original_rows_and_creates_consistent_backup(
             table: [dict(row) for row in connection.execute(f'SELECT * FROM "{table}"')]
             for table in tables
         }
+        volume = connection.execute(
+            "SELECT id FROM manuscript_volumes WHERE project_id = ? AND volume_number = 1",
+            (project_id,),
+        ).fetchone()
+        before["chapters"][0].update(volume_id=volume["id"], sort_key=1024)
         assert after == before
         assert connection.execute("SELECT COUNT(*) FROM project_trash").fetchone()[0] == 0
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-    backups = list((tmp_path / "backups").glob("mozhou-before-v32-*.db"))
+    backups = list((tmp_path / "backups").glob("mozhou-before-v34-*.db"))
     assert len(backups) == 1
     with Database(backups[0]).connect() as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 31

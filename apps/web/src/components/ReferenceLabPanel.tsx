@@ -1,3 +1,4 @@
+import { authorLabel } from './authorLabels'
 import type {
   BlueprintDimensionState,
   BlueprintEntityKind,
@@ -22,6 +23,7 @@ import { CraftPatternWorkbench } from './CraftPatternWorkbench'
 
 interface ReferenceLabPanelProps {
   workspace: WorkspaceSummary
+  recoveryJobId?: string | null
   onWorkspaceChanged: (workspace: Workspace | WorkspaceSummary) => void
   onOpenTaskCenter?: () => void
   onOpenWritingPatternRecipe?: (assetIds: string[]) => void
@@ -56,7 +58,7 @@ function formatWan(value: number) {
   return value % 10_000 === 0 ? `${value / 10_000} 万` : value.toLocaleString('zh-CN')
 }
 
-export function ReferenceLabPanel({ workspace, onWorkspaceChanged, onOpenTaskCenter, onOpenWritingPatternRecipe, onAssetsChanged }: ReferenceLabPanelProps) {
+export function ReferenceLabPanel({ workspace, recoveryJobId, onWorkspaceChanged, onOpenTaskCenter, onOpenWritingPatternRecipe, onAssetsChanged }: ReferenceLabPanelProps) {
   const [file, setFile] = useState<File | null>(null)
   const [title, setTitle] = useState('')
   const [rightsBasis, setRightsBasis] = useState<ReferenceRightsBasis>('self_owned')
@@ -201,7 +203,7 @@ export function ReferenceLabPanel({ workspace, onWorkspaceChanged, onOpenTaskCen
             {filePreview.page_count > 0 ? <span>{filePreview.page_count} 页</span> : null}
           </header>
           <pre>{filePreview.preview}</pre>
-          <small>内容指纹 {filePreview.content_sha256.slice(0, 12)} · {filePreview.total_characters.toLocaleString('zh-CN')} 字</small>
+          <small>{filePreview.total_characters.toLocaleString('zh-CN')} 字</small>
           {filePreview.import_state === 'needs_review' ? (
             <label className="reference-processing-consent">
               <input
@@ -235,6 +237,7 @@ export function ReferenceLabPanel({ workspace, onWorkspaceChanged, onOpenTaskCen
 
       <CraftPatternWorkbench
         workspace={workspace}
+        recoveryJobId={recoveryJobId}
         onWorkspaceChanged={onWorkspaceChanged}
         onOpenTaskCenter={onOpenTaskCenter}
         onOpenWritingPatternRecipe={onOpenWritingPatternRecipe}
@@ -245,7 +248,7 @@ export function ReferenceLabPanel({ workspace, onWorkspaceChanged, onOpenTaskCen
         <section className="reference-pattern-archive" aria-labelledby="reference-pattern-archive-title">
           <header>
             <div>
-              <small>V1 兼容档案 · 仅供查看</small>
+              <small>旧版档案 · 仅供查看</small>
               <h3 id="reference-pattern-archive-title">旧版六维结构模式卡</h3>
             </div>
             <span>{workspace.reference_pattern_cards.length} 张候选</span>
@@ -344,7 +347,7 @@ function ReferencePatternCardPanel({
     <article className="reference-proposal">
       <header>
         <div>
-          <small>{card.provider} · {card.model}</small>
+          <small>{authorLabel(card.provider)} · {card.model}</small>
           <h4>{card.author_focus || '均衡比较六个结构维度'}</h4>
         </div>
         <span>{new Date(card.created_at).toLocaleDateString('zh-CN')}</span>
@@ -656,7 +659,7 @@ function ReferenceBlueprintEditor({
       <div className="reference-blueprint-editor reference-blueprint-archive" data-readonly="true">
         <div className="originality-gate-summary" data-risk={risk ?? 'unchecked'}>
           <div>
-            <small>V1 历史快照 · {application.threshold_version ?? '未记录规则版本'}</small>
+            <small>旧版历史快照 · {application.threshold_version ? '已记录检查规则' : '未记录检查规则'}</small>
             <strong>{risk ? riskLabels[risk] : '未记录风险'}</strong>
             <span>蓝图内容已冻结为只读档案；不能再编辑、重跑检查或确认风险。</span>
           </div>
@@ -674,7 +677,7 @@ function ReferenceBlueprintEditor({
             <header>
               <div><small>风险分</small><strong>{report.score}/100</strong></div>
               <div><small>检查范围</small><strong>{report.checked_dimensions.length} 个维度</strong></div>
-              <div><small>规则版本</small><strong>{report.threshold_version}</strong></div>
+              <details><summary>查看技术详情</summary><small>规则版本</small><code>{report.threshold_version}</code></details>
             </header>
             {report.evidence.length > 0 ? (
               <ul>
@@ -706,7 +709,7 @@ function ReferenceBlueprintEditor({
                 if (!state) return null
                 return (
                   <article key={dimension}>
-                    <small>{dimensionLabels.find(([key]) => key === dimension)?.[1] ?? dimension} · {modeLabels[state.mode]} · v{state.version}</small>
+                    <small>{dimensionLabels.find(([key]) => key === dimension)?.[1] ?? '未知状态'} · {modeLabels[state.mode]} · 版本 {state.version}</small>
                     <strong>{state.generated_variant.summary}</strong>
                     <p>{state.generated_variant.transferable_logic}</p>
                   </article>
@@ -714,7 +717,7 @@ function ReferenceBlueprintEditor({
               })}
             </div>
             <article>
-              <small>人物关系重组 · {modeLabels[draft.relationship.mode]} · v{draft.relationship.version}</small>
+              <small>人物关系重组 · {modeLabels[draft.relationship.mode]} · 版本 {draft.relationship.version}</small>
               <strong>{draft.relationship.generated_variant}</strong>
             </article>
           </section>
@@ -733,7 +736,7 @@ function ReferenceBlueprintEditor({
     <div className="reference-blueprint-editor">
       <div className="originality-gate-summary" data-risk={risk ?? 'unchecked'}>
         <div>
-          <small>原创性门禁 · {application.threshold_version ?? '待检查'}</small>
+          <small>原创性检查 · {application.threshold_version ? '已记录检查规则' : '待检查'}</small>
           <strong>{risk ? riskLabels[risk] : '待检查'}</strong>
           <span>
             {application.originality_status === 'passed'
@@ -758,7 +761,7 @@ function ReferenceBlueprintEditor({
           <header>
             <div><small>风险分</small><strong>{report.score}/100</strong></div>
             <div><small>检查范围</small><strong>{report.checked_dimensions.length} 个维度</strong></div>
-            <div><small>规则版本</small><strong>{report.threshold_version}</strong></div>
+            <details><summary>查看技术详情</summary><small>规则版本</small><code>{report.threshold_version}</code></details>
           </header>
           {report.evidence.length ? (
             <ul>
@@ -837,7 +840,7 @@ function ReferenceBlueprintEditor({
           return (
             <section className="blueprint-dimension" key={dimension} data-changed={changedDimensions.has(dimension)}>
               <header>
-                <div><small>{label}</small><strong>v{state.version}</strong></div>
+                <div><small>{label}</small><strong>版本 {state.version}</strong></div>
                 <label>
                   <input
                     type="checkbox"
@@ -943,7 +946,7 @@ function ReferenceBlueprintEditor({
       </div>
 
       <section className="blueprint-relationship" data-changed={relationshipChanged}>
-        <header><div><small>人物关系重组</small><strong>v{draft.relationship.version}</strong></div>
+        <header><div><small>人物关系重组</small><strong>版本 {draft.relationship.version}</strong></div>
           <label><input
             type="checkbox"
             checked={draft.relationship.locked}

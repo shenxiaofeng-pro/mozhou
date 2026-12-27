@@ -1,7 +1,13 @@
 import { useEffectEvent, useLayoutEffect, type RefObject } from 'react'
 
-const dialogs: HTMLElement[] = []
-const inertOwners = new Map<HTMLElement, { count: number; original: boolean }>()
+interface DialogLayer {
+  dialog: HTMLElement
+  close: () => void
+  previous: HTMLElement | null
+}
+
+const dialogs: DialogLayer[] = []
+const background = new Map<HTMLElement, { inert: boolean; hidden: string | null }>()
 const focusableSelector = 'button, a[href], input, select, textarea, summary, [tabindex]'
 
 export function getDialogFocusable(dialog: HTMLElement) {
@@ -19,66 +25,108 @@ export function getDialogFocusable(dialog: HTMLElement) {
   })
 }
 
-/** Keeps nested modal focus and inert ownership balanced, including whole-tree unmounts. */
+function focusFirst(dialog: HTMLElement) {
+  (getDialogFocusable(dialog)[0] ?? dialog).focus()
+}
+
+function onKeyDown(event: KeyboardEvent) {
+  const top = dialogs.at(-1)
+  if (!top || event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (!event.repeat) top.close()
+    return
+  }
+  if (event.key !== 'Tab') return
+  const { dialog } = top
+  const items = getDialogFocusable(dialog)
+  const first = items[0]
+  const last = items.at(-1)
+  const active = document.activeElement
+  if (!first || !last) {
+    event.preventDefault()
+    dialog.focus()
+  } else if (event.shiftKey && (active === first || active === dialog || !dialog.contains(active))) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && (active === last || !dialog.contains(active))) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function onFocus(event: FocusEvent) {
+  const dialog = dialogs.at(-1)?.dialog
+  if (dialog && event.target instanceof Node && !dialog.contains(event.target)) focusFirst(dialog)
+}
+
+// Rebuild from the top layer so portals and previously mounted siblings can become active.
+function syncBackground() {
+  for (const [element, original] of background) {
+    element.inert = original.inert
+    element.toggleAttribute('inert', original.inert)
+    if (original.hidden === null) element.removeAttribute('aria-hidden')
+    else element.setAttribute('aria-hidden', original.hidden)
+  }
+  background.clear()
+  const dialog = dialogs.at(-1)?.dialog
+  if (!dialog) return
+  for (let node: HTMLElement | null = dialog; node?.parentElement && node !== document.body; node = node.parentElement) {
+    for (const sibling of node.parentElement.children) {
+      if (!(sibling instanceof HTMLElement) || sibling === node) continue
+      if (node === dialog && sibling === dialog.previousElementSibling && sibling.hasAttribute('data-dialog-backdrop')) continue
+      background.set(sibling, { inert: sibling.hasAttribute('inert'), hidden: sibling.getAttribute('aria-hidden') })
+      sibling.inert = true
+      sibling.setAttribute('inert', '')
+      sibling.setAttribute('aria-hidden', 'true')
+    }
+  }
+}
+
 export function useDialogFocus(
   dialogRef: RefObject<HTMLElement | null>,
   onClose: () => void,
   initialFocusRef?: RefObject<HTMLElement | null>,
+  enabled = true,
 ) {
   const close = useEffectEvent(onClose)
   useLayoutEffect(() => {
     const dialog = dialogRef.current
-    if (!dialog) return
+    if (!enabled || !dialog) return
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    const blocked: HTMLElement[] = []
-    for (let node: HTMLElement | null = dialog; node?.parentElement; node = node.parentElement) {
-      for (const sibling of node.parentElement.children) {
-        if (!(sibling instanceof HTMLElement) || sibling === node) continue
-        const owner = inertOwners.get(sibling) ?? { count: 0, original: sibling.hasAttribute('inert') }
-        owner.count += 1
-        inertOwners.set(sibling, owner)
-        sibling.setAttribute('inert', '')
-        blocked.push(sibling)
-      }
+    const layer = { dialog, close: () => close(), previous }
+    if (!dialogs.length) {
+      window.addEventListener('keydown', onKeyDown, true)
+      document.addEventListener('focusin', onFocus)
     }
-    dialogs.push(dialog)
-    const focusFirst = () => (getDialogFocusable(dialog)[0] ?? dialog).focus()
+    dialogs.push(layer)
+    syncBackground()
     if (initialFocusRef?.current && !initialFocusRef.current.matches(':disabled')) initialFocusRef.current.focus()
-    else focusFirst()
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (dialogs.at(-1) !== dialog) return
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        event.stopPropagation()
-        close()
-      } else if (event.key === 'Tab') {
-        const items = getDialogFocusable(dialog)
-        const first = items[0]
-        const last = items.at(-1)
-        if (!first || !last) { event.preventDefault(); dialog.focus(); return }
-        if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog || !dialog.contains(document.activeElement))) {
-          event.preventDefault(); last.focus()
-        } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
-          event.preventDefault(); first.focus()
-        }
-      }
-    }
-    const onFocus = (event: FocusEvent) => {
-      if (dialogs.at(-1) === dialog && event.target instanceof Node && !dialog.contains(event.target)) focusFirst()
-    }
-    document.addEventListener('keydown', onKeyDown, true)
-    document.addEventListener('focusin', onFocus)
+    else focusFirst(dialog)
     return () => {
-      document.removeEventListener('keydown', onKeyDown, true)
-      document.removeEventListener('focusin', onFocus)
-      dialogs.splice(dialogs.indexOf(dialog), 1)
-      for (const element of blocked) {
-        const owner = inertOwners.get(element)
-        if (!owner || --owner.count > 0) continue
-        if (!owner.original) element.removeAttribute('inert')
-        inertOwners.delete(element)
+      const index = dialogs.indexOf(layer)
+      const wasTop = index === dialogs.length - 1
+      dialogs.splice(index, 1)
+      if (!wasTop) {
+        if (dialog.contains(dialogs[index]?.previous ?? null)) dialogs[index].previous = layer.previous
+        return
       }
-      if (previous?.isConnected && !previous.closest('[inert]')) previous.focus()
+      syncBackground()
+      const next = dialogs.at(-1)?.dialog
+      if (!next) {
+        window.removeEventListener('keydown', onKeyDown, true)
+        document.removeEventListener('focusin', onFocus)
+      }
+      const trigger = layer.previous
+      if (trigger?.isConnected && !trigger.closest('[inert]') && (!next || next.contains(trigger))) {
+        trigger.focus()
+        // React may restore the previously focused child when a persistent drawer is hidden.
+        queueMicrotask(() => {
+          if (dialogs.at(-1)?.dialog === next && dialog.contains(document.activeElement)) trigger.focus()
+        })
+      }
+      if (next && !next.contains(document.activeElement)) focusFirst(next)
     }
-  }, [dialogRef, initialFocusRef])
+  }, [dialogRef, enabled, initialFocusRef])
 }

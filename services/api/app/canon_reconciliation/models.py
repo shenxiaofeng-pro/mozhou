@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.jobs.models import JobState
 from app.models import RollingChapterPlanContent, TimelineLayer
 
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
@@ -51,6 +52,7 @@ class CanonReconciliationState(StrEnum):
 
 
 class CanonCandidateState(StrEnum):
+    SKIPPED = "skipped"
     CANDIDATE = "candidate"
     ACCEPTED = "accepted"
     REJECTED = "rejected"
@@ -58,6 +60,7 @@ class CanonCandidateState(StrEnum):
 
 
 class PreferenceCandidateState(StrEnum):
+    SKIPPED = "skipped"
     CANDIDATE = "candidate"
     CONFIRMED = "confirmed"
     REJECTED = "rejected"
@@ -199,6 +202,9 @@ CANON_PAYLOAD_MODELS: dict[CanonKind, type[StrictDomainModel]] = {
 
 
 class CanonEvidence(StrictDomainModel):
+    # Omit legacy defaults to keep historical evidence and analysis digests stable.
+    source: Literal["local", "ai"] = Field(default="local", exclude_if=lambda v: v == "local")
+    uncertain: bool = Field(default=False, exclude_if=lambda v: not v)
     approval_version_id: str = Field(min_length=1, max_length=200)
     chapter_id: str = Field(min_length=1, max_length=200)
     chapter_revision: int = Field(gt=0)
@@ -339,12 +345,32 @@ class CanonReconciliation(BaseModel):
     completed_at: str | None = None
 
 
+class CanonReadingStatus(BaseModel):
+    id: str
+    state: JobState
+    current_step: str
+    error_message: str | None
+    missing_evidence: int = 0
+    invalid_payloads: int = 0
+    base_revision: int | None = None
+
+
 class CanonReconciliationSnapshot(BaseModel):
+    reading: CanonReadingStatus | None = None
+    local_rules_version: int | None = None
+    reorganized: bool = False
+    approval_number: int = Field(default=1, ge=1)
     approval: ChapterApproval
     reconciliation: CanonReconciliation
     canon_candidates: list[CanonDeltaCandidate] = Field(default_factory=list)
     preference_candidates: list[AuthorPreferenceCandidate] = Field(default_factory=list)
     rolling_plan_replenishment: RollingPlanReplenishment | None = None
+
+    @property
+    def untouched(self) -> bool:
+        return all(c.state == "candidate" for c in self.canon_candidates) and all(
+            p.state == "candidate" for p in self.preference_candidates
+        )
 
 
 class CanonRecord(BaseModel):
@@ -359,6 +385,27 @@ class CanonRecord(BaseModel):
     source_candidate_id: str | None = None
     created_at: str
     updated_at: str
+
+    def description(self) -> str:
+        payload = self.payload
+        if isinstance(payload, CharacterStatePayload):
+            value = f"{payload.character_name}，{payload.state}"
+        elif isinstance(payload, ResourceStatePayload):
+            value = f"{payload.resource_name}，{payload.state}"
+        elif isinstance(payload, LocationStatePayload):
+            value = f"{payload.subject_name}，{payload.location}"
+        elif isinstance(payload, RelationshipPayload):
+            value = f"{payload.source_name}与{payload.target_name}，{payload.relation_type}"
+        elif isinstance(payload, ProgressionPayload):
+            value = f"{payload.character_name}，{payload.rank}"
+        elif isinstance(payload, StoryThreadPayload):
+            status = {"open": "未回收", "resolved": "已回收", "abandoned": "已放弃"}
+            value = f"{payload.title}，{status[payload.status]}"
+        elif isinstance(payload, TimelineEventPayload):
+            value = payload.summary or payload.title
+        else:
+            value = f"{self.subject_key}，{payload.knowledge}"
+        return f"目前记的是「{value[:480]}{'…' if len(value) > 480 else ''}」。"
 
 
 class AuthorPreference(BaseModel):
@@ -382,7 +429,7 @@ class ReconciliationAnalysis(StrictDomainModel):
     context_packet_id: str = Field(min_length=1, max_length=200)
     context_packet_sha256: str = Field(pattern=SHA256_PATTERN)
     context_dependency_fingerprint_sha256: str = Field(pattern=SHA256_PATTERN)
-    canon_candidates: list[CanonDeltaCandidateDraft] = Field(default_factory=list, max_length=100)
+    canon_candidates: list[CanonDeltaCandidateDraft] = Field(default_factory=list, max_length=120)
     preference_candidates: list[AuthorPreferenceCandidateDraft] = Field(
         default_factory=list, max_length=20
     )
@@ -406,14 +453,30 @@ class ApprovalTransactionResult(BaseModel):
     chapter_status: Literal["approved"] = "approved"
 
 
-class CanonCandidateDecision(StrictDomainModel):
+class _Decision(StrictDomainModel):
     candidate_id: str = Field(min_length=1, max_length=200)
     expected_revision: int = Field(ge=0)
     action: CandidateDecisionAction
+    rejection_reason: str | None = Field(default=None, min_length=1, max_length=1_000)
+
+    @field_validator("rejection_reason", mode="before")
+    @classmethod
+    def empty_reason(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @model_validator(mode="after")
+    def reason_only_for_rejection(self) -> _Decision:
+        if self.action != CandidateDecisionAction.REJECT and self.rejection_reason is not None:
+            raise ValueError("只有拒绝操作才能携带拒绝原因")
+        return self
+
+
+class CanonCandidateDecision(_Decision):
+    reviewed_clue: bool = Field(default=False, exclude_if=lambda value: not value)
+    reviewed_conflict: bool = Field(default=False, exclude_if=lambda value: not value)
     edited_subject_key: str | None = Field(default=None, min_length=1, max_length=240)
     edited_summary: str | None = Field(default=None, min_length=1, max_length=1_200)
     edited_payload: CanonPayload | None = None
-    rejection_reason: str | None = Field(default=None, min_length=1, max_length=1_000)
 
     @model_validator(mode="after")
     def validate_action_fields(self) -> CanonCandidateDecision:
@@ -423,23 +486,15 @@ class CanonCandidateDecision(StrictDomainModel):
                 raise ValueError("编辑 Canon 候选必须提供完整编辑值")
         elif any(value is not None for value in edits):
             raise ValueError("非编辑操作不能携带编辑值")
-        if (self.action == CandidateDecisionAction.REJECT) != (
-            self.rejection_reason is not None
-        ):
-            raise ValueError("只有拒绝操作才能携带拒绝原因")
         return self
 
 
-class PreferenceCandidateDecision(StrictDomainModel):
-    candidate_id: str = Field(min_length=1, max_length=200)
-    expected_revision: int = Field(ge=0)
-    action: CandidateDecisionAction
+class PreferenceCandidateDecision(_Decision):
     edited_scope_kind: PreferenceScopeKind | None = None
     edited_scope_value: str | None = Field(default=None, min_length=1, max_length=200)
     edited_dimension: AuthorPreferenceDimension | None = None
     edited_compact_rule: str | None = Field(default=None, min_length=1, max_length=500)
     edited_confidence: float | None = Field(default=None, ge=0, le=1)
-    rejection_reason: str | None = Field(default=None, min_length=1, max_length=1_000)
 
     @model_validator(mode="after")
     def validate_action_fields(self) -> PreferenceCandidateDecision:
@@ -455,24 +510,25 @@ class PreferenceCandidateDecision(StrictDomainModel):
                 raise ValueError("编辑偏好候选必须提供完整编辑值")
         elif any(value is not None for value in edits):
             raise ValueError("非编辑操作不能携带编辑值")
-        if (self.action == CandidateDecisionAction.REJECT) != (
-            self.rejection_reason is not None
-        ):
-            raise ValueError("只有拒绝操作才能携带拒绝原因")
         return self
 
 
 class CanonDecisionBatchRequest(StrictDomainModel):
+    skip_remaining: bool = Field(default=False, exclude_if=lambda value: not value)
     reconciliation_id: str = Field(min_length=1, max_length=200)
     expected_reconciliation_revision: int = Field(ge=0)
     idempotency_key: str = Field(min_length=8, max_length=160)
-    canon_decisions: list[CanonCandidateDecision] = Field(default_factory=list, max_length=100)
+    canon_decisions: list[CanonCandidateDecision] = Field(default_factory=list, max_length=120)
     preference_decisions: list[PreferenceCandidateDecision] = Field(
         default_factory=list, max_length=20
     )
 
     @model_validator(mode="after")
     def validate_decisions(self) -> CanonDecisionBatchRequest:
+        if self.skip_remaining:
+            if self.canon_decisions or self.preference_decisions:
+                raise ValueError("跳过本章不能同时提交其他决定")
+            return self
         if not self.canon_decisions and not self.preference_decisions:
             raise ValueError("决策批次不能为空")
         canon_ids = [item.candidate_id for item in self.canon_decisions]

@@ -5,6 +5,8 @@ import type {
   AiStatus,
   AiTaskDefault,
   AiTaskType,
+  CheckModelConnectionInput,
+  ModelConnectionResult,
   AdoptChapterProductionCandidateInput,
   AdoptPlanRebaseCandidateInput,
   AdoptPlanRebaseCandidateResult,
@@ -29,6 +31,8 @@ import type {
   ChapterWritingOutcome,
   CanonDecisionBatchInput,
   CanonDecisionBatchResult,
+  CanonReadingInput,
+  CanonReadingPreview,
   CanonReconciliationSnapshot,
   AuthorPreference,
   RollingPlanReplenishment,
@@ -632,6 +636,12 @@ export const api = {
   retryJob(jobId: string) {
     return request<Job>(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' })
   },
+  testAiConnection(input: CheckModelConnectionInput) {
+    return request<ModelConnectionResult>('/api/ai/test-connection', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  },
   getAiStatus() {
     return request<AiStatus>('/api/ai/status')
   },
@@ -968,7 +978,7 @@ export const api = {
       `/api/jobs/${encodeURIComponent(jobId)}/director-startup-result`,
     )
   },
-  selectDirectorStartupCandidate(projectId: string, input: SelectDirectorCandidateInput) {
+  selectDirectorStartupCandidate(projectId: string, input: SelectDirectorCandidateInput & { adopt_title?: boolean }) {
     return request<BookBlueprint>(
       `/api/projects/${encodeURIComponent(projectId)}/director/startup-selection`,
       { method: 'POST', body: JSON.stringify(input) },
@@ -1381,9 +1391,21 @@ export const api = {
       body: JSON.stringify(input),
     })
   },
-  getLatestCanonReconciliation(projectId: string, chapterId: string) {
+  getLatestCanonReconciliation(projectId: string, chapterId: string, hasDrafts = false) {
     return request<CanonReconciliationSnapshot | null>(
-      `/api/projects/${encodeURIComponent(projectId)}/chapters/${encodeURIComponent(chapterId)}/canon-reconciliation/latest`,
+      `/api/projects/${encodeURIComponent(projectId)}/chapters/${encodeURIComponent(chapterId)}/canon-reconciliation/latest${hasDrafts ? '?has_drafts=true' : ''}`,
+    )
+  },
+  previewCanonReading(projectId: string, reconciliationId: string, expectedRevision: number) {
+    return request<CanonReadingPreview>(
+      `/api/projects/${encodeURIComponent(projectId)}/canon-reconciliations/${encodeURIComponent(reconciliationId)}/reading/preview`,
+      { method: 'POST', body: JSON.stringify({ expected_revision: expectedRevision }) },
+    )
+  },
+  submitCanonReading(projectId: string, reconciliationId: string, input: CanonReadingInput) {
+    return request<Job>(
+      `/api/projects/${encodeURIComponent(projectId)}/canon-reconciliations/${encodeURIComponent(reconciliationId)}/reading`,
+      { method: 'POST', body: JSON.stringify(input) },
     )
   },
   decideCanonReconciliation(
@@ -1870,7 +1892,7 @@ export const api = {
       { method: 'POST', body: JSON.stringify(input) },
     )
   },
-  startPatternAdaptation(projectId: string, input: SubmitPatternAdaptationInput) {
+  startPatternAdaptation(projectId: string, input: SubmitPatternAdaptationInput & { confirm_unknown_cost?: boolean }) {
     return request<Job>(
       `/api/projects/${encodeURIComponent(projectId)}/pattern-adaptations`,
       { method: 'POST', body: JSON.stringify(input) },
@@ -1894,7 +1916,7 @@ export const api = {
   adoptPatternAdaptationCandidate(
     projectId: string,
     candidateId: string,
-    input: AdoptPatternAdaptationCandidateInput,
+    input: AdoptPatternAdaptationCandidateInput & { adopt_title?: boolean },
   ) {
     return request<AdoptPatternAdaptationResult>(
       `/api/projects/${encodeURIComponent(projectId)}/pattern-adaptation-candidates/${encodeURIComponent(candidateId)}/adopt`,

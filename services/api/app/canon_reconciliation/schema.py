@@ -1,6 +1,82 @@
 """SQLite schema for approval-driven Canon reconciliation."""
 
-CANON_RECONCILIATION_SCHEMA_SQL = r"""
+CANON_DELTA_CANDIDATES_SQL = r"""
+CREATE TABLE IF NOT EXISTS canon_delta_candidates (
+    id TEXT PRIMARY KEY,
+    reconciliation_id TEXT NOT NULL
+        REFERENCES canon_reconciliations(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    kind TEXT NOT NULL CHECK(kind IN (
+        'character_state', 'relationship', 'resource_state', 'location_state',
+        'character_knowledge', 'future_knowledge', 'story_thread',
+        'progression', 'timeline_event'
+    )),
+    subject_key TEXT NOT NULL CHECK(length(subject_key) BETWEEN 1 AND 240),
+    summary TEXT NOT NULL CHECK(length(summary) BETWEEN 1 AND 1200),
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+    payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256) = 64),
+    evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),
+    evidence_sha256 TEXT NOT NULL CHECK(length(evidence_sha256) = 64),
+    conflicts_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(conflicts_json)),
+    state TEXT NOT NULL DEFAULT 'candidate'
+        CHECK(state IN ('candidate', 'accepted', 'rejected', 'skipped', 'stale')),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
+    rejection_reason TEXT CHECK(
+        rejection_reason IS NULL OR length(rejection_reason) BETWEEN 1 AND 1000
+    ),
+    accepted_record_id TEXT REFERENCES canon_records(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    decided_at TEXT,
+    UNIQUE(reconciliation_id, ordinal),
+    CHECK((state = 'accepted') = (accepted_record_id IS NOT NULL)),
+    CHECK((state IN ('accepted', 'rejected', 'skipped')) = (decided_at IS NOT NULL)),
+    CHECK(rejection_reason IS NULL OR state = 'rejected')
+);
+"""
+
+AUTHOR_PREFERENCE_CANDIDATES_SQL = r"""
+CREATE TABLE IF NOT EXISTS author_preference_candidates (
+    id TEXT PRIMARY KEY,
+    reconciliation_id TEXT NOT NULL
+        REFERENCES canon_reconciliations(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    scope_kind TEXT NOT NULL CHECK(scope_kind IN ('project', 'genre', 'chapter')),
+    scope_value TEXT NOT NULL CHECK(length(scope_value) BETWEEN 1 AND 200),
+    dimension TEXT NOT NULL CHECK(dimension IN (
+        'pacing', 'paragraphing', 'dialogue_density', 'narrative_distance',
+        'tension', 'sentence_style'
+    )),
+    compact_rule TEXT NOT NULL CHECK(length(compact_rule) BETWEEN 1 AND 500),
+    rule_sha256 TEXT NOT NULL CHECK(length(rule_sha256) = 64),
+    confidence REAL NOT NULL CHECK(confidence BETWEEN 0 AND 1),
+    comparison_metrics_json TEXT NOT NULL CHECK(json_valid(comparison_metrics_json)),
+    source_writing_outcome_id TEXT NOT NULL
+        REFERENCES chapter_writing_outcomes(id) ON DELETE RESTRICT,
+    source_candidate_version_id TEXT NOT NULL
+        REFERENCES chapter_draft_candidate_versions(id) ON DELETE RESTRICT,
+    candidate_content_sha256 TEXT NOT NULL CHECK(length(candidate_content_sha256) = 64),
+    final_content_sha256 TEXT NOT NULL CHECK(length(final_content_sha256) = 64),
+    state TEXT NOT NULL DEFAULT 'candidate'
+        CHECK(state IN ('candidate', 'confirmed', 'rejected', 'skipped', 'stale')),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
+    rejection_reason TEXT CHECK(
+        rejection_reason IS NULL OR length(rejection_reason) BETWEEN 1 AND 1000
+    ),
+    confirmed_preference_id TEXT REFERENCES author_preferences(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    decided_at TEXT,
+    UNIQUE(reconciliation_id, ordinal),
+    CHECK((state = 'confirmed') = (confirmed_preference_id IS NOT NULL)),
+    CHECK((state IN ('confirmed', 'rejected', 'skipped')) = (decided_at IS NOT NULL)),
+    CHECK(rejection_reason IS NULL OR state = 'rejected')
+);
+"""
+
+CANON_RECONCILIATION_SCHEMA_SQL = rf"""
 CREATE TABLE IF NOT EXISTS chapter_approvals (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -56,39 +132,7 @@ ON canon_reconciliations(chapter_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_canon_reconciliations_project_state
 ON canon_reconciliations(project_id, state, updated_at DESC, id DESC);
 
-CREATE TABLE IF NOT EXISTS canon_delta_candidates (
-    id TEXT PRIMARY KEY,
-    reconciliation_id TEXT NOT NULL
-        REFERENCES canon_reconciliations(id) ON DELETE CASCADE,
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
-    kind TEXT NOT NULL CHECK(kind IN (
-        'character_state', 'relationship', 'resource_state', 'location_state',
-        'character_knowledge', 'future_knowledge', 'story_thread',
-        'progression', 'timeline_event'
-    )),
-    subject_key TEXT NOT NULL CHECK(length(subject_key) BETWEEN 1 AND 240),
-    summary TEXT NOT NULL CHECK(length(summary) BETWEEN 1 AND 1200),
-    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
-    payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256) = 64),
-    evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),
-    evidence_sha256 TEXT NOT NULL CHECK(length(evidence_sha256) = 64),
-    conflicts_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(conflicts_json)),
-    state TEXT NOT NULL DEFAULT 'candidate'
-        CHECK(state IN ('candidate', 'accepted', 'rejected', 'stale')),
-    revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
-    rejection_reason TEXT CHECK(
-        rejection_reason IS NULL OR length(rejection_reason) BETWEEN 1 AND 1000
-    ),
-    accepted_record_id TEXT REFERENCES canon_records(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    decided_at TEXT,
-    UNIQUE(reconciliation_id, ordinal),
-    CHECK((state = 'accepted') = (accepted_record_id IS NOT NULL)),
-    CHECK((state IN ('accepted', 'rejected')) = (decided_at IS NOT NULL)),
-    CHECK((state = 'rejected') = (rejection_reason IS NOT NULL))
-);
+{CANON_DELTA_CANDIDATES_SQL}
 CREATE INDEX IF NOT EXISTS idx_canon_candidates_reconciliation_state
 ON canon_delta_candidates(reconciliation_id, state, ordinal, id);
 CREATE INDEX IF NOT EXISTS idx_canon_candidates_project_kind
@@ -117,43 +161,7 @@ ON canon_records(project_id, kind, subject_key) WHERE state = 'active';
 CREATE INDEX IF NOT EXISTS idx_canon_records_project_kind
 ON canon_records(project_id, kind, state, updated_at DESC, id DESC);
 
-CREATE TABLE IF NOT EXISTS author_preference_candidates (
-    id TEXT PRIMARY KEY,
-    reconciliation_id TEXT NOT NULL
-        REFERENCES canon_reconciliations(id) ON DELETE CASCADE,
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
-    scope_kind TEXT NOT NULL CHECK(scope_kind IN ('project', 'genre', 'chapter')),
-    scope_value TEXT NOT NULL CHECK(length(scope_value) BETWEEN 1 AND 200),
-    dimension TEXT NOT NULL CHECK(dimension IN (
-        'pacing', 'paragraphing', 'dialogue_density', 'narrative_distance',
-        'tension', 'sentence_style'
-    )),
-    compact_rule TEXT NOT NULL CHECK(length(compact_rule) BETWEEN 1 AND 500),
-    rule_sha256 TEXT NOT NULL CHECK(length(rule_sha256) = 64),
-    confidence REAL NOT NULL CHECK(confidence BETWEEN 0 AND 1),
-    comparison_metrics_json TEXT NOT NULL CHECK(json_valid(comparison_metrics_json)),
-    source_writing_outcome_id TEXT NOT NULL
-        REFERENCES chapter_writing_outcomes(id) ON DELETE RESTRICT,
-    source_candidate_version_id TEXT NOT NULL
-        REFERENCES chapter_draft_candidate_versions(id) ON DELETE RESTRICT,
-    candidate_content_sha256 TEXT NOT NULL CHECK(length(candidate_content_sha256) = 64),
-    final_content_sha256 TEXT NOT NULL CHECK(length(final_content_sha256) = 64),
-    state TEXT NOT NULL DEFAULT 'candidate'
-        CHECK(state IN ('candidate', 'confirmed', 'rejected', 'stale')),
-    revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
-    rejection_reason TEXT CHECK(
-        rejection_reason IS NULL OR length(rejection_reason) BETWEEN 1 AND 1000
-    ),
-    confirmed_preference_id TEXT REFERENCES author_preferences(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    decided_at TEXT,
-    UNIQUE(reconciliation_id, ordinal),
-    CHECK((state = 'confirmed') = (confirmed_preference_id IS NOT NULL)),
-    CHECK((state IN ('confirmed', 'rejected')) = (decided_at IS NOT NULL)),
-    CHECK((state = 'rejected') = (rejection_reason IS NOT NULL))
-);
+{AUTHOR_PREFERENCE_CANDIDATES_SQL}
 CREATE INDEX IF NOT EXISTS idx_preference_candidates_reconciliation_state
 ON author_preference_candidates(reconciliation_id, state, ordinal, id);
 

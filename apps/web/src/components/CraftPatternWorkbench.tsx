@@ -1,4 +1,6 @@
+import { authorLabel, formatCost, jobLabel } from './authorLabels'
 import type {
+  AiStatus,
   CraftPatternAsset,
   CraftPatternAssetSummary,
   CraftPatternLifecycleState,
@@ -10,11 +12,16 @@ import type {
 } from '@mozhou/contracts'
 import { useEffect, useMemo, useState } from 'react'
 
-import { ApiError, api } from '../api'
+import { publishAiStatus, useAiStatus } from '../hooks/useAiStatus'
+import { ModelAction } from './ModelAction'
+import { aiCredentialStore, ApiError, api } from '../api'
 import { CraftPatternAssetCard } from './CraftPatternAssetCard'
+import { craftJobRecoveryAction } from './craftJobRecovery'
+import { ModelSettingsPanel } from './ModelSettingsPanel'
 
 interface CraftPatternWorkbenchProps {
   workspace: WorkspaceSummary
+  recoveryJobId?: string | null
   onWorkspaceChanged: (workspace: Workspace | WorkspaceSummary) => void
   onOpenTaskCenter?: () => void
   onOpenWritingPatternRecipe?: (assetIds: string[]) => void
@@ -24,16 +31,12 @@ interface CraftPatternWorkbenchProps {
 type CraftOperation = 'analysis' | 'fusion'
 
 const runningStates = new Set(['queued', 'running', 'pause_requested'])
-const retryableStates = new Set(['failed', 'interrupted', 'cancelled'])
+const retryableStates = new Set(['failed', 'interrupted'])
 const v2Workflows = new Set(['craft_pattern_analysis_v2', 'craft_pattern_fusion_v2'])
 
 function formatWan(value: number): string {
   if (value >= 10_000) return `${(value / 10_000).toLocaleString('zh-CN', { maximumFractionDigits: 1 })} 万`
   return value.toLocaleString('zh-CN')
-}
-
-function formatCost(value: number | null): string {
-  return value === null ? '费用未知' : `$${(value / 1_000_000).toFixed(4)}`
 }
 
 function mergeAssets(
@@ -66,6 +69,7 @@ function selectedSegmentSummary(works: ReferenceWork[], selectedIds: Set<string>
 
 export function CraftPatternWorkbench({
   workspace,
+  recoveryJobId = null,
   onWorkspaceChanged,
   onOpenTaskCenter,
   onOpenWritingPatternRecipe,
@@ -87,6 +91,9 @@ export function CraftPatternWorkbench({
   const [lifecycleBusyId, setLifecycleBusyId] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsPreferredProfileId, setSettingsPreferredProfileId] = useState<string | null>(null)
+  const aiStatus = useAiStatus() ?? null
 
   const projectId = workspace.project.id
   const activeJobId = activeJob?.id
@@ -111,7 +118,14 @@ export function CraftPatternWorkbench({
         setError(assetsResult.reason instanceof Error ? assetsResult.reason.message : '无法读取写作模式素材')
       }
       if (jobsResult.status !== 'fulfilled') return
-      const latest = jobsResult.value.find(jobIsCraftPattern)
+      const latest = recoveryJobId
+        ? jobsResult.value.find((job) => job.id === recoveryJobId && jobIsCraftPattern(job))
+        : jobsResult.value.find(jobIsCraftPattern)
+      if (recoveryJobId && !latest) {
+        setActiveJob(null)
+        setError('找不到任务中心指定的拆书任务，请返回任务中心刷新后重试。')
+        return
+      }
       if (!latest) return
       if (latest.state === 'succeeded') {
         try {
@@ -127,13 +141,21 @@ export function CraftPatternWorkbench({
         }
       } else if (latest.state !== 'cancelled') {
         setActiveJob(latest)
+        if (retryableStates.has(latest.state)) {
+          if (craftJobRecoveryAction(latest) === 'reconnect_model') {
+            setNotice(latest.error_message ?? '模型线路需要重新连接。')
+            setError(null)
+          } else {
+            setError(latest.error_message ?? '拆书任务未完成，请按当前提示恢复。')
+          }
+        }
       }
     }
     void restore()
     return () => {
       active = false
     }
-  }, [projectId])
+  }, [projectId, recoveryJobId])
 
   useEffect(() => {
     if (!activeJobId || !activeJobState || !runningStates.has(activeJobState)) return undefined
@@ -162,7 +184,12 @@ export function CraftPatternWorkbench({
         }
         setActiveJob(job)
         if (retryableStates.has(job.state)) {
+          setNotice(null)
           setError(job.error_message ?? '拆书任务已中断，可从已完成的缓存继续。')
+          return
+        }
+        if (job.state === 'cancelled') {
+          setNotice('已停止后续调用；已完成的缓存和素材会保留。')
           return
         }
         timer = window.setTimeout(poll, 700)
@@ -189,6 +216,7 @@ export function CraftPatternWorkbench({
   const fusionAssets = activeAssets.filter((asset) => asset.asset_type === 'fusion_material')
   const assetTitles = Object.fromEntries(activeAssets.map((asset) => [asset.id, asset.title]))
   const jobRunning = activeJob !== null && runningStates.has(activeJob.state)
+  const recoveryAction = activeJob ? craftJobRecoveryAction(activeJob) : null
   const hasExternalCalls = (preflight?.uncached_calls ?? 0) > 0
   const estimatedCost = preflight?.estimated_cost_microusd ?? null
   const hasUnknownCost = hasExternalCalls && estimatedCost === null
@@ -410,7 +438,84 @@ export function CraftPatternWorkbench({
     try {
       setActiveJob(await api.retryJob(activeJob.id))
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '无法从已完成结果继续')
+      if (caught instanceof ApiError && caught.status === 409) {
+        setActiveJob({
+          ...activeJob,
+          error_code: 'preflight_cache_changed',
+          error_message: '原预检依据已过期，请重新预检后提交。',
+        })
+        setError('原预检依据已过期，已完成产物仍保留；请重新预检后提交。')
+      } else {
+        setError(caught instanceof Error ? caught.message : '无法从已完成结果继续')
+      }
+    }
+  }
+
+  function restartPreflight() {
+    setActiveJob(null)
+    invalidatePreflight()
+    setError(null)
+    setNotice('旧任务和已完成产物已保留。请重新选择阶段并预检。')
+  }
+
+  async function reconnectAndRetry() {
+    if (!activeJob || recoveryAction !== 'reconnect_model') return
+    const profileId = activeJob.provider_profile_id
+    if (!profileId) {
+      setError('该任务没有可恢复的模型线路，请重新预检。')
+      return
+    }
+    setError(null)
+    try {
+      const alreadyActive = aiStatus?.configured === true && aiStatus.profile_id === profileId
+      if (!alreadyActive) await aiCredentialStore.activateSaved(profileId)
+      publishAiStatus(await api.getAiStatus())
+      setActiveJob(await api.retryJob(activeJob.id))
+      setNotice(`模型线路已重新连接，将从 ${activeJob.progress_current}/${activeJob.progress_total} 继续。`)
+    } catch (caught) {
+      setError(`${caught instanceof Error ? caught.message : '无法重新连接模型线路'}；请在模型线路台重新输入密钥。`)
+      void openModelSettings(profileId)
+    }
+  }
+
+  async function openModelSettings(preferredProfileId: string | null = null) {
+    try {
+      publishAiStatus(await api.getAiStatus())
+    } catch {
+      publishAiStatus(null)
+    }
+    setSettingsPreferredProfileId(preferredProfileId)
+    setSettingsOpen(true)
+  }
+
+  async function continuePendingRecovery(status: AiStatus) {
+    setError(null)
+    if (
+      !activeJob
+      || settingsPreferredProfileId !== activeJob.provider_profile_id
+      || recoveryAction !== 'reconnect_model'
+      || !status.configured
+      || status.profile_id !== activeJob.provider_profile_id
+    ) {
+      setNotice('模型线路已启用。')
+      return
+    }
+    setNotice(null)
+    try {
+      const resumed = await api.retryJob(activeJob.id)
+      setActiveJob(resumed)
+      setNotice(`已从 ${activeJob.progress_current}/${activeJob.progress_total} 恢复，不会重复处理已完成任务块。`)
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 409) {
+        setActiveJob({
+          ...activeJob,
+          error_code: 'preflight_cache_changed',
+          error_message: '原预检依据已过期，请重新预检后提交。',
+        })
+        setError('模型线路已连接，但原预检依据已过期；已完成产物仍保留。')
+      } else {
+        setError(caught instanceof Error ? caught.message : '连接成功，但恢复拆书任务失败')
+      }
     }
   }
 
@@ -466,10 +571,13 @@ export function CraftPatternWorkbench({
     <section className="craft-pattern-workbench" aria-labelledby="craft-pattern-title">
       <header className="craft-pattern-heading">
         <div>
-          <p>CRAFT PATTERN V2 · 参考原文隔离</p>
+          <p>参考原文隔离</p>
           <h2 id="craft-pattern-title">从一本书的阶段变化，提炼可审查的写作模式</h2>
         </div>
-        <span>只产出配方素材，不直接写入作品</span>
+        <div className="craft-pattern-route-control">
+          <span>只产出配方素材，不直接写入作品</span>
+          <button type="button" onClick={() => { void openModelSettings() }}>模型线路设置</button>
+        </div>
       </header>
 
       {onOpenWritingPatternRecipe ? <div className="craft-task-actions">
@@ -532,14 +640,14 @@ export function CraftPatternWorkbench({
         </section>
 
         <aside className="craft-run-desk" aria-labelledby="craft-run-title">
-          <header><small>CALL PREFLIGHT</small><h3 id="craft-run-title">调用前先算清范围和费用</h3></header>
+          <header><small>拆书预检</small><h3 id="craft-run-title">调用前先算清范围和费用</h3></header>
           <label>
             这次想重点研究什么？
             <textarea
               value={authorFocus}
               rows={3}
               maxLength={1000}
-              placeholder="例如：比较章末钩子如何在中期转向情绪兑现"
+              placeholder="例如：比较章末钩子如何在中期转向情绪回报"
               onChange={(event) => {
                 setAuthorFocus(event.target.value)
                 invalidatePreflight()
@@ -550,16 +658,16 @@ export function CraftPatternWorkbench({
             <section>
               <span>拆一本书</span>
               <p>{analysisSelection.segmentIds.length > 0 ? `已选 ${analysisSelection.segmentIds.length} 个阶段` : '先在来源作品中勾选阶段'}</p>
-              <button type="button" disabled={busy !== null || jobRunning} onClick={() => { void requestPreflight('analysis') }}>
+              <ModelAction task="reference_analysis" type="button" disabled={busy !== null || jobRunning} onClick={() => { void requestPreflight('analysis') }}>
                 {busy === 'analysis' ? '正在预检…' : '预检“拆一本书”'}
-              </button>
+              </ModelAction>
             </section>
             <section>
               <span>融合多本</span>
               <p>{selectedFusionAssets.length > 0 ? `已选 ${selectedFusionAssets.length} 张持久素材` : '从阶段卡或单书演变卡勾选'}</p>
-              <button type="button" disabled={busy !== null || jobRunning} onClick={() => { void requestPreflight('fusion') }}>
+              <ModelAction task="reference_analysis" type="button" disabled={busy !== null || jobRunning} onClick={() => { void requestPreflight('fusion') }}>
                 {busy === 'fusion' ? '正在预检…' : '预检“融合多本”'}
-              </button>
+              </ModelAction>
             </section>
           </div>
 
@@ -576,10 +684,10 @@ export function CraftPatternWorkbench({
                 <b>本次依据</b>
                 {preflight.operation === 'analysis'
                   ? `${preflight.selected_works.map((work) => `《${work.title}》`).join('、')} · ${preflight.selected_segments.length} 个阶段`
-                  : `${preflight.selected_assets.map((asset) => `《${asset.title}》v${asset.version}`).join('、')} · ${preflight.selected_works.length} 本来源作品`}
+                  : `${preflight.selected_assets.map((asset) => `《${asset.title}》版本 ${asset.version}`).join('、')} · ${preflight.selected_works.length} 本来源作品`}
               </p>
               <dl className="craft-call-ledger">
-                <div><dt>选中字符</dt><dd>{formatWan(preflight.selected_character_count)}</dd></div>
+                <div><dt>选中字数</dt><dd>{formatWan(preflight.selected_character_count)}</dd></div>
                 <div><dt>原文分块分析</dt><dd>{preflight.map_calls}</dd></div>
                 <div><dt>阶段卡</dt><dd>{preflight.stage_calls}</dd></div>
                 <div><dt>单书演变</dt><dd>{preflight.book_calls}</dd></div>
@@ -589,9 +697,9 @@ export function CraftPatternWorkbench({
                 <div><dt>输入 / 输出 token</dt><dd>{preflight.estimated_input_tokens.toLocaleString('zh-CN')} / {preflight.estimated_output_tokens.toLocaleString('zh-CN')}</dd></div>
               </dl>
               <details className="craft-preflight-scope">
-                <summary>查看模型、数据范围与预检指纹</summary>
+                <summary>查看技术详情（模型与数据范围）</summary>
                 <dl>
-                  <div><dt>模型线路</dt><dd>{preflight.profile_name ?? '当前默认线路'} · {preflight.provider} / {preflight.model}</dd></div>
+                  <div><dt>模型线路</dt><dd>{preflight.profile_name ?? '当前默认线路'} · {authorLabel(preflight.provider)} / {preflight.model}</dd></div>
                   <div><dt>数据类型</dt><dd>{preflight.data_types.join('、')}</dd></div>
                   <div><dt>外发范围</dt><dd>{preflight.content_scope}</dd></div>
                   <div><dt>预检指纹</dt><dd>{preflight.preflight_sha256}</dd></div>
@@ -634,20 +742,31 @@ export function CraftPatternWorkbench({
                 </label>
               ) : null}
               {!budgetIsValid && budgetUsd.trim() !== '' ? <p className="craft-budget-error">费用上限低于预计值，任务不会启动。</p> : null}
-              <button type="button" disabled={!submissionReady || busy !== null} onClick={() => { void startJob() }}>
+              <ModelAction task="reference_analysis" local={!hasExternalCalls} type="button" disabled={!submissionReady || busy !== null} onClick={() => { void startJob() }}>
                 {busy ? '正在提交…' : preflight.operation === 'analysis' ? '确认预检并开始拆书' : '确认预检并融合多本'}
-              </button>
+              </ModelAction>
             </section>
           ) : null}
 
           {activeJob ? (
             <section className="craft-job-status" role="status" aria-live="polite">
-              <header><strong>{activeJob.current_step || '拆书任务已进入队列'}</strong><span>{activeJob.progress_current} / {activeJob.progress_total}</span></header>
-              <progress value={activeJob.progress_current} max={Math.max(1, activeJob.progress_total)} aria-label="拆书任务进度" />
-              <p>已完成 {activeJob.completed_calls} 次调用；中断后会复用已付费结果。</p>
+              <header><strong>{jobLabel(activeJob)}</strong><span>{activeJob.progress_current} / {activeJob.progress_total}</span></header>
+              {jobRunning ? <progress value={activeJob.progress_current} max={Math.max(1, activeJob.progress_total)} aria-label="拆书任务进度" /> : null}
+              <p>已完成 {activeJob.progress_current} 个任务块；已结束 {activeJob.completed_calls} 次模型调用（含失败重试）。已完成结果会保留，重试不会重复处理。</p>
+              {recoveryAction === 'reconnect_model' ? (
+                <p>模型配置未变，只是线路当前未激活。重新连接后可从当前断点继续。</p>
+              ) : null}
               <div>
                 {jobRunning ? <button type="button" onClick={() => { void cancelJob() }}>停止后续调用</button> : null}
-                {retryableStates.has(activeJob.state) ? <button type="button" onClick={() => { void retryJob() }}>从缓存继续</button> : null}
+                {retryableStates.has(activeJob.state) && recoveryAction === 're_preflight' ? (
+                  <button type="button" onClick={restartPreflight}>重新预检</button>
+                ) : null}
+                {retryableStates.has(activeJob.state) && recoveryAction === 'reconnect_model' ? (
+                  <button type="button" onClick={() => { void reconnectAndRetry() }}>重新连接并继续</button>
+                ) : null}
+                {retryableStates.has(activeJob.state) && recoveryAction === 'resume' ? (
+                  <button type="button" onClick={() => { void retryJob() }}>重试当前阶段</button>
+                ) : null}
                 {onOpenTaskCenter ? <button type="button" onClick={onOpenTaskCenter}>打开任务中心</button> : null}
               </div>
             </section>
@@ -665,6 +784,17 @@ export function CraftPatternWorkbench({
           {renderAssetGroup('craft-fusion-assets', '04 / FUSION', '多书融合素材', '仅融合已持久化的抽象模式，不会再读取任何参考原文。', fusionAssets)}
         </section>
       </div>
+      <ModelSettingsPanel
+        open={settingsOpen}
+        status={aiStatus}
+        preferredProfileId={settingsPreferredProfileId}
+        onClose={() => {
+          setSettingsOpen(false)
+          setSettingsPreferredProfileId(null)
+        }}
+        onStatusChanged={publishAiStatus}
+        onActivated={(status) => { void continuePendingRecovery(status) }}
+      />
     </section>
   )
 }

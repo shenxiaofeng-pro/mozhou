@@ -868,7 +868,7 @@ def test_v31_accepts_approval_versions_and_preference_context_purpose(
     database = Database(tmp_path / "schema-v31.db")
     database.initialize()
     with database.connect() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 32
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 34
         chapter_sql = str(
             connection.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='chapter_versions'"

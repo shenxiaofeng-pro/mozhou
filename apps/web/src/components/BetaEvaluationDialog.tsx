@@ -1,12 +1,14 @@
+import { formatCost } from './authorLabels'
 import type {
   BetaEvaluationReport,
   BetaFeedbackCategory,
   BetaFeedbackContext,
   Project,
 } from '@mozhou/contracts'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 
 import { api } from '../api'
+import { useDialogFocus } from '../hooks/useDialogFocus'
 
 interface BetaEvaluationDialogProps {
   project: Project
@@ -32,10 +34,6 @@ const contextLabels: Record<BetaFeedbackContext, string> = {
 
 function formatRate(value: number | null) {
   return value === null ? '尚无数据' : `${Math.round(value * 100)}%`
-}
-
-function formatCost(microusd: number) {
-  return `$${(microusd / 1_000_000).toFixed(3)}`
 }
 
 function formatAdjustmentTypes(report: BetaEvaluationReport) {
@@ -72,13 +70,8 @@ export function BetaEvaluationDialog({ project, onClose }: BetaEvaluationDialogP
     }
   }, [project.id])
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [onClose])
+  const dialogRef = useRef<HTMLElement>(null)
+  useDialogFocus(dialogRef, () => { if (!isSubmitting) onClose() })
 
   const submitFeedback = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -122,16 +115,17 @@ export function BetaEvaluationDialog({ project, onClose }: BetaEvaluationDialogP
     <div className="beta-dialog-backdrop" role="presentation">
       <section
         className="beta-dialog"
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="beta-dialog-title"
       >
         <header>
           <div>
-            <p>CLOSED BETA / 封测航海日志</p>
+            <p>封测航海日志</p>
             <h2 id="beta-dialog-title">《{project.title}》十章闭环</h2>
           </div>
-          <button type="button" aria-label="关闭封测报告" onClick={onClose}>×</button>
+          <button type="button" aria-label="关闭封测报告" disabled={isSubmitting} onClick={onClose}>×</button>
         </header>
 
         {error ? <p className="beta-dialog-error" role="alert">{error}</p> : null}
@@ -141,7 +135,7 @@ export function BetaEvaluationDialog({ project, onClose }: BetaEvaluationDialogP
           <div className="beta-dialog-content">
             <section className="beta-milestones" aria-labelledby="beta-milestone-title">
               <div>
-                <p>10 TASKS / 不收集正文</p>
+                <p>不收集正文</p>
                 <h3 id="beta-milestone-title">创作闭环检查</h3>
               </div>
               <ol>
@@ -156,7 +150,7 @@ export function BetaEvaluationDialog({ project, onClose }: BetaEvaluationDialogP
 
             <section className="beta-metrics" aria-labelledby="beta-metrics-title">
               <div>
-                <p>LOCAL METRICS / 本地度量</p>
+                <p>本地度量</p>
                 <h3 id="beta-metrics-title">AI 是否真正减轻写作</h3>
               </div>
               <dl>
@@ -176,7 +170,7 @@ export function BetaEvaluationDialog({ project, onClose }: BetaEvaluationDialogP
 
             <section className="beta-metrics" aria-labelledby="beta-ratings-title">
               <div>
-                <p>SUBJECTIVE RATINGS / 单独口径</p>
+                <p>单独口径</p>
                 <h3 id="beta-ratings-title">作者主观评分</h3>
               </div>
               {report.subjective_ratings.length > 0 ? (
@@ -193,7 +187,7 @@ export function BetaEvaluationDialog({ project, onClose }: BetaEvaluationDialogP
 
             <form className="beta-feedback-form" onSubmit={(event) => { void submitFeedback(event) }}>
               <div>
-                <p>AUTHOR SIGNAL / 作者反馈</p>
+                <p>作者反馈</p>
                 <h3>记录一个真实摩擦点</h3>
               </div>
               <div className="beta-feedback-fields">
@@ -236,7 +230,7 @@ export function BetaEvaluationDialog({ project, onClose }: BetaEvaluationDialogP
         )}
 
         <footer>
-          <button type="button" onClick={onClose}>返回书架</button>
+          <button type="button" disabled={isSubmitting} onClick={onClose}>返回书架</button>
           <button type="button" disabled={!report} onClick={exportReport}>导出脱敏封测报告</button>
         </footer>
       </section>

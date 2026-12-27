@@ -1,3 +1,9 @@
+.chapter-production-candidate-card summary h5 {
+  display: inline;
+  margin: 0;
+  font: inherit;
+}
+
 .chapter-production-workbench .chapter-production-merge {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -117,5 +123,105 @@
 
   .chapter-production-workbench .chapter-production-merge > button {
     justify-self: stretch;
+  }
+}
+
+.chapter-production-workbench .chapter-production-decision {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.chapter-production-workbench .chapter-production-outline-adoption {
+  grid-row: auto;
+}
+
+.chapter-production-workbench :is(.chapter-production-fill, .chapter-production-actions) {
+  grid-column: 1 / -1;
+}
+
+.chapter-production-fill label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+
+.chapter-production-fill input {
+  width: 1.15rem;
+  height: 1.15rem;
+  flex-shrink: 0;
+  accent-color: #305349;
+}
+
+.chapter-production-outbound,
+.chapter-adoption-success {
+  overflow-wrap: anywhere;
+}
+
+.chapter-outbound-manifest {
+  color: #344544;
+  margin-top: 0.75rem;
+  padding: 0.6rem 0;
+  font-size: 0.84rem;
+}
+
+.chapter-outbound-manifest summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.chapter-outbound-manifest > div {
+  max-height: 30vh;
+  overflow: auto;
+  padding: 0.75rem;
+  background: #fffefa;
+}
+
+.chapter-outbound-manifest pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
+.chapter-adoption-success {
+  margin: 2rem auto;
+  max-width: 40rem;
+  padding: clamp(1rem, 4vw, 2.5rem);
+  color: #213b39;
+  background: #fffefa;
+  border-top: 5px solid #52756c;
+}
+
+.chapter-adoption-success h3 {
+  margin: 0;
+  font: 700 1.45rem/1.5 "Songti SC", "STSong", serif;
+}
+
+.chapter-adoption-success p {
+  line-height: 1.7;
+}
+
+.chapter-adoption-success > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.chapter-adoption-success button {
+  border: 1px solid #52756c;
+  padding: 0.65rem 1rem;
+  color: #24443d;
+  background: #fffefa;
+  font-size: 0.88rem;
+}
+
+.chapter-adoption-success button:first-child {
+  background: #29464a;
+  color: #fffefa;
+}
+
+@media (max-width: 760px) {
+  .chapter-production-workbench .chapter-production-decision {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

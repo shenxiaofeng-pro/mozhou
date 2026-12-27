@@ -5,10 +5,13 @@ from uuid import uuid4
 from app.creative_safety import CreativeSafetyGate, CreativeSafetyProvenance
 from app.database import Database
 from app.director.rules import regeneration_impact
+from app.manuscript.chapters import insert_chapter
 from app.models import (
     BookBlueprint,
     BookBlueprintContent,
     BookBlueprintField,
+    ChapterStatus,
+    ChapterVersionSource,
     DirectorEntityProposal,
     DirectorExpansionDraft,
     DirectorFieldProposal,
@@ -23,6 +26,7 @@ from app.models import (
     VolumePlan,
     VolumePlanContent,
 )
+from app.review.repository import ReviewRepository
 
 
 class DirectorNotFoundError(LookupError):
@@ -122,6 +126,21 @@ class DirectorRepository:
             ).fetchone()
         return self.parse_rolling_plan(row) if row is not None else None
 
+    @staticmethod
+    def adoption_content(
+        connection: Connection,
+        project_id: str,
+        candidate: BookBlueprintContent,
+        *,
+        adopt_title: bool,
+    ) -> BookBlueprintContent:
+        project = connection.execute(
+            "SELECT title FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        if project is None:
+            raise DirectorNotFoundError(project_id)
+        return candidate if adopt_title else candidate.model_copy(update={"title": project["title"]})
+
     def select_startup_candidate(
         self,
         project_id: str,
@@ -129,6 +148,8 @@ class DirectorRepository:
         candidate: DirectorStartupCandidate,
         expected_blueprint_revision: int | None,
         creative_safety: CreativeSafetyProvenance | None = None,
+        *,
+        adopt_title: bool = False,
     ) -> BookBlueprint:
         timestamp = _now_iso()
         blueprint_id = str(uuid4())
@@ -137,12 +158,9 @@ class DirectorRepository:
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_creative_safety(project_id, creative_safety)
-            project = connection.execute(
-                "SELECT id FROM projects WHERE id = ?",
-                (project_id,),
-            ).fetchone()
-            if project is None:
-                raise DirectorNotFoundError(project_id)
+            content = self.adoption_content(
+                connection, project_id, candidate.blueprint, adopt_title=adopt_title
+            )
             existing = connection.execute(
                 "SELECT revision FROM book_blueprints WHERE project_id = ?",
                 (project_id,),
@@ -165,7 +183,7 @@ class DirectorRepository:
                     blueprint_id,
                     project_id,
                     idea,
-                    candidate.blueprint.model_dump_json(),
+                    content.model_dump_json(),
                     _json({field.value: value for field, value in locks.items()}),
                     _json({field.value: value for field, value in versions.items()}),
                     candidate.id,
@@ -173,7 +191,7 @@ class DirectorRepository:
                     timestamp,
                 ),
             )
-            self._sync_project(connection, project_id, candidate.blueprint, timestamp)
+            self._sync_project(connection, project_id, content, timestamp)
             row = connection.execute(
                 "SELECT * FROM book_blueprints WHERE id = ?",
                 (blueprint_id,),
@@ -327,6 +345,7 @@ class DirectorRepository:
     ) -> tuple[BookBlueprint, list[VolumePlan], list[RollingChapterPlan]]:
         timestamp = _now_iso()
         volumes_by_number: dict[int, str] = {}
+        manuscript_volumes: dict[int, str] = {}
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_creative_safety(project_id, creative_safety)
@@ -340,7 +359,7 @@ class DirectorRepository:
                 raise StaleDirectorRevisionError(str(blueprint.revision))
             if blueprint.stale_fields:
                 raise InvalidDirectorChangeError("blueprint_has_stale_fields")
-            for volume_content in proposal.volumes:
+            for volume_content in sorted(proposal.volumes, key=lambda item: item.volume_number):
                 existing = connection.execute(
                     "SELECT * FROM volume_plans WHERE project_id = ? AND volume_number = ?",
                     (project_id, volume_content.volume_number),
@@ -381,16 +400,34 @@ class DirectorRepository:
                     )
                 volumes_by_number[volume_content.volume_number] = volume_id
 
-            default_volume_id = volumes_by_number[min(volumes_by_number)]
-            for chapter_content in proposal.chapters:
+                manuscript_volumes[volume_content.volume_number] = self._ensure_volume(
+                    connection, project_id, volume_content, timestamp
+                )
+
+            for chapter_content in sorted(proposal.chapters, key=lambda item: item.chapter_number):
                 existing = connection.execute(
                     "SELECT * FROM rolling_chapter_plans "
                     "WHERE project_id = ? AND chapter_number = ?",
                     (project_id, chapter_content.chapter_number),
                 ).fetchone()
+                volume_number = chapter_content.volume_number
+                if volume_number is None and existing is not None:
+                    volume_number = next(
+                        (
+                            n
+                            for n, vid in volumes_by_number.items()
+                            if vid == existing["volume_plan_id"]
+                        ),
+                        None,
+                    )
+                volume_number = volume_number or min(volumes_by_number)
+                plan_id = volumes_by_number[volume_number]
+                # The stored relation is authoritative even if the volume is later renumbered.
+                chapter_content = chapter_content.model_copy(update={"volume_number": None})
                 if existing is not None and bool(existing["locked"]):
                     if (
-                        RollingChapterPlanContent.model_validate_json(existing["content_json"])
+                        existing["volume_plan_id"] != plan_id
+                        or RollingChapterPlanContent.model_validate_json(existing["content_json"])
                         != chapter_content
                     ):
                         raise InvalidDirectorChangeError("locked_chapter_plan")
@@ -405,7 +442,7 @@ class DirectorRepository:
                         (
                             str(uuid4()),
                             project_id,
-                            default_volume_id,
+                            plan_id,
                             chapter_content.chapter_number,
                             chapter_content.model_dump_json(),
                             timestamp,
@@ -420,32 +457,20 @@ class DirectorRepository:
                             updated_at = ? WHERE id = ?
                         """,
                         (
-                            default_volume_id,
+                            plan_id,
                             chapter_content.model_dump_json(),
                             timestamp,
                             existing["id"],
                         ),
                     )
-                chapter = connection.execute(
-                    "SELECT id FROM chapters WHERE project_id = ? AND chapter_number = ?",
-                    (project_id, chapter_content.chapter_number),
-                ).fetchone()
-                if chapter is None:
-                    connection.execute(
-                        """
-                        INSERT INTO chapters (
-                            id, project_id, volume_number, chapter_number, title,
-                            content, status, revision, updated_at
-                        ) VALUES (?, ?, 1, ?, ?, '', 'planned', 0, ?)
-                        """,
-                        (
-                            str(uuid4()),
-                            project_id,
-                            chapter_content.chapter_number,
-                            chapter_content.title,
-                            timestamp,
-                        ),
-                    )
+                self._apply_chapter_plan(
+                    connection,
+                    project_id,
+                    manuscript_volumes[volume_number],
+                    volume_number,
+                    chapter_content,
+                    timestamp,
+                )
             for entity in proposal.entities:
                 self._insert_entity_if_missing(connection, project_id, entity, timestamp)
             result = connection.execute(
@@ -466,6 +491,103 @@ class DirectorRepository:
             self.require_book_blueprint(project_id),
             self.list_volume_plans(project_id),
             self.list_rolling_chapter_plans(project_id),
+        )
+
+    @staticmethod
+    def _ensure_volume(
+        connection: Connection, project_id: str, plan: VolumePlanContent, timestamp: str
+    ) -> str:
+        volume = connection.execute(
+            "SELECT id, deleted_at FROM manuscript_volumes WHERE project_id=? AND volume_number=?",
+            (project_id, plan.volume_number),
+        ).fetchone()
+        if volume is not None:
+            if volume["deleted_at"] is not None:
+                raise InvalidDirectorChangeError("volume_deleted")
+            return str(volume["id"])
+        volume_id = str(uuid4())
+        connection.execute(
+            """
+            INSERT INTO manuscript_volumes (
+                id, project_id, volume_number, title, sort_key, revision, created_at, updated_at
+            )
+            SELECT ?, ?, ?, ?, COALESCE(MAX(sort_key), 0) + 1024, 0, ?, ?
+            FROM manuscript_volumes WHERE project_id = ? AND deleted_at IS NULL
+            """,
+            (
+                volume_id,
+                project_id,
+                plan.volume_number,
+                plan.title,
+                timestamp,
+                timestamp,
+                project_id,
+            ),
+        )
+        return volume_id
+
+    @staticmethod
+    def _apply_chapter_plan(
+        connection: Connection,
+        project_id: str,
+        volume_id: str,
+        volume_number: int,
+        plan: RollingChapterPlanContent,
+        timestamp: str,
+    ) -> None:
+        chapter = connection.execute(
+            "SELECT * FROM chapters WHERE project_id = ? AND chapter_number = ?",
+            (project_id, plan.chapter_number),
+        ).fetchone()
+        if chapter is None:
+            insert_chapter(
+                connection,
+                chapter_id=str(uuid4()),
+                project_id=project_id,
+                volume_id=volume_id,
+                volume_number=volume_number,
+                chapter_number=plan.chapter_number,
+                title=plan.title,
+                brief=plan,
+                timestamp=timestamp,
+            )
+            return
+        if chapter["deleted_at"] is not None or chapter["status"] == ChapterStatus.APPROVED.value:
+            return
+        placeholders = {f"第{plan.chapter_number}章 未命名"}
+        if plan.chapter_number == 1:
+            placeholders.add("第一章 未命名")
+        title = chapter["title"]
+        if not chapter["content"].strip() and title in placeholders:
+            title = plan.title
+        fields = (
+            "reader_promise",
+            "opening_hook",
+            "state_change",
+            "emotional_payoff",
+            "ending_cliffhanger",
+        )
+        brief = [chapter[key] if chapter[key].strip() else getattr(plan, key) for key in fields]
+        if title == chapter["title"] and brief == [chapter[key] for key in fields]:
+            return
+        result = connection.execute(
+            """
+            UPDATE chapters SET title = ?, reader_promise = ?, opening_hook = ?,
+                state_change = ?, emotional_payoff = ?, ending_cliffhanger = ?,
+                revision = revision + 1, updated_at = ?
+            WHERE id = ? AND revision = ? AND status != 'approved' AND deleted_at IS NULL
+            """,
+            (title, *brief, timestamp, chapter["id"], chapter["revision"]),
+        )
+        if result.rowcount != 1:
+            raise StaleDirectorRevisionError(str(chapter["revision"]))
+        ReviewRepository.append_chapter_version(
+            connection,
+            chapter_id=chapter["id"],
+            chapter_revision=int(chapter["revision"]) + 1,
+            content=chapter["content"],
+            source=ChapterVersionSource.MANUAL_SAVE,
+            created_at=timestamp,
         )
 
     def update_volume_plan(

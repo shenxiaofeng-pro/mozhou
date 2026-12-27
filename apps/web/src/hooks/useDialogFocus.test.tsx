@@ -63,6 +63,32 @@ describe('useDialogFocus', () => {
     expect(document.querySelectorAll('[inert]')).toHaveLength(0)
   })
 
+  it('keeps focus on the top layer when its launcher unmounts and restores the original trigger', async () => {
+    const user = userEvent.setup()
+    function Layers({ lower, upper }: { lower?: boolean; upper?: boolean }) {
+      return <>
+        <button>入口</button>
+        {lower ? <Dialog name="下层" onClose={() => undefined} /> : null}
+        {upper ? <Dialog name="上层" onClose={() => undefined} /> : null}
+      </>
+    }
+    const view = render(<Layers />)
+    const trigger = screen.getByRole('button', { name: '入口' })
+    await user.click(trigger)
+    view.rerender(<Layers lower />)
+    const launcher = screen.getByRole('button', { name: '末项下层' })
+    await user.click(launcher)
+    view.rerender(<Layers lower upper />)
+    const top = screen.getByRole('button', { name: '关闭上层' })
+    expect(top).toHaveFocus()
+    view.rerender(<Layers upper />)
+    expect(top).toHaveFocus()
+    expect(trigger).toHaveAttribute('inert')
+    view.rerender(<Layers />)
+    expect(trigger).toHaveFocus()
+    expect(trigger).not.toHaveAttribute('inert')
+  })
+
   it('includes closed details summaries but excludes their hidden descendants', () => {
     render(<Dialog name="导演" onClose={() => undefined}>
       <details><summary>辅助工具</summary><button type="button">隐藏操作</button></details>

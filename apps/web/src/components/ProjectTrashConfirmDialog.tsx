@@ -141,7 +141,7 @@ export function ProjectTrashConfirmDialog({ projectId, title, trashToken, onClos
             {isLegacyConfirmationOpen ? <>
               <p role="alert">此操作仅将本地遗留生成记录标记为结束，不改正文或已生成候选；不会中止远端请求，也不会撤销已发生费用。任务中心中的后台任务不会受影响。</p>
               <div className="project-trash-row-actions">
-                <button type="button" disabled={isBusy} onClick={() => {
+                <button type="button" className="secondary-control" disabled={isBusy} onClick={() => {
                   setIsLegacyConfirmationOpen(false)
                   cancel.current?.focus()
                 }}>暂不结束</button>
@@ -165,7 +165,7 @@ export function ProjectTrashConfirmDialog({ projectId, title, trashToken, onClos
           ? <button type="button" onClick={reload}>重新核对影响范围</button> : null}
       </div>
       <footer>
-        <button ref={cancel} type="button" disabled={isBusy} onClick={close}>取消</button>
+        <button className="secondary-control" ref={cancel} type="button" disabled={isBusy} onClick={close}>取消</button>
         <button type="button" className={permanent ? 'project-trash-danger' : 'project-trash-primary'} disabled={!canSubmit}
           onClick={() => { void submit() }}>{isBusy ? '正在处理…' : permanent ? '确认彻底删除' : '确认移入回收站'}</button>
       </footer>

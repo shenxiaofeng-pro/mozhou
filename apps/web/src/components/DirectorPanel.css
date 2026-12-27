@@ -18,12 +18,12 @@
   display: block;
   margin-top: 0.4rem;
   color: var(--slate);
-  font: 400 0.72rem/1.5 system-ui, sans-serif;
+  font: 400 var(--text-sm)/1.5 system-ui, sans-serif;
 }
 
 .director-support-note {
   color: var(--slate);
-  font-size: 0.78rem;
+  font-size: var(--text-sm);
   line-height: 1.7;
 }
 
@@ -47,4 +47,78 @@
 .editor-footer .annotation-action:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.editor-heading > div:first-child {
+  min-width: 0;
+}
+
+.chapter-title-line,
+.brief-missing {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.chapter-title-line h2 {
+  overflow-wrap: anywhere;
+}
+
+.chapter-title-line button,
+.chapter-brief .brief-ai-action,
+.chapter-brief .brief-comparison button,
+.chapter-state-card .brief-missing button {
+  border: 1px solid #aab9b2;
+  border-radius: 3px;
+  padding: 0.4rem 0.6rem;
+  color: #305349;
+  background: #f7faf6;
+  font: 650 var(--text-sm)/1.5 system-ui, sans-serif;
+}
+
+.chapter-brief .brief-fields :is(label, input, textarea),
+.chapter-brief .brief-hint,
+.chapter-brief .brief-save-action,
+.chapter-state-card .brief-missing,
+.brief-comparison {
+  font-size: 0.82rem;
+  line-height: 1.55;
+}
+
+.chapter-brief .brief-fields small {
+  color: #87432f;
+  font-size: var(--text-sm);
+}
+
+.chapter-brief h3 {
+  margin: 0;
+}
+
+.chapter-brief .brief-hint,
+.chapter-state-card .brief-missing {
+  margin-bottom: 0.7rem;
+}
+
+.chapter-brief .brief-save-action:enabled {
+  color: #fffefa;
+  background: #29464a;
+}
+
+.chapter-brief .brief-ai-action {
+  width: 100%;
+  margin-top: 0.55rem;
+}
+
+.brief-comparison {
+  overflow-wrap: anywhere;
+  padding: 0.65rem;
+  margin-bottom: 0.75rem;
+  background: #fff0e6;
+}
+
+.author-next-action > span[role="alert"] {
+  display: block;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
 }

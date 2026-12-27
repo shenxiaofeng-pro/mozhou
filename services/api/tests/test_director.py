@@ -8,21 +8,26 @@ from fastapi.testclient import TestClient
 
 from app.ai import AiGatewayManager
 from app.database import Database
+from app.director.repository import DirectorRepository
 from app.main import create_app
 from app.models import (
     AiChapterBriefProposal,
     AiProvider,
     AiStatus,
     BookBlueprintField,
+    CreateChapterRequest,
+    CreateProjectRequest,
     DirectorEntityProposal,
     DirectorExpansionDraft,
     DirectorFieldDraft,
     DirectorSceneBeat,
+    DirectorStartupCandidate,
     DirectorStartupCandidateDraft,
     DirectorStartupDraftSet,
     Genre,
     RollingChapterPlanContent,
     StoryEntityKind,
+    UpdateChapterRequest,
     VolumePlanContent,
 )
 from app.providers import (
@@ -32,6 +37,7 @@ from app.providers import (
     ProviderKind,
     UpdateAiTaskDefaultRequest,
 )
+from app.repository import ProjectRepository
 
 
 class DirectorGateway:
@@ -231,8 +237,9 @@ def _confirm_topic(client: TestClient, workspace: dict[str, object]) -> dict[str
     return response.json()
 
 
+@pytest.mark.parametrize("adopt_title", [False, True])
 def test_director_candidates_locks_expansion_and_pipeline_never_overwrite_manuscript(
-    tmp_path: Path,
+    tmp_path: Path, adopt_title: bool,
 ) -> None:
     gateway = DirectorGateway()
     app = create_app(
@@ -273,12 +280,15 @@ def test_director_candidates_locks_expansion_and_pipeline_never_overwrite_manusc
             json={
                 "job_id": startup_job["id"],
                 "candidate_id": chosen["id"],
+                **({"adopt_title": True} if adopt_title else {}),
                 "expected_blueprint_revision": None,
             },
         )
         assert selected.status_code == 200
         blueprint = selected.json()
-        assert blueprint["content"]["title"] == "南平重启线 2"
+        expected_title = "南平重启线 2" if adopt_title else workspace["project"]["title"]
+        assert blueprint["content"]["title"] == expected_title
+        assert client.app.state.repository.get_workspace(project_id).project.title == expected_title
         locked = client.patch(
             f"/api/projects/{project_id}/director/book-blueprint",
             json={
@@ -303,7 +313,7 @@ def test_director_candidates_locks_expansion_and_pipeline_never_overwrite_manusc
         expansion_request = {
             "expected_revision": blueprint["revision"],
             "author_intent": "第一卷先解决家庭现金流",
-            "chapter_count": 3,
+            "chapter_count": 4,
             "confirm_external_processing": True,
         }
         expansion = client.post(
@@ -325,7 +335,34 @@ def test_director_candidates_locks_expansion_and_pipeline_never_overwrite_manusc
         assert applied.status_code == 200
         snapshot = applied.json()
         assert len(snapshot["volume_plans"]) == 1
-        assert len(snapshot["rolling_chapter_plans"]) == 3
+        assert len(snapshot["rolling_chapter_plans"]) == 4
+        current = client.app.state.repository.get_workspace(project_id)
+        assert len(current.chapters) == 4
+        with client.app.state.repository.database.connect() as connection:
+            for number, (chapter, plan) in enumerate(
+                zip(current.chapters, snapshot["rolling_chapter_plans"], strict=True), start=1
+            ):
+                assert chapter.volume_id == workspace["chapters"][0]["volume_id"]
+                assert chapter.sort_key == number * 1024
+                for field in (
+                    "title",
+                    "reader_promise",
+                    "opening_hook",
+                    "state_change",
+                    "emotional_payoff",
+                    "ending_cliffhanger",
+                ):
+                    assert getattr(chapter, field) == plan[field]
+                assert chapter.content == ""
+                assert chapter.revision == (1 if number == 1 else 0)
+                versions = connection.execute(
+                    "SELECT source, chapter_revision FROM chapter_versions "
+                    "WHERE chapter_id = ? ORDER BY version_number",
+                    (chapter.id,),
+                ).fetchall()
+                assert [tuple(row) for row in versions] == (
+                    [("initial", 0), ("manual_save", 1)] if number == 1 else [("initial", 0)]
+                )
         blueprint = snapshot["book_blueprint"]
         assert blueprint["revision"] == expansion_request["expected_revision"]
         assert blueprint["plan_stale"] is False
@@ -334,7 +371,7 @@ def test_director_candidates_locks_expansion_and_pipeline_never_overwrite_manusc
         assert blueprint["locks"]["relationship_design"] is True
 
         pipeline_request = {
-            "expected_revision": 0,
+            "expected_revision": 1,
             "author_intent": "首章先用订单危机建立行动力",
             "context_token_budget": 8000,
             "confirm_external_processing": True,
@@ -360,7 +397,7 @@ def test_director_candidates_locks_expansion_and_pipeline_never_overwrite_manusc
         assert "厂门口的雨" in candidate["draft"]["candidate_content"]
         unchanged = client.get(f"/api/chapters/{chapter_id}").json()
         assert unchanged["content"] == ""
-        assert unchanged["opening_hook"] == ""
+        assert unchanged["opening_hook"] == snapshot["rolling_chapter_plans"][0]["opening_hook"]
         detail = client.get(f"/api/jobs/{pipeline_job['id']}").json()
         assert len(detail["chunks"]) == 4
         assert len(detail["attempts"]) == 2
@@ -760,3 +797,76 @@ def test_director_cost_limit_blocks_before_provider_call(tmp_path: Path) -> None
         )
         assert blocked.status_code == 409
         assert gateway.startup_calls == 0
+
+
+def test_expansion_preserves_author_work_and_assigns_planned_volume(tmp_path: Path) -> None:
+    db = Database(tmp_path / "expansion.db")
+    db.initialize()
+    projects = ProjectRepository(db)
+    workspace = projects.create_project(CreateProjectRequest.model_validate(_project_payload()))
+    pid = workspace.project.id
+    first = projects.update_chapter(
+        workspace.chapters[0].id, UpdateChapterRequest(content="手写正文", expected_revision=0)
+    )
+    second = projects.create_chapter(
+        pid,
+        CreateChapterRequest(
+            expected_last_chapter_number=1,
+            title="手写标题",
+            reader_promise="作者承诺",
+            state_change="作者安排的变化",
+        ),
+    )
+    third = projects.create_chapter(pid, CreateChapterRequest(expected_last_chapter_number=2))
+    with db.connect() as connection:
+        connection.execute("UPDATE chapters SET status = 'approved' WHERE id = ?", (third.id,))
+    approved = projects.get_workspace(pid).chapters[2]
+    director = DirectorRepository(db)
+    gateway = DirectorGateway()
+    draft = gateway.propose_director_startup(
+        json.dumps(
+            {
+                "project_anchor": _project_payload(),
+                "candidate_count": 3,
+            }
+        )
+    ).candidates[0]
+    director.select_startup_candidate(
+        pid,
+        "创意",
+        DirectorStartupCandidate(
+            **draft.model_dump(),
+            id="candidate",
+            ordinal=1,
+        ),
+        None,
+    )
+    plan = gateway.expand_book_blueprint('{"chapter_count":4}')
+    plan.volumes.append(plan.volumes[0].model_copy(update={"volume_number": 2, "title": "第二卷"}))
+    plan.chapters[-1] = plan.chapters[-1].model_copy(update={"volume_number": 2})
+    _, volumes, plans = director.apply_expansion(pid, plan, 0)
+    chapters = projects.get_workspace(pid).chapters
+    assert chapters[0].content == first.content and chapters[0].title == first.title
+    assert chapters[0].revision == first.revision + 1
+    assert chapters[1].title == second.title
+    assert chapters[1].reader_promise == second.reader_promise
+    assert chapters[1].state_change == second.state_change
+    assert chapters[1].opening_hook == plan.chapters[1].opening_hook
+    assert chapters[1].revision == 1
+    assert chapters[2] == approved
+    assert plans[-1].volume_plan_id == volumes[1].id
+    assert chapters[-1].volume_number == 2 and chapters[-1].sort_key == 1024
+    with db.connect() as connection:
+        volume = connection.execute(
+            "SELECT * FROM manuscript_volumes WHERE id = ?", (chapters[-1].volume_id,)
+        ).fetchone()
+        assert volume["title"] == "第二卷" and volume["project_id"] == pid
+        assert (
+            connection.execute(
+                "SELECT content FROM chapter_versions WHERE chapter_id=? AND chapter_revision=?",
+                (first.id, first.revision + 1),
+            ).fetchone()[0]
+            == first.content
+        )
+    director.apply_expansion(pid, plan, 0)
+    assert projects.get_workspace(pid).chapters == chapters

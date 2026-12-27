@@ -9,12 +9,15 @@ import type {
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useRef, useState } from 'react'
 
 import { api } from '../api'
-import { presentAuthorAction, type AuthorActionOperation } from '../authorWorkflow'
+import { AUTHOR_WORKFLOW_STEPS, workflowStepForStage, presentAuthorAction, type AuthorActionOperation } from '../authorWorkflow'
 import { genreLabels, getStoryAnchorLabels, isRebirthGenre } from '../genre'
 import { useChapterAutosave, type SaveStatus } from '../hooks/useChapterAutosave'
-import { getDialogFocusable } from '../hooks/useDialogFocus'
+import { useDialogFocus } from '../hooks/useDialogFocus'
 import { AuthorUtilityDrawer } from './AuthorUtilityDrawer'
 import { AuthorWorkflowRail } from './AuthorWorkflowRail'
+import { ChapterFeedbackNavigation } from './chapterFeedbackNavigation'
+import type { ReconciliationStatus } from './ChapterFeedbackPanel'
+import { NarrativeSandboxDialog } from './NarrativeSandboxDialog'
 import { DirectorPanel } from './DirectorPanel'
 
 const AuthorToolsDialog = lazy(async () => {
@@ -44,7 +47,7 @@ interface WorkspaceShellProps {
   requestedChapterId?: string | null
   onChapterChanged: (chapter: Chapter) => void
   onWorkspaceChanged: (workspace: Workspace | WorkspaceSummary) => void
-  onRefreshAuthorRoute: () => Promise<void>
+  onRefreshAuthorRoute: (background?: boolean) => Promise<void>
   onNavigationGuardChanged: (guard: (() => Promise<boolean>) | null) => void
   onStageChanged: (stage: AuthorWorkflowStage) => void
   onActiveChapterChanged: (chapterId: string) => void
@@ -71,8 +74,8 @@ interface ActiveChapterWorkspaceProps extends Omit<WorkspaceShellProps, 'onReque
   onCreateChapter: () => void
   onCreateAndOpenChapter: () => void
   onRefreshNextAction: () => void
-  queuedAuthorOperation: AuthorActionOperation | null
-  onQueueAuthorOperation: (operation: AuthorActionOperation) => void
+  queuedAuthorOperation: AuthorActionOperation | 'review' | null
+  onQueueAuthorOperation: (operation: AuthorActionOperation | 'review') => void
   onQueuedAuthorOperationHandled: () => void
 }
 
@@ -94,6 +97,7 @@ const CHAPTER_PREFIX = /^第[零〇一二三四五六七八九十百千万两\d]
 type ProductionFocusTarget = 'outline' | 'candidate'
 
 function directorAnchorId(stage: AuthorWorkflowStage): string {
+  if (stage === 'plan') return 'chapter-brief-title'
   if (stage === 'feedback') return 'director-stage-feedback'
   if (stage === 'review' || stage === 'complete') return 'director-stage-review'
   return 'director-stage-book'
@@ -126,7 +130,7 @@ export function WorkspaceShell({
   const [nextActionRefreshRequired, setNextActionRefreshRequired] = useState(false)
   const [createChapterError, setCreateChapterError] = useState<string | null>(null)
   const [chapterLoadError, setChapterLoadError] = useState<string | null>(null)
-  const [queuedAuthorOperation, setQueuedAuthorOperation] = useState<AuthorActionOperation | null>(null)
+  const [queuedAuthorOperation, setQueuedAuthorOperation] = useState<AuthorActionOperation | 'review' | null>(null)
   const creatingChapterRef = useRef(false)
   const chapterLoadRequestRef = useRef(0)
   const activeChapterSummary = workspace.chapters.find((item) => item.id === activeChapter.id)
@@ -313,6 +317,7 @@ function ActiveChapterWorkspace({
   chapterLoadError,
   onChapterChanged,
   onWorkspaceChanged,
+  onRefreshAuthorRoute,
   onNavigationGuardChanged,
   onStageChanged,
   onOpenReferenceLibrary,
@@ -336,25 +341,73 @@ function ActiveChapterWorkspace({
     chapter,
     onChapterChanged,
   )
+  const [reconciliation, setReconciliation] = useState<ReconciliationStatus>(null)
+  const action = workspace.author_next_action
+  const task = action?.kind === 'review_canon_reconciliation' && action.chapter_id === chapter.id ? reconciliation : null
+  const taskFailure = task === 'pending' ? null : task
+  const [pollError, setPollError] = useState<string | null>(null)
+  const [restart, setRestart] = useState(0)
+  const blocked = Boolean((action?.blocked || task === 'pending') && !taskFailure)
+
+  useEffect(() => {
+    if (!blocked) return
+    let active = true
+    let attempts = 0
+    let timer: number
+    function schedule() {
+      timer = window.setTimeout(async () => {
+        try {
+          await onRefreshAuthorRoute(true)
+          if (!active) return
+          if (++attempts >= 60) {
+            setPollError('整理用时较长，可稍后再查看进度。')
+            return
+          }
+          schedule()
+        } catch {
+          if (active) setPollError('暂时无法读取任务进度，请重试。')
+        }
+      }, document.hidden ? 10_000 : 1500)
+    }
+    schedule()
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [action?.kind, action?.chapter_id, action?.reconciliation_id, blocked, onRefreshAuthorRoute, restart])
+
   const [isNavigating, setIsNavigating] = useState(false)
   const [isDirectorOpen, setIsDirectorOpen] = useState(false)
   const [directorStageTarget, setDirectorStageTarget] = useState<AuthorWorkflowStage | null>(null)
   const [isDirectoryOpen, setIsDirectoryOpen] = useState(false)
   const [isProductionOpen, setIsProductionOpen] = useState(false)
   const [productionFocusTarget, setProductionFocusTarget] = useState<ProductionFocusTarget>('outline')
+  const [isSandboxOpen, setIsSandboxOpen] = useState(false)
+  const [showTreeDetails] = useState(() => !window.matchMedia?.('(max-height: 820px)').matches)
+  const currentChapterButton = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    currentChapterButton.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [chapter.id])
   const [isUtilityOpen, setIsUtilityOpen] = useState(false)
   const [serialDialogMode, setSerialDialogMode] = useState<'dashboard' | 'search' | null>(null)
   const [isFocusMode, setIsFocusMode] = useState(false)
   const [authorTools, setAuthorTools] = useState<{ tab: 'calendar' | 'annotations' | 'ideas' | 'graphs'; selection: { start: number; end: number } | null } | null>(null)
   const manuscriptRef = useRef<HTMLTextAreaElement>(null)
+  const returnToEditor = useRef(false)
+  useEffect(() => {
+    if (isProductionOpen || !returnToEditor.current) return
+    returnToEditor.current = false
+    manuscriptRef.current?.focus()
+  }, [isProductionOpen])
+
   const authorWorkflowRef = useRef<HTMLDivElement>(null)
-  const productionReturnFocusRef = useRef<HTMLElement | null>(null)
-  const directorTriggerRef = useRef<HTMLButtonElement>(null)
-  const planReviewTriggerRef = useRef<HTMLButtonElement>(null)
-  const directorReturnFocusRef = useRef<HTMLButtonElement | null>(null)
+  const directorRef = useRef<HTMLElement>(null)
   const directorCloseRef = useRef<HTMLButtonElement>(null)
-  const utilityTriggerRef = useRef<HTMLButtonElement>(null)
   const flushNowRef = useRef<() => Promise<boolean>>(() => Promise.resolve(true))
+  const briefGuardRef = useRef<(() => Promise<boolean>) | null>(null)
+  const handleBriefGuardChanged = useCallback((guard: (() => Promise<boolean>) | null) => {
+    briefGuardRef.current = guard
+  }, [])
   const productionGuardRef = useRef<(() => Promise<boolean>) | null>(null)
   const handleProductionGuardChanged = useCallback((guard: (() => Promise<boolean>) | null) => {
     productionGuardRef.current = guard
@@ -384,6 +437,7 @@ function ActiveChapterWorkspace({
   useEffect(() => {
     const guard = async () => {
       if (productionGuardRef.current && !await productionGuardRef.current()) return false
+      if (briefGuardRef.current && !await briefGuardRef.current()) return false
       return flushNowRef.current()
     }
     onNavigationGuardChanged(guard)
@@ -400,80 +454,15 @@ function ActiveChapterWorkspace({
     return () => window.removeEventListener('beforeunload', warnBeforeUnload)
   }, [saveStatus])
 
+  useDialogFocus(directorRef, closeDirector, directorCloseRef, isDirectorOpen)
+
   useEffect(() => {
-    if (!isDirectorOpen) return
-    if (!directorStageTarget) directorCloseRef.current?.focus()
-    let frame = 0
-    let settleTimer: number | undefined
-    let remainingAttempts = 20
-    function focusDirectorStage() {
-      if (!directorStageTarget) return
-      const target = document.getElementById(directorAnchorId(directorStageTarget))
-      if (target) {
-        target.focus()
-        if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start' })
-        return
-      }
-      remainingAttempts -= 1
-      if (remainingAttempts > 0) frame = window.requestAnimationFrame(focusDirectorStage)
-    }
-    frame = window.requestAnimationFrame(focusDirectorStage)
-    if (directorStageTarget) {
-      // Opening the drawer also makes the invoking rail inert. Chromium may
-      // finish that blur after the first animation frame, so reinforce the
-      // intended stage focus once the drawer transition has settled.
-      settleTimer = window.setTimeout(focusDirectorStage, 250)
-    }
-
-    function handleDirectorKeyboard(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        closeDirector()
-        return
-      }
-      if (event.key !== 'Tab') return
-      const surface = document.getElementById('ai-director-surface')
-      if (!surface) return
-      const focusable = getDialogFocusable(surface)
-      const first = focusable[0]
-      const last = focusable.at(-1)
-      if (!first || !last) return
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault()
-        last.focus()
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault()
-        first.focus()
-      }
-    }
-
-    window.addEventListener('keydown', handleDirectorKeyboard)
-    return () => {
-      if (frame) window.cancelAnimationFrame(frame)
-      if (settleTimer !== undefined) window.clearTimeout(settleTimer)
-      window.removeEventListener('keydown', handleDirectorKeyboard)
-    }
+    if (!isDirectorOpen || !directorStageTarget) return
+    const target = document.getElementById(directorAnchorId(directorStageTarget))
+    if (!target || target.closest('[inert]')) return
+    target.focus({ preventScroll: true })
+    target.scrollIntoView?.({ block: 'start' })
   }, [directorStageTarget, isDirectorOpen])
-
-  useEffect(() => {
-    if (!isDirectorOpen && !isUtilityOpen) return
-    const selectors = isDirectorOpen
-      ? '.workspace-header, .story-tree, .editor-panel, .author-workflow-surface, .director-drawer-trigger'
-      : '.workspace-header, .story-tree, .editor-panel, .author-workflow-surface, .director-drawer-trigger, .director-surface'
-    const background = [...document.querySelectorAll<HTMLElement>(selectors)]
-      .map((element) => ({ element, inert: element.inert, ariaHidden: element.getAttribute('aria-hidden') }))
-    for (const { element } of background) {
-      element.inert = true
-      element.setAttribute('aria-hidden', 'true')
-    }
-    return () => {
-      for (const { element, inert, ariaHidden } of background) {
-        element.inert = inert
-        if (ariaHidden === null) element.removeAttribute('aria-hidden')
-        else element.setAttribute('aria-hidden', ariaHidden)
-      }
-    }
-  }, [isDirectorOpen, isUtilityOpen])
 
   useEffect(() => {
     if (!chapterProductionRequest) return
@@ -485,16 +474,16 @@ function ActiveChapterWorkspace({
     return () => window.clearTimeout(timer)
   }, [chapter.id, chapterProductionRequest, onChapterProductionRequestHandled])
 
-  function closeDirector() {
+  async function closeDirector() {
+    if (briefGuardRef.current && !await briefGuardRef.current()) return
     setIsDirectorOpen(false)
-    const returnTarget = directorReturnFocusRef.current ?? directorTriggerRef.current
-    returnTarget?.focus()
   }
 
   async function navigateAfterSave(action: () => void | Promise<unknown>): Promise<boolean> {
     if (isNavigating) return false
     setIsNavigating(true)
     try {
+      if (briefGuardRef.current && !await briefGuardRef.current()) return false
       const saved = await flushNow()
       if (!saved) return false
       await action()
@@ -519,6 +508,7 @@ function ActiveChapterWorkspace({
 
   useEffect(() => {
     function handleWorkspaceShortcut(event: KeyboardEvent) {
+      if (event.isComposing || document.querySelector('[aria-modal="true"]:not([hidden])')) return
       const command = event.metaKey || event.ctrlKey
       if (command && event.key.toLowerCase() === 's') {
         event.preventDefault()
@@ -562,37 +552,25 @@ function ActiveChapterWorkspace({
 
   function closeAuthorTools() {
     setAuthorTools(null)
-    utilityTriggerRef.current?.focus()
   }
 
   function closeProduction() {
     setIsProductionOpen(false)
-    window.requestAnimationFrame(() => {
-      const returnTarget = productionReturnFocusRef.current
-      if (returnTarget?.isConnected) returnTarget.focus()
-      else authorWorkflowRef.current?.focus()
-    })
   }
 
   function openProduction(target: ProductionFocusTarget) {
-    const activeElement = document.activeElement
-    productionReturnFocusRef.current = activeElement instanceof HTMLElement ? activeElement : null
     setIsDirectorOpen(false)
     setProductionFocusTarget(target)
     setIsProductionOpen(true)
   }
 
   function openDirector(stage?: AuthorWorkflowStage) {
-    directorReturnFocusRef.current = document.activeElement instanceof HTMLButtonElement
-      ? document.activeElement
-      : directorTriggerRef.current
     setDirectorStageTarget(stage ?? null)
     setIsDirectorOpen(true)
   }
 
   function closeUtility() {
     setIsUtilityOpen(false)
-    window.requestAnimationFrame(() => utilityTriggerRef.current?.focus())
   }
 
   function runAuthorOperation(operation: AuthorActionOperation) {
@@ -610,7 +588,7 @@ function ActiveChapterWorkspace({
       if (chapterId && chapterId !== chapter.id) void onSelectChapter(chapterId)
       else manuscriptRef.current?.focus()
     } else {
-      openDirector(workspace.author_next_action?.target_stage ?? activeStage)
+      openDirector(workspace.author_next_action?.target_stage ?? 'plan')
     }
   }
 
@@ -630,11 +608,18 @@ function ActiveChapterWorkspace({
     })
   }
 
-  function handleWorkflowStage(stage: AuthorWorkflowStage) {
-    void navigateAfterSave(() => {
+  function handleWorkflowStage(stage: AuthorWorkflowStage, targetId?: string | null) {
+    void navigateAfterSave(async () => {
+      if (stage === 'review' && targetId && targetId !== chapter.id) {
+        if (await onSelectChapter(targetId)) {
+          onStageChanged(stage)
+          onQueueAuthorOperation('review')
+        }
+        return
+      }
       onStageChanged(stage)
-      if (stage === 'plan' || stage === 'candidate') {
-        openProduction(stage === 'candidate' ? 'candidate' : 'outline')
+      if (stage === 'candidate') {
+        openProduction('candidate')
       } else if (stage === 'book' && workspace.topic_decision?.status !== 'confirmed') {
         onOpenTopicDecision()
       } else {
@@ -646,7 +631,10 @@ function ActiveChapterWorkspace({
   useEffect(() => {
     if (!queuedAuthorOperation) return
     const timer = window.setTimeout(() => {
-      if (queuedAuthorOperation === 'production') {
+      if (queuedAuthorOperation === 'review') {
+        setDirectorStageTarget('review')
+        setIsDirectorOpen(true)
+      } else if (queuedAuthorOperation === 'production') {
         const stage = workspace.author_next_action?.target_stage ?? activeStage
         openProduction(stage === 'candidate' ? 'candidate' : 'outline')
       } else if (queuedAuthorOperation === 'manuscript') {
@@ -677,7 +665,6 @@ function ActiveChapterWorkspace({
           <span><small>本章</small>{wordCount.toLocaleString()} / {workspace.project.chapter_target_words.toLocaleString()}</span>
           <span><small>当前状态</small>{chapterStatusLabels[chapter.status]}</span>
           <button
-            ref={utilityTriggerRef}
             className="library-action utility-action"
             type="button"
             aria-label="打开辅助工具"
@@ -695,8 +682,8 @@ function ActiveChapterWorkspace({
       </header>
 
       <aside className="story-tree" aria-label="作品目录">
-        <section className="project-card">
-          <p className="section-kicker">{anchorLabels.anchor}</p>
+        <details className="project-card" open={showTreeDetails}>
+          <summary className="section-kicker">{anchorLabels.anchor}</summary>
           <strong>{workspace.project.rebirth_year} · {workspace.project.rebirth_location}</strong>
           <span>
             {workspace.timeline_events.filter((event) => event.layer === 'original').length > 0
@@ -716,12 +703,10 @@ function ActiveChapterWorkspace({
           ) : null}
           {workspace.next_action === 'review_downstream_plans' ? (
             <button
-              ref={planReviewTriggerRef}
               className="plan-rebase-entry"
               type="button"
               disabled={isNavigating}
               onClick={() => { void navigateAfterSave(() => {
-                directorReturnFocusRef.current = planReviewTriggerRef.current
                 setDirectorStageTarget('book')
                 setIsDirectorOpen(true)
               }) }}
@@ -730,7 +715,7 @@ function ActiveChapterWorkspace({
               <small>选题或写作模式已更新；已定稿正文不会被改动</small>
             </button>
           ) : null}
-        </section>
+        </details>
         <nav aria-label="章节目录">
           <div className="tree-section-title">
             <span>作品目录</span>
@@ -752,6 +737,7 @@ function ActiveChapterWorkspace({
                 : item.volume_number === volume.volumeNumber).map((item) => (
                 <button
                   className="chapter-item"
+                  ref={item.id === chapter.id ? currentChapterButton : undefined}
                   data-active={item.id === chapter.id}
                   type="button"
                   key={item.id}
@@ -767,11 +753,11 @@ function ActiveChapterWorkspace({
             </section>
           ))}
         </nav>
-        <section className="rolling-plan" aria-labelledby="rolling-plan-title">
-          <div>
+        <details className="rolling-plan" open={showTreeDetails} aria-labelledby="rolling-plan-title">
+          <summary>
             <span id="rolling-plan-title">未来三章</span>
             <strong>{futureChapters.length} / 3</strong>
-          </div>
+          </summary>
           {futureChapters.length > 0 ? (
             <ol>
               {futureChapters.map((item) => (
@@ -781,8 +767,8 @@ function ActiveChapterWorkspace({
                     disabled={isNavigating}
                     onClick={() => { void navigateAfterSave(() => onSelectChapter(item.id)) }}
                   >
-                    <span>第 {item.chapter_number} 章</span>
-                    <strong>{item.state_change || '等待设置状态变化'}</strong>
+                    <strong>第 {item.chapter_number} 章 · {item.title.replace(CHAPTER_PREFIX, '')}</strong>
+                    {item.state_change ? <span>{item.state_change}</span> : null}
                   </button>
                 </li>
               ))}
@@ -796,14 +782,20 @@ function ActiveChapterWorkspace({
                 : futureChapters.length >= 3 ? '继续添加远期章' : '添加下一章'}
           </button>
           {createChapterError && !nextActionRefreshRequired ? <p className="tree-error" role="alert">{createChapterError}</p> : null}
-        </section>
+        </details>
       </aside>
 
       <section className="editor-panel" aria-labelledby="chapter-title">
         <header className="editor-heading">
           <div>
             <p>{(workspace.manuscript_volumes ?? []).find((volume) => volume.id === chapter.volume_id)?.title ?? `第 ${chapter.volume_number} 卷`} · 第 {chapter.chapter_number} 章</p>
-            <h2 id="chapter-title">{chapter.title}</h2>
+            <div className="chapter-title-line">
+              <h2 id="chapter-title">{chapter.title}</h2>
+              <button type="button" aria-haspopup="dialog" disabled={isNavigating}
+                onClick={() => { void navigateAfterSave(() => { onStageChanged('plan'); openDirector('plan') }) }}>
+                {isApproved ? '查看章纲' : '改标题与章纲'}
+              </button>
+            </div>
           </div>
           <div className="editor-heading-actions">
             <button type="button" className="quiet-action directory-entry" aria-label="打开卷章目录" aria-haspopup="dialog" disabled={isNavigating} onClick={() => { void navigateAfterSave(() => setIsDirectoryOpen(true)) }}>卷章目录</button>
@@ -844,10 +836,15 @@ function ActiveChapterWorkspace({
 
       <div id="author-workflow" ref={authorWorkflowRef} className="author-workflow-surface" tabIndex={-1}>
         <AuthorWorkflowRail
-          action={workspace.author_next_action}
+          action={action && task === 'pending' ? { ...action, blocked: true } : action}
           activeStage={activeStage}
           busy={isNavigating || isCreatingChapter}
           nextActionRecovery={nextActionRefreshRequired ? createChapterError : null}
+          taskFailure={taskFailure ?? (blocked && pollError ? {
+            reason: pollError,
+            retrying: false,
+            retry: () => { setPollError(null); setRestart((value) => value + 1) },
+          } : null)}
           onSelectStage={handleWorkflowStage}
           onPrimaryAction={() => { void handlePrimaryAuthorAction() }}
           onRefreshNextAction={onRefreshNextAction}
@@ -858,14 +855,12 @@ function ActiveChapterWorkspace({
       </div>
 
       <button
-        ref={directorTriggerRef}
         className="director-drawer-trigger"
         type="button"
         aria-label="打开 AI 导演"
         aria-controls="ai-director-surface"
         aria-expanded={isDirectorOpen}
         onClick={() => {
-          directorReturnFocusRef.current = directorTriggerRef.current
           setDirectorStageTarget(null)
           setIsDirectorOpen(true)
         }}
@@ -876,6 +871,7 @@ function ActiveChapterWorkspace({
       {isUtilityOpen ? (
         <AuthorUtilityDrawer
           onClose={closeUtility}
+          onOpenSandbox={() => setIsSandboxOpen(true)}
           onOpenSerial={() => { setIsUtilityOpen(false); setSerialDialogMode('dashboard') }}
           onOpenAuthorTools={() => { setIsUtilityOpen(false); setAuthorTools({ tab: 'calendar', selection: null }) }}
           onOpenWritingPatterns={() => { setIsUtilityOpen(false); onOpenWritingPatterns() }}
@@ -885,6 +881,8 @@ function ActiveChapterWorkspace({
           onOpenReferences={() => { setIsUtilityOpen(false); onOpenReferenceLibrary() }}
         />
       ) : null}
+      {isSandboxOpen ? <NarrativeSandboxDialog project={workspace.project} returnLabel="返回辅助工具"
+        onClose={() => setIsSandboxOpen(false)} /> : null}
       {isDirectoryOpen ? (
         <Suspense fallback={null}>
           <ManuscriptDirectoryDialog
@@ -901,12 +899,7 @@ function ActiveChapterWorkspace({
           <SerialWorkspaceDialog
             projectId={workspace.project.id}
             initialMode={serialDialogMode}
-            onClose={() => {
-              setSerialDialogMode(null)
-              window.requestAnimationFrame(() => {
-                if (document.activeElement === document.body) utilityTriggerRef.current?.focus()
-              })
-            }}
+            onClose={() => setSerialDialogMode(null)}
             onOpenChapter={openSerialChapter}
           />
         </Suspense>
@@ -923,6 +916,15 @@ function ActiveChapterWorkspace({
             chapter={chapter}
             initialFocus={productionFocusTarget}
             onClose={closeProduction}
+            onReturnToEditor={() => {
+              returnToEditor.current = true
+              closeProduction()
+            }}
+            onOpenReview={() => {
+              closeProduction()
+              onStageChanged('review')
+              openDirector('review')
+            }}
             onChapterChanged={handleChapterUpdated}
             onNavigationGuardChanged={handleProductionGuardChanged}
             onOpenTaskCenter={() => {
@@ -933,6 +935,7 @@ function ActiveChapterWorkspace({
         </Suspense>
       ) : null}
       <button
+        data-dialog-backdrop=""
         className="director-drawer-backdrop"
         type="button"
         tabIndex={-1}
@@ -941,6 +944,7 @@ function ActiveChapterWorkspace({
         onClick={closeDirector}
       />
       <section
+        ref={directorRef}
         id="ai-director-surface"
         className="director-surface"
         role={isDirectorOpen ? 'dialog' : 'region'}
@@ -951,7 +955,8 @@ function ActiveChapterWorkspace({
         <div className="director-drawer-bar">
           <div>
             <span>AI 共创</span>
-            <strong>本章导演</strong>
+            <strong>{AUTHOR_WORKFLOW_STEPS.find((step) =>
+              step.id === workflowStepForStage(directorStageTarget ?? activeStage))?.label}</strong>
           </div>
           <button
             ref={directorCloseRef}
@@ -960,21 +965,30 @@ function ActiveChapterWorkspace({
             onClick={closeDirector}
           >×</button>
         </div>
-        <DirectorPanel
-          key={`${chapter.id}:${chapter.title}:${chapter.reader_promise ?? ''}:${chapter.opening_hook ?? ''}:${chapter.state_change ?? ''}:${chapter.emotional_payoff ?? ''}:${chapter.ending_cliffhanger ?? ''}`}
-          project={workspace.project}
-          workspace={workspace}
-          chapter={chapter}
-          wordCount={wordCount}
-          canUpdateChapter={saveStatus === 'saved'}
-          activeStage={directorStageTarget ?? activeStage}
-          onChapterUpdated={handleChapterUpdated}
-          onWorkspaceChanged={onWorkspaceChanged}
-          onOpenChapterProduction={() => {
-            closeDirector()
-            void navigateAfterSave(() => openProduction('outline'))
-          }}
-        />
+        <ChapterFeedbackNavigation.Provider value={action && (
+          action.kind === 'create_next_chapter'
+          || (action.chapter_id && action.chapter_id !== chapter.id
+            && ['plan_chapter', 'generate_chapter_candidate', 'continue_chapter_draft', 'review_chapter'].includes(action.kind))
+        ) ? {
+          disabled: action.blocked || isNavigating || isCreatingChapter || nextActionRefreshRequired,
+          enter: () => { void handlePrimaryAuthorAction() },
+        } : null}>
+          <DirectorPanel
+            onReconciliationChanged={setReconciliation}
+            onBriefGuardChanged={handleBriefGuardChanged}
+            project={workspace.project}
+            workspace={workspace}
+            chapter={chapter}
+            wordCount={wordCount}
+            canUpdateChapter={saveStatus === 'saved'}
+            activeStage={directorStageTarget ?? activeStage}
+            onChapterUpdated={handleChapterUpdated}
+            onWorkspaceChanged={onWorkspaceChanged}
+            onOpenChapterProduction={() => {
+              void navigateAfterSave(() => openProduction('outline'))
+            }}
+          />
+        </ChapterFeedbackNavigation.Provider>
       </section>
     </main>
   )

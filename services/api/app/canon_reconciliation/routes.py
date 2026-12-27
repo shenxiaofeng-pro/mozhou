@@ -6,6 +6,10 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
+from app.ai import AiNotConfiguredError
+from app.jobs import Job, JobIdempotencyConflictError
+from app.repository import NotFoundError
+
 from .models import (
     AdoptRollingPlanReplenishmentRequest,
     AuthorPreference,
@@ -16,6 +20,7 @@ from .models import (
     RejectRollingPlanReplenishmentRequest,
     RollingPlanReplenishment,
 )
+from .reading import CanonReadingService, PreviewRequest, ReadingPreview, ReadingRequest
 from .repository import (
     CanonDecisionIdempotencyError,
     CanonReconciliationConflictError,
@@ -40,10 +45,19 @@ def _service(request: Request) -> CanonReconciliationService:
     return service
 
 
+def _reading(request: Request) -> CanonReadingService:
+    service: CanonReadingService = request.app.state.canon_reading_service
+    return service
+
+
 def _run[T](call: Callable[[], T]) -> T:
     try:
         return call()
-    except CanonReconciliationNotFoundError as error:
+    except AiNotConfiguredError as error:
+        raise HTTPException(status_code=409, detail="请先连接 AI 模型") from error
+    except JobIdempotencyConflictError as error:
+        raise HTTPException(status_code=409, detail="通读任务已提交，请刷新查看进度") from error
+    except (CanonReconciliationNotFoundError, NotFoundError) as error:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "not_found", "message": "定稿回流记录不存在"},
@@ -72,15 +86,35 @@ def _run[T](call: Callable[[], T]) -> T:
 def get_latest_reconciliation(
     project_id: UUID,
     chapter_id: UUID,
-    repository: Annotated[CanonReconciliationRepository, Depends(_repository)],
+    service: Annotated[CanonReconciliationService, Depends(_service)],
+    has_drafts: bool = False,
 ) -> CanonReconciliationSnapshot | None:
     try:
-        return repository.get_latest_snapshot(
-            project_id=str(project_id),
-            chapter_id=str(chapter_id),
-        )
+        return service.open_snapshot(str(project_id), str(chapter_id), has_drafts=has_drafts)
     except CanonReconciliationNotFoundError:
         return None
+
+
+@canon_reconciliation_router.post(
+    "/api/projects/{project_id}/canon-reconciliations/{reconciliation_id}/reading/preview",
+)
+def preview_reading(
+    project_id: UUID, reconciliation_id: UUID, body: PreviewRequest,
+    service: Annotated[CanonReadingService, Depends(_reading)],
+) -> ReadingPreview:
+    return _run(lambda: service.preview(str(project_id), str(reconciliation_id), body))
+
+
+@canon_reconciliation_router.post(
+    "/api/projects/{project_id}/canon-reconciliations/{reconciliation_id}/reading",
+)
+def submit_reading(
+    project_id: UUID, reconciliation_id: UUID, body: ReadingRequest, request: Request,
+    service: Annotated[CanonReadingService, Depends(_reading)],
+) -> Job:
+    job = _run(lambda: service.submit(str(project_id), str(reconciliation_id), body))
+    request.app.state.job_runtime.wake()
+    return job
 
 
 @canon_reconciliation_router.post(

@@ -164,8 +164,13 @@ describe('TaskCenter craft pattern jobs', () => {
     expect(refreshWorkspace).not.toHaveBeenCalled()
   })
 
-  it('sends a restored craft job to a fresh preflight instead of retrying it', async () => {
-    const job = failedCraftJob('restored_requires_resubmission')
+  it.each([
+    'restored_requires_resubmission',
+    'profile_changed',
+    'craft_source_changed',
+    'preflight_cache_changed',
+  ])('sends a craft job with %s to a fresh preflight instead of retrying it', async (errorCode) => {
+    const job = failedCraftJob(errorCode)
     vi.spyOn(api, 'listJobs').mockResolvedValue([job])
     const retry = vi.spyOn(api, 'retryJob')
     const onClose = vi.fn()
@@ -211,9 +216,60 @@ describe('TaskCenter craft pattern jobs', () => {
       />,
     )
 
-    await user.click(await screen.findByRole('button', { name: '从断点继续' }))
+    await user.click(await screen.findByRole('button', { name: '重试当前阶段' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('原预检依据已过期')
     expect(screen.getByRole('button', { name: '重新预检' })).toBeVisible()
+  })
+
+  it('routes an inactive craft model to the workbench instead of calling retry', async () => {
+    const job = failedCraftJob('profile_not_active')
+    vi.spyOn(api, 'listJobs').mockResolvedValue([job])
+    const retry = vi.spyOn(api, 'retryJob')
+    const onClose = vi.fn()
+    const onOpenReferenceLibrary = vi.fn()
+    const user = userEvent.setup()
+
+    render(
+      <TaskCenter
+        projectId="project-1"
+        chapters={[]}
+        open
+        onClose={onClose}
+        onChapterChanged={vi.fn()}
+        onWorkspaceChanged={vi.fn()}
+        onOpenReferenceLibrary={onOpenReferenceLibrary}
+      />,
+    )
+
+    expect(await screen.findByText(/等待模型连接/)).toBeVisible()
+    await user.click(await screen.findByRole('button', { name: '前往重新连接模型' }))
+    expect(retry).not.toHaveBeenCalled()
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(onOpenReferenceLibrary).toHaveBeenCalledWith(job.id)
+  })
+
+  it('does not offer a dead recovery action for a cancelled craft job', async () => {
+    const job: Job = {
+      ...failedCraftJob('profile_not_active'),
+      state: 'cancelled',
+    }
+    vi.spyOn(api, 'listJobs').mockResolvedValue([job])
+
+    render(
+      <TaskCenter
+        projectId="project-1"
+        chapters={[]}
+        open
+        onClose={vi.fn()}
+        onChapterChanged={vi.fn()}
+        onWorkspaceChanged={vi.fn()}
+        onOpenReferenceLibrary={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByText('单书写作模式拆解')).toBeVisible()
+    expect(screen.queryByRole('button', { name: '前往重新连接模型' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '重试当前阶段' })).not.toBeInTheDocument()
   })
 
   it('returns a completed writing-pattern migration job to its three isolated candidates', async () => {

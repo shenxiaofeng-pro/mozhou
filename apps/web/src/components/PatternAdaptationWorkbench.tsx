@@ -1,6 +1,6 @@
+import { formatCost, jobLabel } from './authorLabels'
 import type {
   AdoptPatternAdaptationResult,
-  PatternAdaptationAdoption,
   BookBlueprintContent,
   BookBlueprintField,
   Genre,
@@ -17,6 +17,7 @@ import type {
 } from '@mozhou/contracts'
 import { useEffect, useState } from 'react'
 
+import { ModelAction } from './ModelAction'
 import { ApiError, api } from '../api'
 import { genreOptions, getStoryAnchorLabels } from '../genre'
 
@@ -52,29 +53,12 @@ const axisLabels: Record<PatternDistinctAxis, string> = {
 
 const riskLabels = { low: '低风险', medium: '中风险', high: '高风险' } as const
 
-function shortHash(value: string): string {
-  return value.slice(0, 10)
-}
-
-function formatCost(value: number | null): string {
-  return value === null ? '费用未知' : `US$ ${(value / 1_000_000).toFixed(4)}`
-}
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-  if (value && typeof value === 'object') {
-    return `{${Object.entries(value)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
-      .join(',')}}`
-  }
-  return JSON.stringify(value)
-}
-
-async function blueprintContentSha256(content: BookBlueprintContent): Promise<string> {
-  const bytes = new TextEncoder().encode(canonicalJson(content))
-  const digest = await crypto.subtle.digest('SHA-256', bytes)
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+const signalLabels: Record<string, string> = {
+  proper_noun_like: '专名相似',
+  relationship_function: '人物关系与作用',
+  ordered_scene: '关键场景顺序',
+  causal_resource_combination: '因果关系与资源变化',
+  multi_source_aggregation: '多处来源的相似点',
 }
 
 function adaptationErrorMessage(error: ApiError): string {
@@ -86,7 +70,7 @@ function adaptationErrorMessage(error: ApiError): string {
     recipe_changed: '写作配方已经变化，请重新预检。',
     base_blueprint_changed: '整书蓝图已经变化，请重新预检。',
     preview_changed: '预检依据已经变化，请重新预检后提交。',
-    cost_unavailable: '当前远程模型没有费用配置，系统不会启动任务。',
+    cost_unavailable: '当前模型未配置价格，请确认费用未知后再提交。',
     cost_limit_required: '请填写允许启动的预估费用上限。',
     estimated_cost_exceeds_limit: '最新预估费用超过允许启动的上限，请重新确认。',
     external_processing_not_confirmed: '请先确认把已净化的抽象创作资料发送给当前模型线路。',
@@ -190,7 +174,7 @@ function CandidateEditor({
       <label>转化说明（每行一个，1–8 条）<textarea rows={4} disabled={busy} value={notes} onChange={(event) => setNotes(event.target.value)} /></label>
       {!valid ? <p className="recipe-field-error" role="alert">请填写 3–8 个关键场景和 1–8 条转化说明。</p> : null}
       <div className="adaptation-editor-actions">
-        <button type="button" disabled={busy} onClick={onCancel}>取消调整</button>
+        <button className="secondary-control" type="button" disabled={busy} onClick={onCancel}>取消调整</button>
         <button type="button" disabled={busy || !valid || !hasChanges} onClick={() => onSave(blueprint, sceneItems, noteItems)}>保存候选调整</button>
       </div>
     </div>
@@ -206,38 +190,48 @@ export function PatternAdaptationWorkbench({
   const [authorIntent, setAuthorIntent] = useState('')
   const [preflightInput, setPreflightInput] = useState<PatternAdaptationPreflightInput | null>(null)
   const [preflight, setPreflight] = useState<PatternAdaptationPreflight | null>(null)
+  const [confirmedUnknownCost, setConfirmedUnknownCost] = useState(false)
+  const [titleChoices, setTitleChoices] = useState<Record<string, boolean>>({})
   const [confirmedExternal, setConfirmedExternal] = useState(false)
   const [costLimit, setCostLimit] = useState('')
   const [job, setJob] = useState<Job | null>(null)
   const [proposal, setProposal] = useState<PatternAdaptationProposal | null>(null)
   const [editingCandidateId, setEditingCandidateId] = useState<string | null>(null)
-  const [adoption, setAdoption] = useState<PatternAdaptationAdoption | null>(null)
   const gateKey = `${workspace.project.id}:${workspace.book_blueprint?.revision ?? 'none'}`
   const [gateResult, setGateResult] = useState<{
     key: string
     state: PatternOriginalityGateState | null
+    adoptedTitle?: string
   } | null>(null)
-  const [gateReload, setGateReload] = useState(0)
-  const [report, setReport] = useState<PatternOriginalityReport | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const gateResolved = gateResult?.key === gateKey
-  const gate = gateResolved ? gateResult.state : null
+  // The workspace refresh can arrive before or after the new report.
+  const gateResolved = gateResult?.key === gateKey || (
+    gateResult?.state?.project_id === workspace.project.id
+    && gateResult.state.blueprint_revision === workspace.book_blueprint?.revision
+  )
+  const gate = gateResolved ? gateResult?.state ?? null : null
   const gateLoading = !gateResolved
+  const currentTitle = gate?.blueprint_revision === workspace.book_blueprint?.revision
+    ? workspace.project.title
+    : gateResult?.adoptedTitle ?? workspace.project.title
+  const adoption = gate?.adoption ?? null
+  const report = gate?.report_is_current ? gate.latest_report : null
+  const proposalAdoption = adoption?.proposal_id === proposal?.id ? adoption : null
+  const candidateActionsDisabled = busy !== null || !gate || proposalAdoption !== null
   const candidateLockedFields = new Set<BookBlueprintField>(
     preflight?.locked_fields ?? blueprintFields.filter(({ field }) => workspace.book_blueprint?.locks[field]).map(({ field }) => field),
   )
 
   useEffect(() => {
+    if (gateResolved) return
     let active = true
     api.getPatternOriginalityGate(workspace.project.id)
       .then((state) => {
         if (!active) return
         setGateResult({ key: gateKey, state })
-        setAdoption(state.adoption)
-        setReport(state.report_is_current ? state.latest_report : null)
       })
       .catch((caught: unknown) => {
         if (!active) return
@@ -245,41 +239,56 @@ export function PatternAdaptationWorkbench({
         setError(caught instanceof Error ? caught.message : '无法恢复当前原创性门禁')
       })
     return () => { active = false }
-  }, [gateKey, gateReload, workspace.project.id])
+  }, [gateKey, gateResolved, workspace.project.id])
+
+  const stoppedJob = job && ['failed', 'interrupted', 'cancelled'].includes(job.state) ? job : null
+  const runningJobId = job && !stoppedJob && job.state !== 'succeeded' ? job.id : null
 
   useEffect(() => {
-    if (!job || ['succeeded', 'failed', 'interrupted', 'cancelled'].includes(job.state)) return undefined
+    if (!runningJobId) return
     let stopped = false
-    let timer: number | undefined
+    let timer: number
     const poll = async () => {
       try {
-        const current = await api.getJob(job.id)
+        const current = await api.getJob(runningJobId)
         if (stopped) return
+        setError(null)
         setJob(current)
-        if (current.state === 'succeeded') {
-          setProposal(await api.getPatternAdaptationResult(workspace.project.id, current.id))
-          return
+        if (!['succeeded', 'failed', 'interrupted', 'cancelled'].includes(current.state)) {
+          timer = window.setTimeout(poll, 700)
         }
-        if (['failed', 'interrupted', 'cancelled'].includes(current.state)) {
-          setError(current.error_message ?? '候选任务未完成，请重新预检后再试。')
-          return
+      } catch {
+        if (!stopped) {
+          setError('暂时无法读取候选进度，正在重新连接。')
+          timer = window.setTimeout(poll, 2000)
         }
-        timer = window.setTimeout(poll, 700)
-      } catch (caught) {
-        if (!stopped) setError(caught instanceof Error ? caught.message : '无法读取候选任务')
       }
     }
     timer = window.setTimeout(poll, 400)
     return () => {
       stopped = true
-      if (timer !== undefined) window.clearTimeout(timer)
+      window.clearTimeout(timer)
     }
+  }, [runningJobId])
+
+  useEffect(() => {
+    if (job?.state !== 'succeeded') return
+    let active = true
+    api.getPatternAdaptationResult(workspace.project.id, job.id)
+      .then((result) => {
+        if (active) setProposal(result)
+      })
+      .catch(() => {
+        if (active) setError('暂时无法读取候选方案，请重新预览。')
+      })
+    return () => { active = false }
   }, [job, workspace.project.id])
 
   function invalidatePreflight() {
     setPreflight(null)
     setPreflightInput(null)
     setConfirmedExternal(false)
+    setConfirmedUnknownCost(false)
     setCostLimit('')
   }
 
@@ -289,29 +298,30 @@ export function PatternAdaptationWorkbench({
   }
 
   async function previewAdaptation() {
-    if (!profileReady || !profile) return
+    if (!profileReady || !profile || !gate) return
+    invalidatePreflight()
+    setJob(null)
+    setProposal(null)
+    setEditingCandidateId(null)
+    setTitleChoices({})
     setBusy('preflight')
     setError(null)
     setNotice(null)
     try {
-      const currentBlueprint = workspace.book_blueprint
       const input: PatternAdaptationPreflightInput = {
         profile_version_id: profile.id,
         expected_profile_fingerprint_sha256: profile.profile_fingerprint_sha256,
         expected_topic_revision: profile.topic_revision,
         expected_topic_content_sha256: profile.topic_content_sha256,
-        expected_base_blueprint_revision: currentBlueprint?.revision ?? null,
-        expected_base_blueprint_content_sha256: currentBlueprint
-          ? await blueprintContentSha256(currentBlueprint.content)
-          : null,
+        expected_base_blueprint_revision: gate.blueprint_revision,
+        expected_base_blueprint_content_sha256: gate.blueprint_content_sha256,
         author_intent: authorIntent.trim(),
         provider_profile_id: null,
       }
       const result = await api.previewPatternAdaptation(workspace.project.id, input)
       setPreflightInput(input)
       setPreflight(result)
-      setConfirmedExternal(false)
-      setCostLimit(result.estimated_cost_microusd === null ? '' : (result.estimated_cost_microusd / 1_000_000).toFixed(4))
+      setCostLimit(result.estimated_cost_microusd === null ? '' : (result.estimated_cost_microusd / 1_000_000).toFixed(6))
     } catch (caught) {
       reportError(caught, '无法预检原创迁移任务', true)
     } finally {
@@ -319,16 +329,8 @@ export function PatternAdaptationWorkbench({
     }
   }
 
-  async function loadResult(jobId: string) {
-    const result = await api.getPatternAdaptationResult(workspace.project.id, jobId)
-    setProposal(result)
-    if (result.result_state !== 'available') {
-      setError('这组候选依赖已经变化，请保留作者意图并重新预检。')
-    }
-  }
-
   async function submitAdaptation() {
-    if (!preflight || !preflightInput || !confirmedExternal || preflight.cost_status === 'unavailable') return
+    if (!preflight || !preflightInput || !canSubmit) return
     setBusy('submit')
     setError(null)
     setNotice(null)
@@ -338,11 +340,10 @@ export function PatternAdaptationWorkbench({
         ...preflightInput,
         expected_preview_sha256: preflight.preview_sha256,
         confirm_external_processing: true,
+        confirm_unknown_cost: confirmedUnknownCost,
         max_estimated_cost_microusd: maxCost,
       })
       setJob(created)
-      if (created.state === 'succeeded') await loadResult(created.id)
-      else setNotice('候选任务已创建；完成后会在这里展开三套方案。')
     } catch (caught) {
       reportError(caught, '无法创建原创迁移任务', caught instanceof ApiError && caught.status === 409)
     } finally {
@@ -382,14 +383,14 @@ export function PatternAdaptationWorkbench({
   }
 
   async function adoptAndCheck(candidate: PatternAdaptationCandidate) {
-    if (!proposal) return
+    if (!proposal || candidateActionsDisabled) return
     setBusy(`adopt:${candidate.id}`)
     setError(null)
     setNotice(null)
-    setReport(null)
     let completedAdoption: AdoptPatternAdaptationResult | null = null
     try {
       const result = await api.adoptPatternAdaptationCandidate(workspace.project.id, candidate.id, {
+        adopt_title: titleChoices[candidate.current_version.id] ?? false,
         expected_candidate_revision: candidate.current_version.revision,
         expected_candidate_content_sha256: candidate.current_version.content_sha256,
         expected_profile_fingerprint_sha256: proposal.profile_fingerprint_sha256,
@@ -401,26 +402,29 @@ export function PatternAdaptationWorkbench({
         idempotency_key: `pattern-adopt:${candidate.id}:${candidate.current_version.id}`,
       })
       completedAdoption = result
-      setAdoption(result.adoption)
-      if (gateKey) {
-        setGateResult({
-          key: gateKey,
-          state: {
-            project_id: workspace.project.id,
-            state: 'needs_check',
-            reason: 'originality_check_required',
-            requires_check: true,
-            adoption: result.adoption,
-            blueprint_id: result.blueprint.id,
-            blueprint_revision: result.adoption.blueprint_revision,
-            blueprint_content_sha256: result.adoption.blueprint_content_sha256,
-            latest_report: null,
-            report_is_current: false,
-          },
-        })
-      }
+      setEditingCandidateId(null)
+      setGateResult({
+        key: gateKey,
+        adoptedTitle: result.blueprint.content.title,
+        state: {
+          project_id: workspace.project.id,
+          state: 'needs_check',
+          reason: 'originality_check_required',
+          requires_check: true,
+          adoption: result.adoption,
+          blueprint_id: result.blueprint.id,
+          blueprint_revision: result.adoption.blueprint_revision,
+          blueprint_content_sha256: result.adoption.blueprint_content_sha256,
+          latest_report: null,
+          report_is_current: false,
+        },
+      })
       if (onWorkspaceChanged) {
-        onWorkspaceChanged(await api.getProjectSummary(workspace.project.id))
+        try {
+          onWorkspaceChanged(await api.getProjectSummary(workspace.project.id))
+        } catch {
+          setNotice('候选已采用，作品信息暂未刷新，请稍后刷新作品。')
+        }
       }
       const checked = await api.runPatternOriginalityCheck(workspace.project.id, {
         expected_blueprint_revision: result.adoption.blueprint_revision,
@@ -428,8 +432,7 @@ export function PatternAdaptationWorkbench({
         expected_profile_fingerprint_sha256: result.adoption.profile_fingerprint_sha256,
         expected_recipe_content_sha256: result.adoption.recipe_content_sha256,
       })
-      setReport(checked)
-      syncGateWithReport(checked, result.adoption)
+      syncGateWithReport(checked)
     } catch (caught) {
       reportError(caught, completedAdoption ? '候选已采用，但原创性检查尚未完成，请重试检查。' : '无法采用候选')
     } finally {
@@ -437,28 +440,24 @@ export function PatternAdaptationWorkbench({
     }
   }
 
-  function syncGateWithReport(
-    nextReport: PatternOriginalityReport,
-    nextAdoption: PatternAdaptationAdoption | null = adoption,
-  ) {
-    if (!gateKey) return
-    setGateResult((current) => ({
-      key: gateKey,
-      state: {
-        project_id: workspace.project.id,
-        state: nextReport.status === 'blocked'
-          ? 'blocked'
-          : nextReport.status === 'review_required' ? 'review_required' : nextReport.status === 'passed' ? 'passed' : 'needs_check',
-        reason: nextReport.status,
-        requires_check: nextReport.status !== 'passed',
-        adoption: nextAdoption ?? current?.state?.adoption ?? null,
-        blueprint_id: nextReport.blueprint_id,
-        blueprint_revision: nextReport.blueprint_revision,
-        blueprint_content_sha256: nextReport.blueprint_content_sha256,
-        latest_report: nextReport,
-        report_is_current: true,
-      },
-    }))
+  function syncGateWithReport(nextReport: PatternOriginalityReport) {
+    setGateResult((current) => {
+      const state = current?.state
+      if (!state || state.adoption?.id !== nextReport.adoption_id
+        || state.blueprint_revision !== nextReport.blueprint_revision
+        || state.blueprint_content_sha256 !== nextReport.blueprint_content_sha256) return current
+      return {
+        ...current,
+        state: {
+          ...state,
+          state: nextReport.status,
+          reason: nextReport.status,
+          requires_check: nextReport.status !== 'passed',
+          latest_report: nextReport,
+          report_is_current: true,
+        },
+      }
+    })
   }
 
   async function runCurrentOriginalityCheck() {
@@ -478,7 +477,6 @@ export function PatternAdaptationWorkbench({
         expected_profile_fingerprint_sha256: adoption.profile_fingerprint_sha256,
         expected_recipe_content_sha256: adoption.recipe_content_sha256,
       })
-      setReport(checked)
       syncGateWithReport(checked)
     } catch (caught) {
       reportError(caught, '无法重新运行原创性检查')
@@ -493,7 +491,6 @@ export function PatternAdaptationWorkbench({
     setError(null)
     try {
       const viewed = await api.viewPatternOriginalityReport(report.id)
-      setReport(viewed)
       syncGateWithReport(viewed)
     } catch (caught) {
       reportError(caught, '无法打开完整原创性报告')
@@ -508,7 +505,6 @@ export function PatternAdaptationWorkbench({
     setError(null)
     try {
       const acknowledged = await api.acknowledgePatternOriginalityReport(report.id)
-      setReport(acknowledged)
       syncGateWithReport(acknowledged)
       setNotice('中风险项已由作者查看并确认。后续规划可以使用这版蓝图。')
     } catch (caught) {
@@ -518,16 +514,21 @@ export function PatternAdaptationWorkbench({
     }
   }
 
+  const budgetCoversEstimate = preflight?.cost_status !== 'known' || (
+    costLimit.trim() !== '' && Number.isFinite(Number(costLimit))
+    && Number(costLimit) >= (preflight.estimated_cost_microusd ?? 0) / 1_000_000
+  )
   const canSubmit = confirmedExternal
     && preflight !== null
-    && preflight.cost_status !== 'unavailable'
-    && (preflight.cost_status !== 'known' || (Number(costLimit) >= (preflight.estimated_cost_microusd ?? 0) / 1_000_000))
+    && !job
+    && (preflight.cost_status !== 'unavailable' || confirmedUnknownCost)
+    && budgetCoversEstimate
 
   return (
     <section className="adaptation-workbench" aria-labelledby="adaptation-heading">
       <header className="adaptation-heading">
-        <div><small>05 / ADAPT</small><h2 id="adaptation-heading">把模式迁移成你的原创蓝图</h2></div>
-        <span>{profileReady && profile ? `当前模式 ${shortHash(profile.profile_fingerprint_sha256)}` : '当前无可用模式'}</span>
+        <div><small>原创迁移</small><h2 id="adaptation-heading">把模式迁移成你的原创蓝图</h2></div>
+        <span>{profileReady ? '当前写作模式已启用' : '当前无可用模式'}</span>
       </header>
       <p className="adaptation-lead">你给方向，AI 主写三套结构明显不同的整书候选；任何候选都不会自动覆盖蓝图。</p>
       {gateLoading ? <p className="recipe-page-notice" role="status">正在恢复实际蓝图的原创性门禁…</p> : null}
@@ -535,7 +536,7 @@ export function PatternAdaptationWorkbench({
         <div className="adaptation-stale" role="alert">
           <strong>暂时无法读取实际蓝图门禁</strong>
           <p>为避免把已采用蓝图误当成未采用，恢复成功前不会启动新的迁移。</p>
-          <button type="button" onClick={() => { setError(null); setGateResult(null); setGateReload((value) => value + 1) }}>重新读取</button>
+          <button type="button" onClick={() => { setError(null); setGateResult(null) }}>重新读取</button>
         </div>
       ) : null}
       {gate && gate.state !== 'needs_adaptation' && gate.state !== 'legacy' ? (
@@ -549,7 +550,7 @@ export function PatternAdaptationWorkbench({
                 : gate.state === 'stale'
                   ? '蓝图已调整，旧检查报告已过期'
                   : '蓝图已采用，等待原创性检查'}</strong>
-          <span>{gate.state === 'stale' ? '请按当前蓝图版本重新运行检查。' : '这里显示的是刷新后恢复的实际状态。'}</span>
+          <span>{gate.state === 'stale' ? '请按当前蓝图版本重新运行检查。' : '检查结果只适用于当前生效的蓝图，采用新候选后会重新检查。'}</span>
         </div>
       ) : null}
       {error ? <p className="agent-error" role="alert">{error}</p> : null}
@@ -571,10 +572,12 @@ export function PatternAdaptationWorkbench({
           onChange={(event) => { setAuthorIntent(event.target.value); invalidatePreflight() }}
         />
         <small>{authorIntent.length}/1000 · 只写你希望新故事如何变化，不要粘贴参考原文或书名。</small>
-        <button type="button" disabled={busy !== null || gateLoading || gate === null || authorIntent.trim().length === 0} onClick={() => { void previewAdaptation() }}>预览范围与费用</button>
+        <ModelAction task="pattern_adaptation" type="button" disabled={busy !== null || runningJobId !== null || gateLoading || gate === null || authorIntent.trim().length === 0} onClick={() => { void previewAdaptation() }}>
+          {stoppedJob ? '重新预览' : '预览范围与费用'}
+        </ModelAction>
       </div>}
 
-      {profileReady && profile && preflight ? (
+      {profileReady && profile && preflight && !job ? (
         <section className="adaptation-preflight" aria-label="候选任务预检">
           <header><div><small>发送前确认</small><h3>{preflight.content_scope}</h3></div><strong>{formatCost(preflight.estimated_cost_microusd)}</strong></header>
           <dl>
@@ -587,41 +590,51 @@ export function PatternAdaptationWorkbench({
             {preflight.data_types.map((item) => <span key={item}>{item}</span>)}
           </div>
           <p className="adaptation-safe-note">不会发送参考书原文、书名、证据句或来源坐标。只发送已确认选题、抽象规则、当前蓝图和你的迁移意图。</p>
-          {preflight.locked_fields.length > 0 ? <p>作者锁定：{preflight.locked_fields.map((field) => blueprintFields.find((item) => item.field === field)?.label ?? field).join('、')}</p> : null}
+          {preflight.locked_fields.length > 0 ? <p>作者锁定：{preflight.locked_fields.map((field) => blueprintFields.find((item) => item.field === field)?.label ?? '未知状态').join('、')}</p> : null}
+          {preflight.cost_status === 'known' ? (
+            <label>允许启动的预估费用上限（US$）
+              <input type="number" min={(preflight.estimated_cost_microusd ?? 0) / 1_000_000} step="0.000001" value={costLimit} onChange={(event) => setCostLimit(event.target.value)} />
+              <small>{budgetCoversEstimate
+                ? '只用于决定是否启动，实际费用按模型服务商用量结算，可能有偏差。'
+                : '请填写不低于预计费用的上限。'}</small>
+            </label>
+          ) : preflight.cost_status === 'free' ? <p>当前线路为本地免费调用，仍需确认抽象资料范围。</p> : null}
+          <label className="adaptation-confirm">
+            <input aria-label="确认发送上述抽象创作资料" type="checkbox" checked={confirmedExternal} onChange={(event) => setConfirmedExternal(event.target.checked)} />
+            <span><strong>确认发送上述抽象创作资料</strong><small>生成结果只进入候选区，不会自动采用。</small></span>
+          </label>
           {preflight.cost_status === 'unavailable' ? (
-            <p className="agent-error" role="alert">费用未知：当前远程模型未配置价格，系统不会启动任务。请先在模型设置中补齐价格。</p>
-          ) : (
-            <>
-              {preflight.cost_status === 'known' ? (
-                <label>允许启动的预估费用上限（US$）
-                  <input type="number" min={(preflight.estimated_cost_microusd ?? 0) / 1_000_000} step="0.0001" value={costLimit} onChange={(event) => setCostLimit(event.target.value)} />
-                  <small>只用于决定是否启动；实际费用按模型服务商 token 用量，可能有偏差。</small>
-                </label>
-              ) : <p>当前线路为本地免费调用，仍需确认抽象资料范围。</p>}
-              <label className="adaptation-confirm">
-                <input aria-label="确认发送上述抽象创作资料" type="checkbox" checked={confirmedExternal} onChange={(event) => setConfirmedExternal(event.target.checked)} />
-                <span><strong>确认发送上述抽象创作资料</strong><small>生成结果只进入候选区，不会自动采用。</small></span>
-              </label>
-            </>
-          )}
-          <button type="button" disabled={busy !== null || !canSubmit} onClick={() => { void submitAdaptation() }}>生成 3 套候选</button>
+            <label className="adaptation-confirm craft-submit-confirm" data-warning="true">
+              <input type="checkbox" checked={confirmedUnknownCost} onChange={(event) => setConfirmedUnknownCost(event.target.checked)} />
+              <span>当前模型未配置价格，我理解费用未知，仍要继续。</span>
+            </label>
+          ) : null}
+          <ModelAction task="pattern_adaptation" type="button" disabled={busy !== null || !canSubmit} onClick={() => { void submitAdaptation() }}>生成 3 套候选</ModelAction>
         </section>
       ) : null}
 
-      {profileReady && profile && job && !proposal ? (
+      {stoppedJob ? (
+        <p className="agent-error" role="alert">
+          {stoppedJob.error_message || (stoppedJob.state === 'cancelled'
+            ? '候选任务已取消，可以重新预览。'
+            : stoppedJob.state === 'interrupted' ? '候选任务已中断，请重新预览。' : '候选生成失败，请重新预览。')}
+        </p>
+      ) : null}
+
+      {profileReady && profile && job && !stoppedJob && !proposal && !error ? (
         <section className="adaptation-job" aria-live="polite">
-          <strong>{job.state === 'succeeded' ? '正在展开候选…' : job.current_step || '正在生成三套候选…'}</strong>
+          <strong>{job.state === 'succeeded' ? '正在展开候选…' : job.current_step ? jobLabel(job) : '正在生成三套候选…'}</strong>
           <span>{job.progress_current}/{job.progress_total}</span>
         </section>
       ) : null}
 
       {profileReady && profile && proposal ? (
         <section className="adaptation-comparison" role="region" aria-label="三套原创迁移候选">
-          <header><div><small>COMPARE 3 WAYS</small><h3>三套结构路线并排比较</h3></div><span>所有方案都只是候选 · 作者确认后才采用</span></header>
+          <header><div><small>比较候选</small><h3>三套结构路线并排比较</h3></div><span>所有方案都只是候选 · 作者确认后才采用</span></header>
           {proposal.result_state !== 'available' || proposal.candidates.length !== 3 ? (
             <div className="adaptation-stale" role="alert">
               <strong>候选基于旧版依赖</strong>
-              <p>{proposal.stale_reason ?? '选题、配方或蓝图已经变化。'}</p>
+              <p>选题、配方或蓝图已经变化，请重新预览。</p>
               <button type="button" onClick={() => { setProposal(null); setJob(null); invalidatePreflight() }}>重新预检</button>
             </div>
           ) : (
@@ -643,18 +656,31 @@ export function PatternAdaptationWorkbench({
                     <ul>{candidate.current_version.transformation_notes.map((note) => <li key={note}>{note}</li>)}</ul>
                   </details>
                   {candidate.risk_hypotheses.length > 0 ? <p className="adaptation-hypothesis">待核对：{candidate.risk_hypotheses.join('；')}</p> : null}
-                  {editingCandidateId === candidate.id ? (
+                  {!proposalAdoption && editingCandidateId !== candidate.id && candidate.current_version.blueprint.title !== currentTitle ? (
+                    <label className="craft-submit-confirm">
+                      <input
+                        type="checkbox"
+                        checked={titleChoices[candidate.current_version.id] ?? false}
+                        disabled={candidateActionsDisabled}
+                        onChange={(event) => setTitleChoices({ ...titleChoices, [candidate.current_version.id]: event.target.checked })}
+                      />
+                      <span>同时把书名改为《{candidate.current_version.blueprint.title}》</span>
+                    </label>
+                  ) : null}
+                  {!proposalAdoption && editingCandidateId === candidate.id ? (
                     <CandidateEditor
                       candidate={candidate}
                       lockedFields={candidateLockedFields}
-                      busy={busy === `edit:${candidate.id}`}
+                      busy={candidateActionsDisabled}
                       onCancel={() => setEditingCandidateId(null)}
                       onSave={(nextBlueprint, scenes, notes) => { void saveCandidate(candidate, nextBlueprint, scenes, notes) }}
                     />
                   ) : (
                     <div className="adaptation-candidate-actions">
-                      <button type="button" disabled={busy !== null || adoption !== null} onClick={() => setEditingCandidateId(candidate.id)}>调整此候选</button>
-                      <button type="button" disabled={busy !== null || adoption !== null} onClick={() => { void adoptAndCheck(candidate) }}>{adoption?.candidate_id === candidate.id ? '已采用，等待门禁' : adoption ? '原候选已过期' : '采用并检查原创性'}</button>
+                      <button type="button" disabled={candidateActionsDisabled} onClick={() => setEditingCandidateId(candidate.id)}>调整此候选</button>
+                      <button type="button" disabled={candidateActionsDisabled} onClick={() => { void adoptAndCheck(candidate) }}>
+                        {proposalAdoption?.candidate_id === candidate.id ? '已采用' : proposalAdoption ? '原候选已过期' : '采用并检查原创性'}
+                      </button>
                     </div>
                   )}
                 </article>
@@ -667,7 +693,7 @@ export function PatternAdaptationWorkbench({
       {adoption && !report ? (
         <section className="adaptation-originality" role="status">
           <h3>{gate?.state === 'stale' ? '蓝图已调整，旧检查报告已过期' : '蓝图已采用，原创性检查尚未完成'}</h3>
-          <p>{gate?.state === 'stale' ? '系统会按当前实际蓝图的最新版本重跑，不会沿用采用时的旧指纹。' : '在检查通过前，请不要让后续规划使用这版蓝图。'}</p>
+          <p>{gate?.state === 'stale' ? '系统会按当前实际蓝图的最新版本重跑，不会沿用采用时的旧结果。' : '在检查通过前，请不要让后续规划使用这版蓝图。'}</p>
           <button type="button" disabled={busy !== null} onClick={() => { void runCurrentOriginalityCheck() }}>{busy === 'check' ? '正在检查…' : '重新运行检查'}</button>
         </section>
       ) : null}
@@ -680,12 +706,12 @@ export function PatternAdaptationWorkbench({
             : report.risk_level === 'medium'
               ? '先阅读完整报告，确认人物关系、因果链和场景顺序已经完成原创重构。'
               : '未发现需要阻断的结构组合风险。'}</p>
-          <dl><div><dt>检查阈值</dt><dd>{report.threshold_version}</dd></div><div><dt>检查依据</dt><dd>{report.source_availability === 'source_verified' ? '来源可核验' : '仅抽象依据，风险下限为中等'}</dd></div></dl>
+          <dl><div><dt>风险项</dt><dd>{report.findings.length} 项</dd></div><div><dt>检查依据</dt><dd>{report.source_availability === 'source_verified' ? '来源可核验' : '仅抽象依据，风险下限为中等'}</dd></div></dl>
           {!report.viewed_at ? <button type="button" disabled={busy !== null} onClick={() => { void viewReport() }}>查看完整风险报告</button> : (
             <div className="adaptation-findings">
               <h4>风险项</h4>
               {report.findings.length === 0 ? <p>没有发现需要单列的风险项。</p> : report.findings.map((finding) => (
-                <article key={finding.id}><strong>{finding.score} 分 · {finding.signal}</strong><p>{finding.summary}</p><small>验证指纹 {shortHash(finding.evidence_sha256)}</small></article>
+                <article key={finding.id}><strong>{finding.score} 分 · {signalLabels[finding.signal] ?? '结构相似'}</strong><p>{finding.summary}</p></article>
               ))}
             </div>
           )}

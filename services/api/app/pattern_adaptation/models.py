@@ -111,6 +111,7 @@ class PatternAdaptationPreflightRequest(BaseModel):
 class SubmitPatternAdaptationRequest(PatternAdaptationPreflightRequest):
     expected_preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     confirm_external_processing: bool = False
+    confirm_unknown_cost: bool = False
     max_estimated_cost_microusd: int | None = Field(default=None, ge=0)
 
 
@@ -214,6 +215,7 @@ class EditPatternAdaptationCandidateRequest(BaseModel):
 
 class AdoptPatternAdaptationCandidateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    adopt_title: bool = False
     expected_candidate_revision: int = Field(ge=0)
     expected_candidate_content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     expected_profile_fingerprint_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")

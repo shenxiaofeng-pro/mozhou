@@ -230,12 +230,19 @@ def _profile(
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: str(case["id"]))
+@pytest.mark.parametrize("explicit", [False, True], ids=["original", "explicit-subjects"])
 def test_four_genre_author_led_ai_writing_golden_journey(
     tmp_path: Path,
     case: dict[str, Any],
+    explicit: bool,
 ) -> None:
     """No-fee golden: topic -> safe pattern -> AI candidate -> author Canon -> next."""
 
+    # Preserve every original sentence. Test the full set of typed facts separately
+    # when the author actually gives each predicate its own named subject.
+    if explicit:
+        case = {**case, "final_body": case["explicit_body"]}
+    expected = case["expected_canon_kinds"] if explicit else case["sentence_kinds"]
     database_path = tmp_path / f"{case['id']}.db"
     database = Database(database_path)
     app = create_app(database_path, defer_job_runtime=True)
@@ -388,6 +395,17 @@ def test_four_genre_author_led_ai_writing_golden_journey(
             f"/api/chapters/{chapter['id']}/transition",
             json={"target_status": "reviewing", "expected_revision": adjusted["revision"]},
         ).json()
+        characters = {
+            "historical-rebirth": ("赵峥",),
+            "urban-rebirth": ("林川",),
+            "eastern-fantasy": ("陆沉", "师姐"),
+            "western-fantasy": ("艾琳", "银盾骑士"),
+        }[case["id"]]
+        for name in characters:
+            entity = client.post(f"/api/projects/{project_id}/story-entities", json={
+                "kind": "character", "name": name,
+            })
+            assert entity.status_code == 201, entity.text
         approved = client.post(
             f"/api/chapters/{chapter['id']}/transition",
             json={
@@ -409,9 +427,11 @@ def test_four_genre_author_led_ai_writing_golden_journey(
         )
         snapshot = client.get(snapshot_url).json()
         assert snapshot["reconciliation"]["state"] == "ready"
-        assert set(case["expected_canon_kinds"]) <= {
-            item["kind"] for item in snapshot["canon_candidates"]
-        }
+        ordered = sorted(snapshot["canon_candidates"], key=lambda c: c["evidence"]["start_char"])
+        assert [c["kind"] for c in ordered] == expected
+        assert [c["summary"] for c in ordered] == [
+            sentence + "。" for sentence in case["final_body"].split("。") if sentence
+        ]
         assert snapshot["preference_candidates"]
         for item in snapshot["canon_candidates"]:
             evidence = item["evidence"]

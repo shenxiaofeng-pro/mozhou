@@ -6,6 +6,7 @@ import pytest
 from app.models import CraftPatternDimension
 from app.writing_patterns.compiler import (
     InvalidConflictDecisionError,
+    canonical_sha256,
     compile_writing_pattern_profile,
     detect_recipe_conflicts,
 )
@@ -103,6 +104,11 @@ def test_compiler_is_order_stable_and_normalizes_each_dimension_to_basis_points(
 
     assert first.profile_fingerprint_sha256 == second.profile_fingerprint_sha256
     assert first.model_safe_profile == second.model_safe_profile
+    legacy = first.model_safe_profile.model_dump(mode="json")
+    for index, rule in enumerate(legacy["rules"], 1):
+        assert rule["name"].endswith(("情绪回报", "场景设计"))
+        rule["name"] = f"写作规则 {index:03d} · {rule['dimension']}"
+    assert canonical_sha256(legacy) == first.profile_fingerprint_sha256
     emotional = [
         rule
         for rule in first.model_safe_profile.rules

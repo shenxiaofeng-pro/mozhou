@@ -65,7 +65,7 @@ export function ProjectTrashDialog({ onClose, onRestored, closeLabel = '返回�
     <section ref={dialog} className="project-trash-dialog" role="dialog" aria-modal="true"
       aria-labelledby="project-trash-title" aria-describedby="project-trash-description" tabIndex={-1}>
       <header>
-        <div><p className="project-trash-kicker">RECYCLE SHELF / 暂时收起</p><h2 id="project-trash-title">作品回收站</h2></div>
+        <div><p className="project-trash-kicker">暂时收起</p><h2 id="project-trash-title">作品回收站</h2></div>
         <button ref={closeButton} type="button" disabled={busyId !== null} onClick={onClose}>{closeLabel}</button>
       </header>
       <div className="project-trash-content">

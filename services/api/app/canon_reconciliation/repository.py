@@ -26,6 +26,7 @@ from app.canon_reconciliation.models import (
     CanonEvidence,
     CanonKind,
     CanonPayload,
+    CanonReadingStatus,
     CanonReconciliation,
     CanonReconciliationSnapshot,
     CanonReconciliationState,
@@ -45,12 +46,17 @@ from app.canon_reconciliation.models import (
     StoryThreadPayload,
     TimelineEventPayload,
 )
+from app.canon_reconciliation.reading_output import READING_WORKFLOW
 from app.database import Database
+from app.jobs.models import Job
+from app.jobs.runtime import JobCancellationRequested
+from app.manuscript.chapters import insert_chapter
 from app.models import ChapterStatus, ChapterVersionSource
 from app.review.repository import ReviewRepository
 
 CANON_RECONCILIATION_WORKFLOW = "canon_reconciliation_v1"
 CANON_RECONCILIATION_MODEL = "typed-reconciliation-v1"
+LOCAL_RULES_VERSION = 4
 
 
 class CanonReconciliationNotFoundError(LookupError):
@@ -401,17 +407,71 @@ class CanonReconciliationRepository:
         chapter_id: str,
     ) -> CanonReconciliationSnapshot:
         with self.database.connect() as connection:
+            connection.execute("BEGIN")
             row = connection.execute(
                 """
-                SELECT * FROM canon_reconciliations
-                WHERE project_id = ? AND chapter_id = ?
-                ORDER BY created_at DESC, id DESC LIMIT 1
+                SELECT r.*, CAST(json_extract(j.input_json, '$.local_rules_version') AS INTEGER)
+                    AS local_rules_version,
+                    json_extract(j.input_json, '$.reorganized') AND NOT EXISTS (
+                        SELECT 1 FROM canon_decision_batches b WHERE b.reconciliation_id = r.id
+                    ) AS reorganized
+                FROM canon_reconciliations r JOIN jobs j ON j.id = r.job_id
+                WHERE r.project_id = ? AND r.chapter_id = ?
+                ORDER BY r.created_at DESC, r.id DESC LIMIT 1
                 """,
                 (project_id, chapter_id),
             ).fetchone()
             if row is None:
                 raise CanonReconciliationNotFoundError(chapter_id)
-            return self._snapshot(connection, row)
+            snapshot = self._snapshot(connection, row)
+            snapshot.local_rules_version = row["local_rules_version"]
+            snapshot.reorganized = bool(row["reorganized"]) and snapshot.untouched
+            # Presentation order must not change the persisted ordinal or analysis digest.
+            snapshot.canon_candidates.sort(
+                key=lambda c: (c.evidence.uncertain, c.evidence.source != "ai"),
+            )
+            self._describe_current_facts(connection, snapshot)
+            reading = connection.execute(
+                """
+                SELECT j.id, j.state, j.current_step, j.error_message,
+                       json_extract(j.input_json, '$.expected_revision') AS base_revision,
+                       coalesce(json_extract(a.metadata_json, '$.missing_evidence'), 0)
+                           AS missing_evidence,
+                       coalesce(json_extract(a.metadata_json, '$.invalid_payloads'), 0)
+                           AS invalid_payloads
+                FROM jobs j LEFT JOIN job_artifacts a
+                    ON a.job_id = j.id AND a.artifact_key = 'verified_reading'
+                WHERE j.parent_job_id = ? AND j.workflow = ? AND j.project_id = ?
+                ORDER BY j.created_at DESC, j.id DESC LIMIT 1
+                """, (row["job_id"], READING_WORKFLOW, project_id),
+            ).fetchone()
+            if reading:
+                snapshot.reading = CanonReadingStatus.model_validate(dict(reading))
+            return snapshot
+
+    @classmethod
+    def _describe_current_facts(
+        cls, connection: Connection, snapshot: CanonReconciliationSnapshot,
+    ) -> None:
+        # Look up the current state on read, including for pre-upgrade conflicts.
+        # Keep the original revision and digest for the optimistic write check.
+        conflicts = [
+            conflict for candidate in snapshot.canon_candidates
+            if candidate.state in {"candidate", "skipped"}
+            for conflict in candidate.conflicts if conflict.existing_record_id
+        ]
+        if not conflicts:
+            return
+        rows = connection.execute(
+            "SELECT * FROM canon_records WHERE project_id = ? AND state = 'active' "
+            "AND id IN (SELECT value FROM json_each(?))",
+            (snapshot.approval.project_id, canonical_json([c.existing_record_id for c in conflicts])),
+        )
+        current = {row["id"]: cls._canon_record(row) for row in rows}
+        for conflict in conflicts:
+            record = current.get(conflict.existing_record_id)
+            if record:
+                conflict.summary = record.description()
 
     def persist_analysis(
         self,
@@ -488,6 +548,7 @@ class CanonReconciliationRepository:
                 if has_candidates
                 else CanonReconciliationState.DECIDED
             )
+            self._stamp_local_rules(connection, reconciliation["job_id"])
             connection.execute(
                 """
                 UPDATE canon_reconciliations
@@ -516,6 +577,95 @@ class CanonReconciliationRepository:
             ).fetchone()
             assert updated is not None
             return self._snapshot(connection, updated)
+
+    @staticmethod
+    def _stamp_local_rules(connection: Connection, job_id: str, *, reorganized: bool = False) -> None:
+        # The local job exists even when extraction produced no candidates.
+        connection.execute(
+            "UPDATE jobs SET input_json = json_set(input_json, '$.local_rules_version', ?, "
+            "'$.reorganized', ?) WHERE id = ?", (LOCAL_RULES_VERSION, reorganized, job_id),
+        )
+
+    def revise_candidates(
+        self, snapshot: CanonReconciliationSnapshot, additions: list[CanonDeltaCandidateDraft],
+        remove: set[str], *, reading_job: Job | None = None,
+    ) -> bool:
+        """Replace untouched local rows or append a verified reading under the same lock."""
+        current = snapshot.reconciliation
+        timestamp = _now()
+        with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM canon_reconciliations WHERE id = ? AND project_id = ?",
+                (current.id, current.project_id),
+            ).fetchone()
+            if (
+                not row or row["revision"] != current.revision
+                or row["state"] not in {"ready", "decided"}
+            ):
+                raise CanonReconciliationStaleError(current.id)
+            approval = connection.execute(
+                """
+                SELECT a.*, v.content AS approved_content, c.content AS current_content
+                FROM chapter_approvals a JOIN chapter_versions v ON v.id = a.chapter_version_id
+                JOIN chapters c ON c.id = a.chapter_id AND c.project_id = a.project_id
+                WHERE a.id = ? AND c.deleted_at IS NULL AND c.status = 'approved'
+                  AND c.revision = a.chapter_revision AND v.source = 'approval'
+                  AND v.is_candidate = 0
+                """, (row["approval_id"],),
+            ).fetchone()
+            if (
+                not approval or approval["approved_content"] != approval["current_content"]
+                or text_sha256(approval["current_content"]) != approval["chapter_content_sha256"]
+            ):
+                raise CanonReconciliationSourceChangedError(current.id)
+            if reading_job:
+                if not connection.execute(
+                    "SELECT 1 FROM jobs WHERE id = ? AND parent_job_id = ? AND state = 'running' "
+                    "AND lease_owner = ?", (reading_job.id, current.job_id, reading_job.lease_owner),
+                ).fetchone():
+                    raise JobCancellationRequested
+                connection.execute(
+                    "UPDATE jobs SET progress_current = 2, current_step = ? WHERE id = ?",
+                    (f"通读完成，补充了 {len(additions)} 条。", reading_job.id),
+                )
+                if not additions:
+                    return False
+            else:
+                if connection.execute(
+                    "SELECT 1 FROM canon_decision_batches WHERE reconciliation_id = ?",
+                    (current.id,),
+                ).fetchone() or not snapshot.untouched:
+                    return False
+                self._stamp_local_rules(connection, current.job_id, reorganized=True)
+            self._validate_candidate_set(
+                connection, approval=approval, project_id=current.project_id, candidates=additions,
+            )
+            for candidate_id in remove:
+                deleted = connection.execute(
+                    "DELETE FROM canon_delta_candidates WHERE id = ? AND reconciliation_id = ? "
+                    "AND state = 'candidate'", (candidate_id, current.id),
+                )
+                if not deleted.rowcount:
+                    raise CanonReconciliationStaleError(current.id)
+            ordinal = max(
+                (c.ordinal for c in snapshot.canon_candidates if c.id not in remove), default=0,
+            )
+            for index, draft in enumerate(additions, start=ordinal + 1):
+                self._insert_canon_candidate(
+                    connection, reconciliation_id=current.id, project_id=current.project_id,
+                    ordinal=index, candidate=draft, timestamp=timestamp,
+                )
+            ready = bool(additions or snapshot.preference_candidates)
+            connection.execute(
+                """
+                UPDATE canon_reconciliations SET revision = revision + 1, state = ?,
+                    analysis_sha256 = ?, updated_at = ?, completed_at = ? WHERE id = ?
+                """,
+                ("ready" if ready else "decided", self._current_analysis_sha256(connection, row),
+                 timestamp, None if ready else timestamp, current.id),
+            )
+            return True
 
     @staticmethod
     def _validate_candidate_set(
@@ -743,7 +893,12 @@ class CanonReconciliationRepository:
             ).fetchone()
             if reconciliation is None:
                 raise CanonReconciliationNotFoundError(request.reconciliation_id)
-            if reconciliation["state"] != CanonReconciliationState.READY.value:
+            revisiting = reconciliation["state"] == CanonReconciliationState.DECIDED.value
+            if revisiting and (
+                request.skip_remaining or not self._has_skipped(connection, request.reconciliation_id)
+            ):
+                raise CanonReconciliationConflictError("reconciliation_already_decided")
+            if not revisiting and reconciliation["state"] != CanonReconciliationState.READY.value:
                 raise CanonReconciliationConflictError(
                     f"invalid_reconciliation_state:{reconciliation['state']}"
                 )
@@ -775,6 +930,25 @@ class CanonReconciliationRepository:
             accepted_record_ids: list[str] = []
             confirmed_preference_ids: list[str] = []
             rejected_candidate_ids: list[str] = []
+            if request.skip_remaining:
+                values = (timestamp, timestamp, request.reconciliation_id, project_id)
+                connection.execute(
+                    """
+                    UPDATE canon_delta_candidates SET state = 'skipped', revision = revision + 1,
+                        updated_at = ?, decided_at = ?
+                    WHERE reconciliation_id = ? AND project_id = ? AND state = 'candidate'
+                    """,
+                    values,
+                )
+                connection.execute(
+                    """
+                    UPDATE author_preference_candidates SET state = 'skipped', revision = revision + 1,
+                        updated_at = ?, decided_at = ?
+                    WHERE reconciliation_id = ? AND project_id = ? AND state = 'candidate'
+                    """,
+                    values,
+                )
+            single = len(request.canon_decisions) + len(request.preference_decisions) == 1
             for decision in request.canon_decisions:
                 record_id, rejected = self._apply_canon_decision(
                     connection,
@@ -784,6 +958,8 @@ class CanonReconciliationRepository:
                     candidate_id=decision.candidate_id,
                     expected_revision=decision.expected_revision,
                     action=decision.action,
+                    reviewed_conflict=single or decision.reviewed_conflict,
+                    reviewed_clue=single or decision.reviewed_clue,
                     edited_subject_key=decision.edited_subject_key,
                     edited_summary=decision.edited_summary,
                     edited_payload=decision.edited_payload,
@@ -842,7 +1018,7 @@ class CanonReconciliationRepository:
                 UPDATE canon_reconciliations
                 SET state = ?, revision = ?, analysis_sha256 = ?,
                     updated_at = ?, completed_at = ?
-                WHERE id = ? AND project_id = ? AND revision = ? AND state = 'ready'
+                WHERE id = ? AND project_id = ? AND revision = ? AND state = ?
                 """,
                 (
                     target_state.value,
@@ -853,6 +1029,7 @@ class CanonReconciliationRepository:
                     request.reconciliation_id,
                     project_id,
                     request.expected_reconciliation_revision,
+                    reconciliation["state"],
                 ),
             )
             if updated.rowcount != 1:
@@ -898,6 +1075,20 @@ class CanonReconciliationRepository:
             )
             return result
 
+    @staticmethod
+    def _has_skipped(connection: Connection, reconciliation_id: str) -> bool:
+        return connection.execute(
+            """
+            SELECT 1 FROM canon_delta_candidates
+            WHERE reconciliation_id = ? AND state = 'skipped'
+            UNION ALL
+            SELECT 1 FROM author_preference_candidates
+            WHERE reconciliation_id = ? AND state = 'skipped'
+            LIMIT 1
+            """,
+            (reconciliation_id, reconciliation_id),
+        ).fetchone() is not None
+
     def list_accepted_canon_record_ids(
         self,
         *,
@@ -929,6 +1120,8 @@ class CanonReconciliationRepository:
         candidate_id: str,
         expected_revision: int,
         action: CandidateDecisionAction,
+        reviewed_conflict: bool,
+        reviewed_clue: bool,
         edited_subject_key: str | None,
         edited_summary: str | None,
         edited_payload: CanonPayload | None,
@@ -944,7 +1137,7 @@ class CanonReconciliationRepository:
         ).fetchone()
         if row is None:
             raise CanonReconciliationNotFoundError(candidate_id)
-        if row["state"] != CanonCandidateState.CANDIDATE.value:
+        if row["state"] not in {CanonCandidateState.CANDIDATE, CanonCandidateState.SKIPPED}:
             raise CanonReconciliationConflictError("canon_candidate_already_decided")
         if int(row["revision"]) != expected_revision:
             raise CanonReconciliationStaleError(str(row["revision"]))
@@ -963,13 +1156,12 @@ class CanonReconciliationRepository:
             summary = str(row["summary"])
             payload = self._payload(kind, str(row["payload_json"]))
         if action == CandidateDecisionAction.REJECT:
-            assert rejection_reason is not None
             connection.execute(
                 """
                 UPDATE canon_delta_candidates
                 SET state = 'rejected', revision = revision + 1,
                     rejection_reason = ?, updated_at = ?, decided_at = ?
-                WHERE id = ? AND revision = ? AND state = 'candidate'
+                WHERE id = ? AND revision = ? AND state IN ('candidate', 'skipped')
                 """,
                 (
                     rejection_reason,
@@ -980,16 +1172,21 @@ class CanonReconciliationRepository:
                 ),
             )
             return None, True
+        conflicts = [
+            CanonConflict.model_validate(item)
+            for item in _load_json_list(str(row["conflicts_json"]))
+        ]
+        if conflicts and not reviewed_conflict:
+            raise CanonReconciliationConflictError("conflict_requires_individual_review")
+        if not reviewed_clue and CanonEvidence.model_validate_json(row["evidence_json"]).uncertain:
+            raise CanonReconciliationConflictError("clue_requires_individual_review")
         self._require_current_canon_record_snapshot(
             connection,
             project_id=project_id,
             kind=kind,
             original_subject_key=str(row["subject_key"]),
             target_subject_key=subject_key,
-            conflicts=[
-                CanonConflict.model_validate(item)
-                for item in _load_json_list(str(row["conflicts_json"]))
-            ],
+            conflicts=conflicts,
         )
         record_id = self._materialize_canon_record(
             connection,
@@ -1007,7 +1204,7 @@ class CanonReconciliationRepository:
             SET subject_key = ?, summary = ?, payload_json = ?,
                 payload_sha256 = ?, state = 'accepted', revision = revision + 1,
                 accepted_record_id = ?, updated_at = ?, decided_at = ?
-            WHERE id = ? AND revision = ? AND state = 'candidate'
+            WHERE id = ? AND revision = ? AND state IN ('candidate', 'skipped')
             """,
             (
                 subject_key,
@@ -1560,8 +1757,8 @@ class CanonReconciliationRepository:
                 return parsed
             if draft.source_chapter_id != reconciliation["chapter_id"]:
                 raise CanonReconciliationConflictError("rolling_source_chapter_mismatch")
-            if not draft.source_canon_record_ids:
-                raise CanonReconciliationConflictError("rolling_source_canon_required")
+            if not draft.source_canon_record_ids and draft.source_decision_batch_id is None:
+                raise CanonReconciliationConflictError("rolling_source_batch_required")
             if not self._rolling_source_canon_is_current(
                 connection,
                 project_id=project_id,
@@ -1686,7 +1883,23 @@ class CanonReconciliationRepository:
         record_ids: list[str],
     ) -> bool:
         if not record_ids:
-            return False
+            # Plans after a skip or rejection use only the frozen chapter brief.
+            # Recheck the approval at creation and again at explicit adoption.
+            source = connection.execute(
+                """
+                SELECT c.content, a.chapter_content_sha256
+                FROM canon_reconciliations r
+                JOIN chapter_approvals a ON a.id = r.approval_id
+                JOIN chapters c ON c.id = a.chapter_id AND c.project_id = r.project_id
+                WHERE r.project_id = ? AND r.id = ? AND r.state = 'decided'
+                  AND c.status = 'approved' AND c.deleted_at IS NULL
+                  AND c.revision = a.chapter_revision
+                """,
+                (project_id, reconciliation_id),
+            ).fetchone()
+            return source is not None and (
+                text_sha256(str(source["content"])) == source["chapter_content_sha256"]
+            )
         placeholders = ",".join("?" for _ in record_ids)
         matched = int(
             connection.execute(
@@ -1897,41 +2110,16 @@ class CanonReconciliationRepository:
                             timestamp,
                         ),
                     )
-                    chapter_id = str(uuid4())
-                    connection.execute(
-                        """
-                        INSERT INTO chapters (
-                            id, project_id, volume_id, volume_number,
-                            chapter_number, sort_key, title, content,
-                            reader_promise, opening_hook, state_change,
-                            emotional_payoff, ending_cliffhanger, status,
-                            revision, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?,
-                                  'planned', 0, ?)
-                        """,
-                        (
-                            chapter_id,
-                            project_id,
-                            manuscript_volume["id"],
-                            volume["volume_number"],
-                            plan.chapter_number,
-                            plan.chapter_number * 1_024,
-                            plan.title,
-                            plan.reader_promise,
-                            plan.opening_hook,
-                            plan.state_change,
-                            plan.emotional_payoff,
-                            plan.ending_cliffhanger,
-                            timestamp,
-                        ),
-                    )
-                    ReviewRepository.append_chapter_version(
+                    insert_chapter(
                         connection,
-                        chapter_id=chapter_id,
-                        chapter_revision=0,
-                        content="",
-                        source=ChapterVersionSource.INITIAL,
-                        created_at=timestamp,
+                        chapter_id=str(uuid4()),
+                        project_id=project_id,
+                        volume_id=manuscript_volume["id"],
+                        volume_number=volume["volume_number"],
+                        chapter_number=plan.chapter_number,
+                        title=plan.title,
+                        brief=plan,
+                        timestamp=timestamp,
                     )
                 connection.execute(
                     """
@@ -1990,18 +2178,17 @@ class CanonReconciliationRepository:
         ).fetchone()
         if row is None:
             raise CanonReconciliationNotFoundError(candidate_id)
-        if row["state"] != PreferenceCandidateState.CANDIDATE.value:
+        if row["state"] not in {PreferenceCandidateState.CANDIDATE, PreferenceCandidateState.SKIPPED}:
             raise CanonReconciliationConflictError("preference_candidate_already_decided")
         if int(row["revision"]) != expected_revision:
             raise CanonReconciliationStaleError(str(row["revision"]))
         if action == CandidateDecisionAction.REJECT:
-            assert rejection_reason is not None
             connection.execute(
                 """
                 UPDATE author_preference_candidates
                 SET state = 'rejected', revision = revision + 1,
                     rejection_reason = ?, updated_at = ?, decided_at = ?
-                WHERE id = ? AND revision = ? AND state = 'candidate'
+                WHERE id = ? AND revision = ? AND state IN ('candidate', 'skipped')
                 """,
                 (
                     rejection_reason,
@@ -2113,7 +2300,7 @@ class CanonReconciliationRepository:
                 compact_rule = ?, rule_sha256 = ?, confidence = ?,
                 state = 'confirmed', revision = revision + 1,
                 confirmed_preference_id = ?, updated_at = ?, decided_at = ?
-            WHERE id = ? AND revision = ? AND state = 'candidate'
+            WHERE id = ? AND revision = ? AND state IN ('candidate', 'skipped')
             """,
             (
                 scope_kind.value,
@@ -2166,7 +2353,10 @@ class CanonReconciliationRepository:
             ).fetchone()
             if row is None:
                 raise CanonReconciliationNotFoundError(reconciliation_id)
-            if row["state"] == CanonReconciliationState.DECIDED.value:
+            if row["state"] == CanonReconciliationState.DECIDED.value and not (
+                state == CanonReconciliationState.STALE
+                and self._has_skipped(connection, reconciliation_id)
+            ):
                 raise CanonReconciliationConflictError("reconciliation_already_decided")
             connection.execute(
                 """
@@ -2180,16 +2370,16 @@ class CanonReconciliationRepository:
             connection.execute(
                 """
                 UPDATE canon_delta_candidates
-                SET state = 'stale', revision = revision + 1, updated_at = ?
-                WHERE reconciliation_id = ? AND state = 'candidate'
+                SET state = 'stale', revision = revision + 1, updated_at = ?, decided_at = NULL
+                WHERE reconciliation_id = ? AND state IN ('candidate', 'skipped')
                 """,
                 (timestamp, reconciliation_id),
             )
             connection.execute(
                 """
                 UPDATE author_preference_candidates
-                SET state = 'stale', revision = revision + 1, updated_at = ?
-                WHERE reconciliation_id = ? AND state = 'candidate'
+                SET state = 'stale', revision = revision + 1, updated_at = ?, decided_at = NULL
+                WHERE reconciliation_id = ? AND state IN ('candidate', 'skipped')
                 """,
                 (timestamp, reconciliation_id),
             )
@@ -2387,7 +2577,12 @@ class CanonReconciliationRepository:
             "SELECT * FROM rolling_plan_replenishments WHERE reconciliation_id = ?",
             (row["id"],),
         ).fetchone()
+        approval_number = connection.execute(
+            "SELECT COUNT(*) FROM chapter_approvals WHERE chapter_id = ? AND chapter_revision <= ?",
+            (approval["chapter_id"], approval["chapter_revision"]),
+        ).fetchone()[0]
         return CanonReconciliationSnapshot(
+            approval_number=approval_number,
             approval=cls._approval(approval),
             reconciliation=cls._reconciliation(row),
             canon_candidates=[cls._canon_candidate(item) for item in canon_rows],

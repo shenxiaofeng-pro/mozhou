@@ -12,6 +12,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { checkModelSetup, mockDisconnected } from '../modelTestHelpers'
 import { api } from '../api'
 import { TopicDecisionWorkbench } from './TopicDecisionWorkbench'
 
@@ -255,19 +256,15 @@ describe('TopicDecisionWorkbench', () => {
   })
 
   it('offers model setup in place instead of leaving a new author at a dead end', async () => {
-    vi.mocked(api.getAiStatus).mockResolvedValue({
-      configured: false,
-      provider: 'unavailable',
-      model: '',
-      key_source: null,
-      profile_id: null,
-      profile_name: null,
-    })
-
+    mockDisconnected()
     renderWorkbench()
-
-    expect(await screen.findByRole('button', { name: '打开模型线路台' })).toBeVisible()
-    expect(screen.getByRole('button', { name: '预览完整选题候选' })).toBeDisabled()
+    const input = screen.getByRole('textbox', { name: '核心欲望' })
+    await userEvent.type(input, '未保存')
+    const draft = (input as HTMLTextAreaElement).value
+    await checkModelSetup()
+    await checkModelSetup(1)
+    expect(input).toHaveValue(draft)
+    expect(screen.queryByRole('button', { name: '预览完整选题候选' })).not.toBeInTheDocument()
   })
 
   it('saves manual decisions and field locks before allowing confirmation', async () => {
@@ -329,8 +326,9 @@ describe('TopicDecisionWorkbench', () => {
       confirm_external_processing: false,
       max_estimated_cost_microusd: null,
     })
-    expect(screen.getByText('$0.0120')).toBeVisible()
-    const startButton = screen.getByRole('button', { name: '确认外发并生成 3 个候选' })
+    expect(screen.getByText('约 US$ 0.0120')).toBeVisible()
+    expect(screen.getByRole('heading', { name: '3 个完整选题方案' })).toBeVisible()
+    const startButton = screen.getByRole('button', { name: '确认发送并开始' })
     expect(startButton).toBeDisabled()
     expect(start).not.toHaveBeenCalled()
 
@@ -346,6 +344,15 @@ describe('TopicDecisionWorkbench', () => {
     expect(await screen.findByRole('heading', { name: '方向一' })).toBeVisible()
     expect(screen.getByRole('heading', { name: '方向二' })).toBeVisible()
     expect(screen.getByRole('heading', { name: '方向三' })).toBeVisible()
+  })
+
+  it('shows the failure and retry instead of stale progress on a restored job', async () => {
+    vi.mocked(api.listJobs).mockResolvedValue([{ ...topicJob(), state: 'failed', error_message: '线路暂时不可用' }])
+    renderWorkbench()
+    expect(await screen.findByRole('alert')).toHaveTextContent('线路暂时不可用')
+    expect(screen.getByRole('button', { name: '从断点重试' })).toBeEnabled()
+    expect(screen.queryByText('AI 正在工作')).not.toBeInTheDocument()
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
   })
 
   it('restores the latest completed topic candidates after a page reload', async () => {
@@ -389,7 +396,7 @@ describe('TopicDecisionWorkbench', () => {
     renderWorkbench()
     await user.click(screen.getByRole('button', { name: '预览完整选题候选' }))
     await user.click(screen.getByRole('checkbox', { name: /确认把这一版选题信息发送/ }))
-    await user.click(screen.getByRole('button', { name: '确认外发并生成 3 个候选' }))
+    await user.click(screen.getByRole('button', { name: '确认发送并开始' }))
     const thirdCard = (await screen.findByRole('heading', { name: '方向三' })).closest('article')
     expect(thirdCard).not.toBeNull()
     await user.type(within(thirdCard!).getByLabelText('不采用原因'), '核心欲望不够具体')
@@ -455,7 +462,7 @@ describe('TopicDecisionWorkbench', () => {
     renderWorkbench()
     await user.click(screen.getByRole('button', { name: '预览完整选题候选' }))
     await user.click(screen.getByRole('checkbox', { name: /确认把这一版选题信息发送/ }))
-    await user.click(screen.getByRole('button', { name: '确认外发并生成 3 个候选' }))
+    await user.click(screen.getByRole('button', { name: '确认发送并开始' }))
 
     const firstCard = (await screen.findByRole('heading', { name: '方向一' })).closest('article')
     expect(firstCard).not.toBeNull()

@@ -39,6 +39,18 @@ class JobRequiresNewPreflightError(ValueError):
     pass
 
 
+_CRAFT_PATTERN_WORKFLOWS = {
+    "craft_pattern_analysis_v2",
+    "craft_pattern_fusion_v2",
+}
+_CRAFT_PATTERN_FRESH_PREFLIGHT_ERRORS = {
+    "restored_requires_resubmission",
+    "profile_changed",
+    "craft_source_changed",
+    "preflight_cache_changed",
+}
+
+
 def _now(value: datetime | None = None) -> datetime:
     current = value or datetime.now(UTC)
     return current if current.tzinfo is not None else current.replace(tzinfo=UTC)
@@ -255,6 +267,8 @@ class JobRepository:
                     current.value,
                 ),
             )
+            if row["kind"] == JobKind.PATTERN_ADAPTATION.value:
+                self._sync_adaptation_proposal(connection, job_id, target, timestamp, error_code)
             if target == JobState.CANCELLED:
                 connection.execute(
                     """
@@ -328,6 +342,40 @@ class JobRepository:
             raise JobNotFoundError(job_id)
         return self._job(updated)
 
+    @staticmethod
+    def _sync_adaptation_proposal(
+        connection: Connection,
+        job_id: str,
+        target: JobState,
+        timestamp: str,
+        error_code: str | None,
+    ) -> None:
+        # Terminal transitions also cover failures before a model attempt,
+        # cancellation before dispatch, and interrupted workers.
+        if target in {JobState.FAILED, JobState.INTERRUPTED, JobState.CANCELLED}:
+            stale = error_code in {"dependency_changed", "blueprint_changed", "provider_changed"}
+            connection.execute(
+                """
+                UPDATE writing_pattern_adaptation_proposals
+                SET result_state = ?, stale_reason = ?, updated_at = ?
+                WHERE job_id = ? AND result_state = 'pending'
+                """,
+                ("stale" if stale else "invalid", error_code or target.value, timestamp, job_id),
+            )
+        elif target == JobState.QUEUED:
+            connection.execute(
+                """
+                UPDATE writing_pattern_adaptation_proposals
+                SET result_state = 'pending', stale_reason = NULL, updated_at = ?
+                WHERE job_id = ? AND result_state IN ('invalid', 'stale')
+                AND NOT EXISTS (
+                    SELECT 1 FROM writing_pattern_adaptation_candidates
+                    WHERE proposal_id = writing_pattern_adaptation_proposals.id
+                )
+                """,
+                (timestamp, job_id),
+            )
+
     def request_cancel(self, job_id: str, *, now: datetime | None = None) -> Job:
         job = self.get_job(job_id)
         if job.state == JobState.QUEUED:
@@ -343,14 +391,23 @@ class JobRepository:
             return self.transition_job(job_id, JobState.CANCELLED, event_type="cancelled", now=now)
         return job
 
-    def retry_job(self, job_id: str, *, now: datetime | None = None) -> Job:
+    def retry_job(
+        self, job_id: str, *, now: datetime | None = None, confirmed_reading: bool = False,
+    ) -> Job:
         job = self.get_job(job_id)
+        if job.workflow == "canon_reading_v1" and (
+            not confirmed_reading or job.error_code == "restored_requires_resubmission"
+        ):
+            raise JobRequiresNewPreflightError(job_id)
         if (
+            (
+                job.workflow in _CRAFT_PATTERN_WORKFLOWS
+                and job.error_code in _CRAFT_PATTERN_FRESH_PREFLIGHT_ERRORS
+            )
+            or
             (
                 job.workflow
                 in {
-                    "craft_pattern_analysis_v2",
-                    "craft_pattern_fusion_v2",
                     "chapter_production_outline",
                     "chapter_production_draft",
                     "chapter_production_rewrite",
@@ -507,7 +564,7 @@ class JobRepository:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
                 """
-                SELECT id, state FROM jobs
+                SELECT id, state, kind, workflow FROM jobs
                 WHERE state IN (?, ?)
                   AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
                 ORDER BY created_at, id
@@ -569,7 +626,19 @@ class JobRepository:
                     {},
                     timestamp,
                 )
-                if requeue:
+                # A crash in the middle of a paid call has an unknown outcome.
+                # Only resume automatically if no call started or its result is durable.
+                needs_confirmation = row["workflow"] == "canon_reading_v1" and (
+                    current == JobState.PAUSE_REQUESTED or (
+                        connection.execute(
+                            "SELECT 1 FROM job_attempts WHERE job_id = ?", (job_id,),
+                        ).fetchone() is not None and not connection.execute(
+                            "SELECT 1 FROM job_artifacts WHERE job_id = ? "
+                            "AND artifact_key = 'verified_reading'", (job_id,),
+                        ).fetchone()
+                    )
+                )
+                if requeue and not needs_confirmation:
                     connection.execute(
                         """
                         UPDATE jobs SET state = ?, error_code = NULL, error_message = NULL,
@@ -597,6 +666,10 @@ class JobRepository:
                         JobState.QUEUED,
                         {},
                         timestamp,
+                    )
+                elif row["kind"] == JobKind.PATTERN_ADAPTATION.value:
+                    self._sync_adaptation_proposal(
+                        connection, job_id, JobState.INTERRUPTED, timestamp, "lease_expired"
                     )
                 recovered_ids.append(job_id)
         return [self.get_job(job_id) for job_id in recovered_ids]
@@ -877,6 +950,45 @@ class JobRepository:
                 """,
                 (
                     AttemptState.FAILED.value,
+                    error_code,
+                    error_message,
+                    timestamp,
+                    job_id,
+                    AttemptState.RUNNING.value,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE jobs SET completed_calls = completed_calls + ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (len(rows), timestamp, job_id),
+            )
+        return len(rows)
+
+    def interrupt_open_attempts(
+        self,
+        job_id: str,
+        *,
+        error_code: str,
+        error_message: str,
+        now: datetime | None = None,
+    ) -> int:
+        timestamp = _now(now).isoformat()
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                "SELECT id FROM job_attempts WHERE job_id = ? AND state = ?",
+                (job_id, AttemptState.RUNNING.value),
+            ).fetchall()
+            if not rows:
+                return 0
+            connection.execute(
+                """
+                UPDATE job_attempts SET state = ?, error_code = ?, error_message = ?,
+                    completed_at = ? WHERE job_id = ? AND state = ?
+                """,
+                (
+                    AttemptState.INTERRUPTED.value,
                     error_code,
                     error_message,
                     timestamp,

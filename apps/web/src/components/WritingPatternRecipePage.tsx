@@ -19,12 +19,12 @@ import type {
   WritingPatternStrategy,
   WorkspaceSummary,
 } from '@mozhou/contracts'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { ApiError, api } from '../api'
 import { useUnsavedChangesGuard, type NavigationGuard } from '../useUnsavedChangesGuard'
 import { CraftPatternAssetCard } from './CraftPatternAssetCard'
-import { craftDimensionLabels } from './craftPatternLabels'
+import { craftDimensionLabels, craftName, craftText } from './craftPatternLabels'
 import { PatternAdaptationWorkbench } from './PatternAdaptationWorkbench'
 
 interface WritingPatternRecipePageProps {
@@ -75,8 +75,68 @@ function entryId(entry: WritingPatternRecipeEntryInput): string {
   return `${entry.asset_version_id}:${entry.dimension}:${entry.pattern_name}`
 }
 
-function shortHash(value: string): string {
-  return value.slice(0, 10)
+function defaultStages(dimension: CraftPatternItem['dimension']): WritingPatternStage[] {
+  const chapter: WritingPatternStage[] = ['chapter_brief', 'chapter_draft']
+  if (['expression_parameters', 'pov_narrative_distance', 'scene_design'].includes(dimension)) {
+    return [...chapter, 'rewrite', 'review']
+  }
+  if (['era', 'core_desire', 'ending', 'resource_system', 'power_progression'].includes(dimension)) {
+    return ['startup', 'volume', 'rolling', ...chapter]
+  }
+  return ['startup', 'rolling', ...chapter, 'review']
+}
+
+function InstallAction({ active, oldRules, disabled, label, onInstall }: {
+  oldRules?: string
+  active?: WritingPatternProfileSummary
+  disabled: boolean
+  label: string
+  onInstall: () => void
+}) {
+  const [confirming, setConfirming] = useState(false)
+  return <>
+    {active ? <p className="recipe-replacement">
+      将替换正在使用的《{active.recipe_name || '当前写作模式'}》{active.rule_count != null ? '（' + active.rule_count + ' 条规则）' : ''}。
+      {oldRules ? <span>原规则：{oldRules}。</span> : null}
+      新规则见上方，装入成功后旧模式将归档。
+    </p> : null}
+    {confirming && active && !disabled ? (
+      <div className="recipe-replace-actions">
+        <button type="button" className="secondary-control" onClick={() => setConfirming(false)}>取消</button>
+        <button type="button" className="recipe-primary-action" onClick={() => {
+          setConfirming(false)
+          onInstall()
+        }}>确认替换并装入</button>
+      </div>
+    ) : <button className="recipe-primary-action" type="button" disabled={disabled}
+      onClick={() => active ? setConfirming(true) : onInstall()}>{label}</button>}
+  </>
+}
+
+function CompiledRules({ preview }: { preview: WritingPatternRecipePreview }) {
+  return <section className="recipe-version-rules">
+    <h3>将用于当前作品的规则</h3>
+    {preview.sources.map((source) => {
+      const stages = source.applicable_stages.flatMap((stage) => {
+        let strategy = source.strategy
+        for (const conflict of preview.conflicts) {
+          if (conflict.applicable_stage !== stage || !conflict.entry_keys.includes(source.entry_key)) continue
+          const decision = preview.decisions.find((item) => item.conflict_key === conflict.conflict_key)
+          if (decision?.resolution === 'exclude_all'
+            || (decision?.resolution === 'choose_source' && decision.chosen_entry_key !== source.entry_key)) return []
+          if (decision?.resolution === 'combine_as_transform') strategy = 'transform'
+        }
+        const label = stageOptions.find((item) => item.value === stage)?.label ?? '未知状态'
+        return [label + '（' + strategyLabels[strategy] + '）']
+      })
+      return stages.length ? <section key={source.entry_key}>
+        <strong>{craftName(source.pattern_name, source.dimension)}</strong>
+        <p>{craftText(source.transferable_rule)}</p>
+        <small>{stages.join('、')}</small>
+        {source.chapter_start || source.chapter_end ? <p>生效范围：第 {source.chapter_start ?? 1} 章至{source.chapter_end ? '第 ' + source.chapter_end + ' 章' : '全书结束'}</p> : null}
+      </section> : null
+    })}
+  </section>
 }
 
 function lifecycleLabel(state: WritingPatternLifecycleState): string {
@@ -129,10 +189,10 @@ function RecipeEntryEditor({
     <article className="recipe-entry" data-valid={entryIsValid(entry)}>
       <header>
         <div>
-          <small>{craftDimensionLabels[entry.dimension]} · 指纹 {shortHash(entry.asset_content_sha256)}</small>
-          <h3>{entry.pattern_name}</h3>
+          <small>{craftDimensionLabels[entry.dimension]}</small>
+          <h3>{craftName(entry.pattern_name, entry.dimension)}</h3>
         </div>
-        <button type="button" onClick={onRemove} aria-label={`移除技法“${entry.pattern_name}”`}>移除</button>
+        <button type="button" onClick={onRemove} aria-label={`移除技法“${craftName(entry.pattern_name, entry.dimension)}”`}>移除</button>
       </header>
       <div className="recipe-entry-controls">
         <label>
@@ -251,6 +311,8 @@ function ProjectWritingPatternRecipePage({
   const [name, setName] = useState(`${workspace.project.title}·写作配方`)
   const [description, setDescription] = useState('')
   const [conflictDecisions, setConflictDecisions] = useState<WritingPatternConflictDecisionInput[]>([])
+  const compileHeading = useRef<HTMLHeadingElement>(null)
+  const messageRef = useRef<HTMLDivElement>(null)
   const [preview, setPreview] = useState<WritingPatternRecipePreview | null>(null)
   const [previewCurrent, setPreviewCurrent] = useState(false)
   const [baseVersion, setBaseVersion] = useState<RecipeVersionBase | null>(null)
@@ -260,7 +322,14 @@ function ProjectWritingPatternRecipePage({
   const [selectedVersion, setSelectedVersion] = useState<WritingPatternRecipeVersion | null>(null)
   const [reusePreview, setReusePreview] = useState<WritingPatternProfilePreview | null>(null)
   const [profiles, setProfiles] = useState<WritingPatternProfileSummary[] | null>(null)
+  const [profilesFailed, setProfilesFailed] = useState(false)
+  const [retryVersion, setRetryVersion] = useState<WritingPatternRecipeVersion | null>(null)
+  const activeProfile = profiles?.find((profile) => profile.lifecycle_state === 'active')
+  const activeKey = [activeProfile?.id, activeProfile?.lifecycle_revision].join('/')
   const [profileDetail, setProfileDetail] = useState<WritingPatternProfileVersion | null>(null)
+  const oldRules = profileDetail && activeProfile?.id === profileDetail.id
+    ? profileDetail.model_safe_profile.rules.map((rule) => craftName(rule.name, rule.dimension)).join('、')
+    : undefined
   const [busy, setBusy] = useState<'preview' | 'save' | 'reuse-preview' | 'reuse' | null>(null)
   const [libraryBusy, setLibraryBusy] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -307,6 +376,7 @@ function ProjectWritingPatternRecipePage({
         setError(recipeResult.reason instanceof Error ? recipeResult.reason.message : '无法读取全局写作配方')
       }
       if (profileResult.status === 'fulfilled') {
+        setProfilesFailed(false)
         setProfiles(profileResult.value)
         const activeSummary = profileResult.value.find((profile) => profile.lifecycle_state === 'active')
         if (activeSummary) {
@@ -318,7 +388,8 @@ function ProjectWritingPatternRecipePage({
           }
         }
       } else {
-        setProfiles([])
+        setProfilesFailed(true)
+        setProfiles(null)
         setError(profileResult.reason instanceof Error ? profileResult.reason.message : '无法读取项目模式快照')
       }
     })
@@ -355,6 +426,7 @@ function ProjectWritingPatternRecipePage({
 
   async function refreshProfiles(preferredId?: string) {
     const nextProfiles = await api.listWritingPatternProfiles(workspace.project.id)
+    setProfilesFailed(false)
     setProfiles(nextProfiles)
     const target = preferredId
       ? nextProfiles.find((profile) => profile.id === preferredId)
@@ -385,7 +457,7 @@ function ProjectWritingPatternRecipePage({
       purpose: 'learn',
       strategy: 'transform',
       weight: 60,
-      applicable_stages: ['startup'],
+      applicable_stages: defaultStages(item.dimension),
       chapter_start: null,
       chapter_end: null,
       note: '',
@@ -393,7 +465,7 @@ function ProjectWritingPatternRecipePage({
     if (entries.some((entry) => entryId(entry) === entryId(next))) return
     setEntries((current) => [...current, next])
     invalidatePreview(true)
-    setNotice(`“${item.name}”已加入来源矩阵；你可以继续调整用途和阶段。`)
+    setNotice(`“${craftName(item.name, item.dimension)}”已加入来源矩阵；你可以继续调整用途和阶段。`)
   }
 
   function updateEntry(index: number, entry: WritingPatternRecipeEntryInput) {
@@ -430,7 +502,9 @@ function ProjectWritingPatternRecipePage({
           expected_latest_version: baseVersion.latestVersion,
         })
         : await api.previewWritingPatternRecipe(workspace.project.id, input)
+      setRetryVersion(null)
       setPreview(result)
+      compileHeading.current?.focus()
       setConflictDecisions(result.decisions)
       setPreviewCurrent(true)
     } catch (caught) {
@@ -455,14 +529,15 @@ function ProjectWritingPatternRecipePage({
     setPreviewCurrent(false)
   }
 
-  async function saveRecipe() {
+  async function saveRecipe(install = false) {
     const input = requestInput()
-    if (!input || !preview || !previewCurrent || preview.unresolved_conflict_count > 0) return
+    if (!input || !preview || !previewCurrent || !topic || busy || libraryBusy || preview.unresolved_conflict_count > 0) return
+    if (install && !profiles) return
     setBusy('save')
     setError(null)
     setNotice(null)
     try {
-      const saved = baseVersion
+      const saved = retryVersion ?? (baseVersion
         ? await api.createWritingPatternRecipeVersion(workspace.project.id, baseVersion.recipeId, {
           ...input,
           expected_latest_version: baseVersion.latestVersion,
@@ -471,13 +546,40 @@ function ProjectWritingPatternRecipePage({
         : await api.createWritingPatternRecipe(workspace.project.id, {
           ...input,
           expected_preview_sha256: preview.preview_sha256,
-        })
+        }))
       setNotice(baseVersion
         ? `配方第 ${saved.version} 版已保存，旧版本保持不变。`
         : `配方第 ${saved.version} 版已保存，全局库可以复用。`)
       setBaseVersion(baseVersion ? { ...baseVersion, latestVersion: saved.version } : null)
       setSavedDraft(draftSnapshot)
-      await refreshRecipes()
+      if (install) {
+        setReusePreview(null)
+        try {
+          const pending = await api.previewWritingPatternRecipeReuse(workspace.project.id, saved.id, {
+            expected_recipe_content_sha256: saved.content_sha256,
+            expected_topic_revision: topic.revision,
+          })
+          if (pending.recipe_version_id !== saved.id || pending.recipe_content_sha256 !== saved.content_sha256
+            || pending.topic_revision !== topic.revision || !pending.model_safe_profile.rules.length) {
+            throw new Error('装入规则或选题已变化，请重新预览。')
+          }
+          await installPreview(pending, topic.revision)
+        } catch (caught) {
+          setRetryVersion(saved)
+          reportFailure(caught, '版本已保存，装入失败。请重试装入。')
+          if (caught instanceof ApiError && caught.status === 409) {
+            await refreshProfiles().catch(() => { setProfiles(null); setProfilesFailed(true) })
+          }
+          await refreshRecipes().catch(() => undefined)
+          messageRef.current?.focus()
+          return
+        }
+      }
+      setPreviewCurrent(false)
+      setPreview(null)
+      setRetryVersion(null)
+      messageRef.current?.focus()
+      await refreshRecipes().catch(() => setError('配方已保存，版本库暂未刷新。'))
     } catch (caught) {
       reportFailure(caught, '无法保存写作配方', true)
     } finally {
@@ -555,25 +657,36 @@ function ProjectWritingPatternRecipePage({
     }
   }
 
+  async function installPreview(reusePreview: WritingPatternProfilePreview, topicRevision: number) {
+    const profile = await api.reuseWritingPatternRecipe(
+      workspace.project.id,
+      reusePreview.recipe_version_id,
+      {
+        expected_recipe_content_sha256: reusePreview.recipe_content_sha256,
+        expected_topic_revision: topicRevision,
+        expected_preview_sha256: reusePreview.preview_sha256,
+        ...(activeProfile ? { replace_active: {
+          profile_id: activeProfile.id,
+          expected_lifecycle_revision: activeProfile.lifecycle_revision,
+        } } : {}),
+      },
+    )
+    setProfileDetail(profile)
+    setProfiles((current) => [profile, ...(current ?? []).filter((item) => item.id !== profile.id)
+      .map((item) => item.id === activeProfile?.id
+        ? { ...item, lifecycle_state: 'archived' as const, lifecycle_revision: item.lifecycle_revision + 1 }
+        : item)])
+    setReusePreview(null)
+    setNotice('写作模式已装入当前作品，并绑定当前确认选题。')
+  }
+
   async function confirmReuse() {
     if (!reusePreview || !topicIsConfirmed || !topic) return
     setBusy('reuse')
     setError(null)
     setNotice(null)
     try {
-      const profile = await api.reuseWritingPatternRecipe(
-        workspace.project.id,
-        reusePreview.recipe_version_id,
-        {
-          expected_recipe_content_sha256: reusePreview.recipe_content_sha256,
-          expected_topic_revision: topic.revision,
-          expected_preview_sha256: reusePreview.preview_sha256,
-        },
-      )
-      setProfileDetail(profile)
-      setProfiles((current) => [profile, ...(current ?? []).filter((item) => item.id !== profile.id)])
-      setReusePreview(null)
-      setNotice('写作模式已装入当前作品，并绑定当前确认选题。')
+      await installPreview(reusePreview, topic.revision)
     } catch (caught) {
       reportFailure(caught, '无法装入写作模式')
     } finally {
@@ -647,14 +760,14 @@ function ProjectWritingPatternRecipePage({
   return (
     <main className="recipe-workbench">
       <header className="recipe-workbench-bar">
-        <div><span aria-hidden="true">谱</span><div><small>WRITING PATTERN SCORE</small><strong>写作配方</strong></div></div>
+        <div><span aria-hidden="true">谱</span><div><small>技法编配</small><strong>写作配方</strong></div></div>
         <div>{onOpenReferenceLibrary ? <button type="button" onClick={() => navigate(onOpenReferenceLibrary)}>拆书库</button> : null}<button type="button" onClick={() => navigate(onBack)}>返回正文</button></div>
       </header>
       <section className="recipe-workbench-hero">
         <div>
           <p>把拆书结论编成你的写作约束</p>
           <h1>先看清每条技法，再决定学什么、改什么、避开什么。</h1>
-          <span>系统只提交不可变资产指纹和抽象规则选择，不把参考原文带入创作。</span>
+          <span>只使用已选的技法版本和抽象规则，不把参考原文带入创作。</span>
         </div>
         <ol aria-label="写作配方四阶段">
           <li data-current={entries.length === 0}>01 查看技法</li>
@@ -671,17 +784,19 @@ function ProjectWritingPatternRecipePage({
           <button type="button" onClick={() => navigate(onOpenTopicDecision)}>去确认选题</button>
         </section>
       ) : null}
-      {error ? <p className="agent-error recipe-page-message" role="alert">{error}</p> : null}
-      {notice ? <p className="recipe-page-notice" role="status">{notice}</p> : null}
+      <div ref={messageRef} tabIndex={-1} className="recipe-feedback">
+        {error ? <p className="agent-error recipe-page-message" role="alert">{error}</p> : null}
+        {notice ? <p className="recipe-page-notice" role="status">{notice}</p> : null}
+      </div>
       {assets !== null && initialIds.size > 0 ? <section className="recipe-page-notice" aria-label="拆书素材预选">
         <p>已从拆书库带入 {preferredAssets.length} 个当前作品可用素材。预选不等于采用：仍须展开详情、选择具体技法并完成确认。</p>
         {initialIds.size > preferredAssets.length ? <p>已忽略 {initialIds.size - preferredAssets.length} 个不属于当前作品、已归档或已删除的素材。</p> : null}
         {preferredAssets.length > 0 ? <button type="button" onClick={() => setShowAllAssets((current) => !current)}>{showAllAssets ? '只看本次预选素材' : '查看全部可用素材'}</button> : null}
       </section> : null}
 
-      <div className="recipe-workbench-layout">
+      <div className="recipe-workbench-layout" inert={busy !== null}>
         <section className="recipe-source-browser" aria-labelledby="recipe-source-heading">
-          <header><div><small>01 / INSPECT</small><h2 id="recipe-source-heading">查看已保存技法</h2></div><span>{activeAssets.length} 个可用版本</span></header>
+          <header><div><small>第一步 · 选技法</small><h2 id="recipe-source-heading">查看已保存技法</h2></div><span>{activeAssets.length} 个可用版本</span></header>
           <p>摘要不能直接加入。展开详情、核对抽象证据后，再选择具体技法。</p>
           {assets === null ? <p role="status">正在读取写作模式素材…</p> : null}
           {assets !== null && activeAssets.length === 0 ? <div className="recipe-empty"><p>当前作品还没有可用模式素材，请先去拆书库完成阶段拆解或装入已有素材。</p>{onOpenReferenceLibrary ? <button type="button" onClick={() => navigate(onOpenReferenceLibrary)}>前往拆书库</button> : null}</div> : null}
@@ -711,7 +826,8 @@ function ProjectWritingPatternRecipePage({
         </section>
 
         <section className="recipe-matrix" aria-label="来源矩阵">
-          <header><div><small>02 / SCORE</small><h2>来源矩阵</h2></div><span>{entries.length} 条技法</span></header>
+          <header><div><small>第二步 · 定用途</small><h2>来源矩阵</h2></div><span>{entries.length} 条技法</span></header>
+          <p className="recipe-stage-guide">开书确定全书方向，卷规划安排阶段目标，滚动规划衔接后续章节。章纲设计本章事件，章稿指导正文生成，改写调整片段，审校检查是否符合规则。每条技法可多选。</p>
           <label className="recipe-title-field">配方名称<input value={name} maxLength={120} onChange={(event) => { setName(event.target.value); invalidatePreview(true) }} /></label>
           <label className="recipe-description-field">这份配方要解决什么<textarea rows={3} maxLength={1000} value={description} onChange={(event) => { setDescription(event.target.value); invalidatePreview(true) }} /></label>
           {entries.length === 0 ? <p className="recipe-empty">展开左侧资产详情，从具体技法开始编配。</p> : (
@@ -738,7 +854,7 @@ function ProjectWritingPatternRecipePage({
       </div>
 
       <section className="recipe-compile" aria-labelledby="recipe-compile-heading">
-        <header><div><small>03 / COMPILE</small><h2 id="recipe-compile-heading">稳定编译与冲突</h2></div><span>本地编译 · 不调用 AI</span></header>
+        <header><div><small>第三步 · 核对规则</small><h2 id="recipe-compile-heading" ref={compileHeading} tabIndex={-1}>编译结果与冲突</h2></div><span>本地编译 · 不调用 AI</span></header>
         {!preview ? <p className="recipe-empty">完成来源矩阵后编译。系统会统一排序、核对 1–5 本来源，并指出互相冲突的规则。</p> : (
           <>
             <dl className="recipe-compile-ledger">
@@ -747,7 +863,6 @@ function ProjectWritingPatternRecipePage({
               <div><dt>安全依据</dt><dd>{preview.safety_basis === 'source_verified' ? '来源已核验' : '仅抽象谱系'}</dd></div>
               <div><dt>待解决冲突</dt><dd>{preview.unresolved_conflict_count}</dd></div>
             </dl>
-            <p className="recipe-fingerprint">配方指纹 {shortHash(preview.recipe_content_sha256)} · 预览 {shortHash(preview.preview_sha256)}</p>
             {preview.conflicts.length > 0 ? (
               <div className="recipe-conflict-list">
                 {preview.conflicts.map((conflict, index) => {
@@ -778,7 +893,7 @@ function ProjectWritingPatternRecipePage({
                           >
                             <option value="">请选择</option>
                             {conflict.entry_keys.map((key) => (
-                              <option key={key} value={key}>{preview.sources.find((source) => source.entry_key === key)?.pattern_name ?? shortHash(key)}</option>
+                              <option key={key} value={key}>{craftName(preview.sources.find((source) => source.entry_key === key)?.pattern_name ?? '未知状态', conflict.dimension)}</option>
                             ))}
                           </select>
                         </label>
@@ -793,22 +908,26 @@ function ProjectWritingPatternRecipePage({
                 >重新编译冲突决定</button>
               </div>
             ) : null}
-            {previewCurrent && preview.unresolved_conflict_count === 0 ? <p className="recipe-compile-ready" role="status">规则已稳定，可以保存为不可变版本。</p> : <p className="recipe-field-error">{preview.unresolved_conflict_count > 0 ? '仍有冲突需要处理。' : '冲突决定已修改，请重新编译。'}</p>}
-            <button
-              className="recipe-primary-action"
+            {previewCurrent && preview.unresolved_conflict_count === 0 ? <p className="recipe-compile-ready" role="status">{retryVersion ? '配方已保存。可直接重试装入，无需重复保存。' : '规则已通过检查，可以保存并用于当前作品。'}</p> : <p className="recipe-field-error">{preview.unresolved_conflict_count > 0 ? '仍有冲突需要处理。' : '冲突决定已修改，请重新编译。'}</p>}
+            {previewCurrent && preview.unresolved_conflict_count === 0 ? <CompiledRules preview={preview} /> : null}
+            <InstallAction key={activeKey + preview.preview_sha256} active={activeProfile} oldRules={oldRules}
+              disabled={!profiles || !previewCurrent || preview.unresolved_conflict_count > 0 || busy !== null || libraryBusy !== null}
+              label={retryVersion ? '重试装入已保存版本' : '保存并用于当前作品'}
+              onInstall={() => { void saveRecipe(true) }} />
+            {!retryVersion && <button
               type="button"
-              disabled={!previewCurrent || preview.unresolved_conflict_count > 0 || busy !== null}
+              disabled={!previewCurrent || preview.unresolved_conflict_count > 0 || busy !== null || libraryBusy !== null}
               onClick={() => { void saveRecipe() }}
             >{busy === 'save'
                 ? '正在保存…'
-                : baseVersion ? `保存为第 ${baseVersion.latestVersion + 1} 版` : '保存为全局配方'}</button>
+                : baseVersion ? `保存为第 ${baseVersion.latestVersion + 1} 版` : '保存为全局配方'}</button>}
           </>
         )}
       </section>
 
       <section className="recipe-library" aria-labelledby="recipe-library-heading">
         <header>
-          <div><small>04 / VERSION VAULT</small><h2 id="recipe-library-heading">全局配方版本库</h2></div>
+          <div><small>第四步 · 版本与复用</small><h2 id="recipe-library-heading">全局配方版本库</h2></div>
           <span>{recipes ? `${recipes.total} 个配方系列` : '正在读取'}</span>
         </header>
         <p>每次保存都会形成不可变版本。先打开具体版本看清规则，再决定编配新版本或装入当前作品。</p>
@@ -823,7 +942,6 @@ function ProjectWritingPatternRecipePage({
                   <span>{lifecycleLabel(recipe.lifecycle_state)}</span>
                 </header>
                 <p>{recipe.latest_version.description || '没有补充说明。'}</p>
-                <small>内容指纹 {shortHash(recipe.latest_version.content_sha256)}</small>
                 <button
                   type="button"
                   disabled={libraryBusy !== null}
@@ -871,8 +989,6 @@ function ProjectWritingPatternRecipePage({
                 <header><div><small>不可变版本 {selectedVersion.version}</small><h3>{selectedVersion.name}</h3></div><span>{selectedVersion.source_work_count} 本来源</span></header>
                 <p>{selectedVersion.description || '没有补充说明。'}</p>
                 <dl>
-                  <div><dt>内容指纹</dt><dd>{shortHash(selectedVersion.content_sha256)}</dd></div>
-                  <div><dt>来源快照</dt><dd>{shortHash(selectedVersion.source_snapshot_sha256)}</dd></div>
                   <div><dt>安全依据</dt><dd>{selectedVersion.safety_basis === 'source_verified' ? '来源已核验' : '仅抽象谱系'}</dd></div>
                   <div><dt>冲突决定</dt><dd>{selectedVersion.conflict_decisions.length}</dd></div>
                 </dl>
@@ -880,9 +996,9 @@ function ProjectWritingPatternRecipePage({
                   {selectedVersion.sources.map((source) => (
                     <section key={source.entry_key}>
                       <small>{craftDimensionLabels[source.dimension]} · {purposeLabels[source.purpose]} · {strategyLabels[source.strategy]}</small>
-                      <strong>{source.pattern_name}</strong>
-                      <p>{source.transferable_rule}</p>
-                      <p className="recipe-risk">风险：{source.adaptation_risk}</p>
+                      <strong>{craftName(source.pattern_name, source.dimension)}</strong>
+                      <p>{craftText(source.transferable_rule)}</p>
+                      <p className="recipe-risk">风险：{craftText(source.adaptation_risk)}</p>
                     </section>
                   ))}
                 </div>
@@ -903,18 +1019,20 @@ function ProjectWritingPatternRecipePage({
 
             {reusePreview ? (
               <section className="recipe-reuse-preview" aria-labelledby="recipe-reuse-heading">
-                <header><div><small>PROJECT SNAPSHOT</small><h3 id="recipe-reuse-heading">即将生成项目模式快照</h3></div><span>{reusePreview.model_safe_profile.rules.length} 条安全规则</span></header>
+                <header><div><small>装入预览</small><h3 id="recipe-reuse-heading">即将生成项目模式快照</h3></div><span>{reusePreview.model_safe_profile.rules.length} 条安全规则</span></header>
                 <p>绑定选题版本 {reusePreview.topic_revision}，仅把下列抽象规则送入后续创作上下文。</p>
                 <ul>
                   {reusePreview.model_safe_profile.rules.map((rule) => (
                     <li key={`${rule.source_content_sha256}:${rule.dimension}:${rule.name}`}>
-                      <strong>{rule.name}</strong>
+                      <strong>{craftName(rule.name, rule.dimension)}</strong>
                       <span>{craftDimensionLabels[rule.dimension]} · 权重 {(rule.weight_basis_points / 100).toFixed(0)}%</span>
                     </li>
                   ))}
                 </ul>
-                <small>模式指纹 {shortHash(reusePreview.profile_fingerprint_sha256)} · 预览 {shortHash(reusePreview.preview_sha256)}</small>
-                <button type="button" disabled={busy !== null} onClick={() => { void confirmReuse() }}>{busy === 'reuse' ? '正在装入…' : '确认装入为当前模式'}</button>
+                <InstallAction key={activeKey + reusePreview.preview_sha256} active={activeProfile} oldRules={oldRules}
+                  disabled={!profiles || busy !== null || libraryBusy !== null}
+                  label={busy === 'reuse' ? '正在装入…' : '确认装入为当前模式'}
+                  onInstall={() => { void confirmReuse() }} />
               </section>
             ) : null}
           </aside>
@@ -923,11 +1041,11 @@ function ProjectWritingPatternRecipePage({
 
       <section className="recipe-profile" aria-labelledby="recipe-profile-heading">
         <header>
-          <div><small>PROJECT PROFILE</small><h2 id="recipe-profile-heading">当前写作模式</h2></div>
+          <div><small>作品配方</small><h2 id="recipe-profile-heading">当前写作模式</h2></div>
           <span>{profileDetail ? lifecycleLabel(profileDetail.lifecycle_state) : '尚未装入'}</span>
         </header>
         <p>项目快照只保留抽象可迁移规则，并固定绑定作者已确认的选题版本。</p>
-        {profiles === null ? <p role="status">正在读取项目模式快照…</p> : null}
+        {profiles === null ? <p role="status">{profilesFailed ? '无法确认当前模式，请刷新后再装入。' : '正在读取项目模式快照…'}</p> : null}
         {profiles && profiles.length > 0 ? (
           <nav className="recipe-profile-history" aria-label="项目模式历史">
             {profiles.map((profile) => (
@@ -937,7 +1055,7 @@ function ProjectWritingPatternRecipePage({
                 disabled={libraryBusy !== null}
                 data-selected={profileDetail?.id === profile.id}
                 onClick={() => { void openProfile(profile.id) }}
-              >选题 v{profile.topic_revision} · {lifecycleLabel(profile.lifecycle_state)} · {shortHash(profile.profile_fingerprint_sha256)}</button>
+              >选题版本 {profile.topic_revision} · {lifecycleLabel(profile.lifecycle_state)}</button>
             ))}
           </nav>
         ) : null}
@@ -945,22 +1063,19 @@ function ProjectWritingPatternRecipePage({
         {profileDetail ? (
           <article className="recipe-profile-detail" data-current={profileDetail.is_current}>
             <header>
-              <div><small>选题版本 {profileDetail.topic_revision} · 编译器 {profileDetail.compiler_version}</small><h3>模式快照 {shortHash(profileDetail.profile_fingerprint_sha256)}</h3></div>
+              <div><small>选题版本 {profileDetail.topic_revision}</small><h3>写作规则快照</h3></div>
               <span>{profileDetail.is_current ? '与当前选题一致' : '依据已变化'}</span>
             </header>
             <dl>
-              <div><dt>配方指纹</dt><dd>{shortHash(profileDetail.recipe_content_sha256)}</dd></div>
-              <div><dt>选题指纹</dt><dd>{shortHash(profileDetail.topic_content_sha256)}</dd></div>
-              <div><dt>来源快照</dt><dd>{shortHash(profileDetail.source_snapshot_sha256)}</dd></div>
               <div><dt>安全规则</dt><dd>{profileDetail.model_safe_profile.rules.length}</dd></div>
             </dl>
             <div className="recipe-profile-rules">
               {profileDetail.model_safe_profile.rules.map((rule) => (
                 <section key={`${rule.source_content_sha256}:${rule.dimension}:${rule.name}`}>
                   <small>{craftDimensionLabels[rule.dimension]} · {strategyLabels[rule.strategy]} · {(rule.weight_basis_points / 100).toFixed(0)}%</small>
-                  <strong>{rule.name}</strong>
-                  <p>{rule.transferable_rule}</p>
-                  <p className="recipe-risk">风险：{rule.adaptation_risk}</p>
+                  <strong>{craftName(rule.name, rule.dimension)}</strong>
+                  <p>{craftText(rule.transferable_rule)}</p>
+                  <p className="recipe-risk">风险：{craftText(rule.adaptation_risk)}</p>
                 </section>
               ))}
             </div>

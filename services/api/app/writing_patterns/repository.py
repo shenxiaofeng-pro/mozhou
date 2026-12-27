@@ -11,7 +11,7 @@ from app.repository import now_iso
 from app.writing_patterns.compiler import (
     WRITING_PATTERN_COMPILER_VERSION,
     canonical_json,
-    canonical_sha256,
+    fingerprint_profile,
     recipe_content_sha256,
     recipe_source_snapshot_sha256,
 )
@@ -19,6 +19,7 @@ from app.writing_patterns.models import (
     AppliedWritingPatternConflictDecision,
     ModelSafeWritingPatternProfile,
     RecipeSourceSnapshot,
+    ReplaceActiveProfile,
     UpdateWritingPatternLifecycleRequest,
     WritingPatternConflict,
     WritingPatternConflictDecisionInput,
@@ -354,6 +355,8 @@ class WritingPatternRepository:
         self,
         project_id: str,
         preview: WritingPatternProfilePreview,
+        *,
+        replace_active: ReplaceActiveProfile | None = None,
     ) -> tuple[WritingPatternProfileVersion, bool]:
         timestamp = now_iso()
         profile_version_id = str(uuid4())
@@ -401,6 +404,24 @@ class WritingPatternRepository:
                 """,
                 (project_id, preview.profile_fingerprint_sha256),
             ).fetchone()
+            if replace_active is not None and existing is None:
+                # Only switch the exact mode the author reviewed. The insert and
+                # its integrity check below must succeed in this same transaction.
+                changed = connection.execute(
+                    """
+                    UPDATE project_writing_pattern_profiles
+                    SET lifecycle_state = 'archived', lifecycle_revision = lifecycle_revision + 1,
+                        updated_at = ?
+                    WHERE project_id = ? AND profile_version_id = ?
+                      AND lifecycle_state = 'active' AND lifecycle_revision = ?
+                    """,
+                    (
+                        timestamp, project_id, str(replace_active.profile_id),
+                        replace_active.expected_lifecycle_revision,
+                    ),
+                )
+                if changed.rowcount != 1:
+                    raise WritingPatternError("stale_lifecycle_revision")
             if existing is not None:
                 if existing["lifecycle_state"] == WritingPatternLifecycleState.ACTIVE.value:
                     existing_id = str(existing["id"])
@@ -459,7 +480,12 @@ class WritingPatternRepository:
                     (link_id, project_id, profile_version_id, timestamp, timestamp),
                 )
                 existing_id = profile_version_id
-        return self.get_profile(project_id, existing_id), existing is None
+            row = self._profile_row(
+                connection, project_id, profile_version_id=existing_id, active_only=True
+            )
+            if row is None:
+                raise WritingPatternNotFoundError("profile_not_found")
+            return self._profile(row), existing is None
 
     def get_active_profile(self, project_id: str) -> WritingPatternProfileVersion:
         with self.database.connect() as connection:
@@ -505,7 +531,8 @@ class WritingPatternRepository:
                        l.updated_at AS link_updated_at,
                        d.revision AS current_topic_revision,
                        d.confirmed_revision AS current_confirmed_revision,
-                       rv.content_sha256 AS current_recipe_content_sha256
+                       rv.name AS recipe_name, json_array_length(p.profile_json, '$.rules') AS rule_count,
+                   rv.content_sha256 AS current_recipe_content_sha256
                 FROM writing_pattern_profile_versions p
                 JOIN project_writing_pattern_profiles l ON l.profile_version_id = p.id
                 LEFT JOIN topic_decisions d ON d.project_id = p.project_id
@@ -818,6 +845,7 @@ class WritingPatternRepository:
                    l.updated_at AS link_updated_at,
                    d.revision AS current_topic_revision,
                    d.confirmed_revision AS current_confirmed_revision,
+                   rv.name AS recipe_name, json_array_length(p.profile_json, '$.rules') AS rule_count,
                    rv.content_sha256 AS current_recipe_content_sha256
             FROM writing_pattern_profile_versions p
             JOIN project_writing_pattern_profiles l ON l.profile_version_id = p.id
@@ -833,6 +861,8 @@ class WritingPatternRepository:
     @classmethod
     def _profile_summary(cls, row: Row) -> WritingPatternProfileSummary:
         return WritingPatternProfileSummary(
+            recipe_name=str(row["recipe_name"]),
+            rule_count=int(row["rule_count"]),
             id=str(row["id"]),
             project_id=str(row["project_id"]),
             recipe_version_id=str(row["recipe_version_id"]),
@@ -860,9 +890,7 @@ class WritingPatternRepository:
         profile = ModelSafeWritingPatternProfile.model_validate(
             json.loads(str(row["profile_json"]))
         )
-        if canonical_sha256(profile.model_dump(mode="json")) != row[
-            "profile_fingerprint_sha256"
-        ]:
+        if fingerprint_profile(profile) != row["profile_fingerprint_sha256"]:
             raise WritingPatternError("profile_content_hash_mismatch")
         if (
             profile.compiler_version != row["compiler_version"]

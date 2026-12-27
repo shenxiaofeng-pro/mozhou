@@ -5,14 +5,16 @@ import type {
   ChapterProductionOutboundPreview,
   ChapterProductionPreflightCheck,
   ChapterProductionSnapshot,
+  ContextPacket,
   Job,
   Project,
 } from '@mozhou/contracts'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { api } from '../api'
+import { checkModelSetup, connected, mockConnected, mockDisconnected } from '../modelTestHelpers'
+import { aiCredentialStore, api } from '../api'
 import { ChapterProductionDialog } from './ChapterProductionDialog'
 
 async function digest(value: string): Promise<string> {
@@ -202,19 +204,140 @@ afterEach(() => {
 })
 
 describe('ChapterProductionDialog', () => {
-  it('keeps outline fields read-only until an AI candidate can save author changes', async () => {
-    mockRestore(snapshot())
-    const previewOutline = vi.spyOn(api, 'previewChapterProductionOutline').mockResolvedValue(preview)
+  beforeEach(mockConnected)
+
+  it('opens an old empty round on the saved outline and goes straight to draft confirmation', async () => {
+    const old = snapshot()
+    old.production.base_chapter_content_sha256 = await digest(chapter.content)
+    mockRestore(old)
+    const saved = outline()
+    saved.current_version = {
+      ...saved.current_version, operation: 'author_edit', source_job_id: null,
+      content: { ...outlineContent, scene_beats: [] },
+    }
+    const open = vi.spyOn(api, 'createChapterProduction').mockResolvedValue(snapshot({ outlines: [saved] }))
+    const guard = {
+      outline_candidate_id: saved.id, expected_outline_revision: 0,
+      expected_outline_content_sha256: saved.current_version.content_sha256,
+    }
+    vi.spyOn(api, 'checkChapterProductionPreflight').mockResolvedValue({
+      id: 'check', production_id: saved.production_id, outline_candidate_id: saved.id,
+      outline_version_id: saved.current_version.id, outline_revision: 0,
+      outline_content_sha256: saved.current_version.content_sha256, reader_promise: true,
+      opening_hook: true, state_change: true, emotional_payoff: true, ending_cliffhanger: true,
+      missing_fields: [], passed: true, created_at: project.created_at,
+    })
+    const draft = vi.spyOn(api, 'previewChapterProductionDraft').mockResolvedValue({ ...preview, purpose: 'draft' })
+    const brief = vi.spyOn(api, 'previewChapterProductionOutline').mockResolvedValue(preview)
+    const start = vi.spyOn(api, 'startChapterProductionDraftJob')
+    const startBrief = vi.spyOn(api, 'startChapterProductionOutlineJob')
+    const save = vi.spyOn(api, 'updateChapterProductionOutline')
     render(<ChapterProductionDialog project={project} chapter={chapter} onClose={vi.fn()}
       onChapterChanged={vi.fn()} onOpenTaskCenter={vi.fn()} />)
+    await userEvent.click(await screen.findByRole('button', { name: '生成本章候选' }))
+    expect(open).toHaveBeenCalledWith(project.id, chapter.id, {
+      expected_chapter_revision: chapter.revision, expected_chapter_content_sha256: await digest(chapter.content),
+    })
+    expect(api.checkChapterProductionPreflight).toHaveBeenCalledWith('production-1', saved.id, guard)
+    expect(draft).toHaveBeenCalledWith('production-1', expect.objectContaining(guard))
+    expect(await screen.findByText(/起草本章正文候选/)).toBeVisible()
+    expect(screen.getByRole('heading', { name: '发送前确认' })).toHaveFocus()
+    expect(brief).not.toHaveBeenCalled()
+    expect(startBrief).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+    expect(save).not.toHaveBeenCalled()
+  })
+
+  it('uses the restarted outline even when the previous candidate differed from the saved plan', async () => {
+    const stale = outline()
+    stale.current_version.content = { ...outlineContent, opening_hook: '旧候选的开篇' }
+    mockRestore(snapshot({ baseRevision: 2, outlines: [stale] }))
+    const next = snapshot({ outlines: [outline()] })
+    next.production.id = 'production-2'
+    vi.spyOn(api, 'getChapter').mockResolvedValue(chapter)
+    vi.spyOn(api, 'restartChapterProduction').mockResolvedValue(next)
+    const props = { project, chapter, onClose: vi.fn(), onChapterChanged: vi.fn(), onOpenTaskCenter: vi.fn() }
+    const view = render(<ChapterProductionDialog {...props} />)
     const hook = await screen.findByRole('textbox', { name: '开篇钩子' })
+    expect(hook).toHaveValue('旧候选的开篇')
+    fireEvent.change(hook, { target: { value: '尚未保存的旧开篇' } })
+    await userEvent.click(screen.getByRole('button', { name: '刷新正文并重新检查' }))
+    expect(screen.getByLabelText('开篇钩子')).toHaveValue(chapter.opening_hook)
+    expect(screen.getByLabelText<HTMLTextAreaElement>('旧候选作者编辑恢复副本').value).toContain('尚未保存的旧开篇')
+    vi.mocked(api.getCurrentChapterProduction).mockResolvedValue(next)
+    view.rerender(<ChapterProductionDialog {...props} chapter={{ ...chapter }} />)
+    expect(await screen.findByLabelText('开篇钩子')).toHaveValue(chapter.opening_hook)
+  })
+
+  it('stacks model setup over production and returns to the same unsaved intent', async () => {
+    mockRestore(snapshot())
+    mockDisconnected()
+    const previewOutline = vi.spyOn(api, 'previewChapterProductionOutline')
+    const onClose = vi.fn()
+    render(<ChapterProductionDialog project={project} chapter={{ ...chapter, emotional_payoff: '' }} onClose={onClose}
+      onChapterChanged={vi.fn()} onOpenTaskCenter={vi.fn()} />)
+    const intent = await screen.findByRole('textbox', { name: '本章创作意图（可选）' })
+    await userEvent.type(intent, '开场更紧张')
+    await checkModelSetup()
+    expect(intent).toHaveValue('开场更紧张')
+    expect(onClose).not.toHaveBeenCalled()
+    expect(previewOutline).not.toHaveBeenCalled()
+  })
+
+  it('returns from activation to the same production intent and still requires a separate preview and confirmation', async () => {
+    mockRestore(snapshot())
+    mockDisconnected()
+    const user = userEvent.setup()
+    const profile = {
+      id: 'fixture-profile', name: '章纲线路', model: 'fixture-model', provider: 'openai_compatible' as const,
+      base_url: 'https://api.deepseek.com', revision: 2, created_at: '', updated_at: '',
+      capabilities: { structured_output: true, usage: true, streaming: false, server_cancellation: false },
+      input_cost_microusd_per_million: null, output_cost_microusd_per_million: null,
+    }
+    vi.mocked(api.listAiProfiles).mockResolvedValue([profile])
+    vi.spyOn(aiCredentialStore, 'storeAndActivate').mockImplementation(async (profileId) => {
+      vi.mocked(api.getAiStatus).mockResolvedValue({ ...connected, profile_name: profile.name })
+      return { profileId, stored: true, active: true }
+    })
+    const inspect = vi.spyOn(api, 'previewChapterProductionOutline').mockResolvedValue(preview)
+    const submit = vi.spyOn(api, 'startChapterProductionOutlineJob')
+    render(<ChapterProductionDialog project={project} chapter={{ ...chapter, emotional_payoff: '' }} onClose={vi.fn()}
+      onChapterChanged={vi.fn()} onOpenTaskCenter={vi.fn()} />)
+    const intent = await screen.findByRole('textbox', { name: '本章创作意图（可选）' })
+    await user.type(intent, '写好第一次见面')
+    const trigger = await screen.findByRole('button', { name: '先连接 AI 模型' })
+    await user.click(trigger)
+    await screen.findByDisplayValue(profile.name)
+    await user.type(screen.getByLabelText('模型 API Key'), 'fixture-key')
+    await user.click(screen.getByRole('button', { name: '保存并启用' }))
+    await user.click(await screen.findByRole('button', { name: '返回继续创作' }))
+    expect(intent).toHaveValue('写好第一次见面')
+    expect(trigger).toHaveFocus()
+    expect(trigger).toHaveAccessibleName('先拟本章章纲')
+    expect(inspect).not.toHaveBeenCalled()
+    await user.click(trigger)
+    expect(inspect).toHaveBeenCalledWith('production-1', expect.objectContaining({ author_intent: '写好第一次见面' }))
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  it('keeps outline fields read-only until an AI candidate can save author changes', async () => {
+    mockRestore(snapshot())
+    const create = vi.spyOn(api, 'createChapterProduction')
+    const previewOutline = vi.spyOn(api, 'previewChapterProductionOutline').mockResolvedValue(preview)
+    render(<ChapterProductionDialog project={project} chapter={{ ...chapter, emotional_payoff: '  ' }} initialFocus="outline" onClose={vi.fn()}
+      onChapterChanged={vi.fn()} onOpenTaskCenter={vi.fn()} />)
+    const hook = await screen.findByRole('textbox', { name: '开篇钩子' })
+    await waitFor(() => expect(screen.getByRole('button', { name: '先拟本章章纲' })).toHaveFocus())
     await userEvent.type(hook, '不能静默丢失的章纲修改')
     expect(hook).toHaveValue(chapter.opening_hook)
     expect(hook).toHaveAttribute('readonly')
     expect(screen.getByText('先生成 AI 章纲候选，再在这里调整并保存。补充要求请填写上方“本章创作意图”。')).toBeVisible()
     await userEvent.type(screen.getByRole('textbox', { name: '本章创作意图（可选）' }), '让开场更紧张')
-    await userEvent.click(screen.getByRole('button', { name: '生成本章候选' }))
+    expect(create).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: '生成本章候选' })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '先拟本章章纲' }))
     expect(previewOutline).toHaveBeenCalledWith('production-1', expect.objectContaining({ author_intent: '让开场更紧张' }))
+    expect(await screen.findByText(/拟定本章章纲候选/)).toBeVisible()
   })
 
   it('lets an old production close, reopen and enter the task center without treating conflict as a request', async () => {
@@ -224,7 +347,7 @@ describe('ChapterProductionDialog', () => {
     const props = { project, chapter, onClose, onOpenTaskCenter, onChapterChanged: vi.fn() }
     const first = render(<ChapterProductionDialog {...props} />)
     expect(await screen.findByRole('button', { name: '刷新正文并重新检查' })).toBeVisible()
-    expect(screen.getByRole('button', { name: '生成本章候选' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '先拟本章章纲' })).toBeDisabled()
     expect(screen.queryByText('正在生成候选…')).not.toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: '关闭单章生产工作台' }))
     expect(onClose).toHaveBeenCalledOnce()
@@ -342,7 +465,7 @@ describe('ChapterProductionDialog', () => {
     expect(screen.getByRole('textbox', { name: '当前正式正文' })).toHaveValue(chapter.content)
   })
 
-  it('previews the immutable bound outline and only opts in after the author confirms', async () => {
+  it('offers only missing fields by default and previews the immutable bound outline before adoption', async () => {
     const sourceOutline = outline()
     sourceOutline.current_version.content = { ...outlineContent, opening_hook: '正文真正绑定的旧钩子' }
     const changedOutline = outline()
@@ -361,14 +484,33 @@ describe('ChapterProductionDialog', () => {
     expect(within(confirmation).getByText('正文真正绑定的旧钩子', { selector: 'dd' })).toBeVisible()
     expect(within(confirmation).queryByText('后来改写的新钩子')).not.toBeInTheDocument()
     expect(within(confirmation).getByText(chapter.state_change)).toBeVisible()
-    const checkbox = within(confirmation).getByRole('checkbox', { name: /同时用绑定章纲补全/ })
-    expect(checkbox).not.toBeChecked()
-    await userEvent.click(checkbox)
+    const checkbox = screen.getByRole('checkbox', { name: /同时用绑定章纲补全/ })
+    expect(checkbox).toBeChecked()
+    expect(screen.getByText(/将补全：开篇钩子。已有内容不会覆盖/)).toBeVisible()
+    expect(adopt).not.toHaveBeenCalled()
     await userEvent.click(screen.getByRole('button', { name: '确认采用这份候选' }))
     expect(adopt).toHaveBeenCalledWith('production-1', 'candidate-1', expect.objectContaining({
       mode: 'whole', adopt_bound_outline: true, expected_chapter_revision: chapter.revision,
     }))
     expect(await screen.findByText('模拟写入失败，保留候选')).toBeVisible()
+  })
+
+  it('lets the author decline filling blanks without opening the outline preview', async () => {
+    mockRestore(snapshot({ outlines: [outline()], candidates: [candidate()] }))
+    const adopt = vi.spyOn(api, 'adoptChapterProductionCandidate').mockRejectedValue(new Error('保留本次选择'))
+    render(<ChapterProductionDialog project={project} chapter={{ ...chapter, opening_hook: ' ', emotional_payoff: '' }}
+      onClose={vi.fn()} onChapterChanged={vi.fn()} onOpenTaskCenter={vi.fn()} />)
+    const fill = await screen.findByRole('checkbox', { name: /同时用绑定章纲补全/ })
+    expect(fill).toBeVisible()
+    expect(fill).toBeChecked()
+    expect(screen.getByText(/将补全：开篇钩子、情绪回报。/)).toBeVisible()
+    expect(adopt).not.toHaveBeenCalled()
+    await userEvent.click(fill)
+    await userEvent.click(screen.getByRole('button', { name: '确认采用这份候选' }))
+    expect(adopt).toHaveBeenCalledWith('production-1', 'candidate-1', expect.objectContaining({
+      mode: 'whole', adopt_bound_outline: false,
+    }))
+    expect(adopt.mock.calls[0][2]).not.toHaveProperty('author_bound_outline_fill')
   })
 
   it('allows explicit author shortening of a bound outline empty field without another generation', async () => {
@@ -385,8 +527,11 @@ describe('ChapterProductionDialog', () => {
     expect(field).toHaveValue('悬'.repeat(301))
     expect(screen.queryByRole('textbox', { name: '作者补全状态变化' })).not.toBeInTheDocument()
     const optIn = screen.getByRole('checkbox', { name: '整章采用时，同时用绑定章纲补全正式章纲空项' })
-    expect(optIn).not.toBeChecked()
-    expect(optIn).toBeDisabled()
+    expect(optIn).toBeChecked()
+    expect(optIn).toBeEnabled()
+    expect(screen.getByRole('button', { name: '确认采用这份候选' })).toBeDisabled()
+    await userEvent.click(optIn)
+    expect(screen.getByRole('button', { name: '确认采用这份候选' })).toBeEnabled()
     await userEvent.clear(field)
     await userEvent.type(field, '作者确认：名单提前公布。')
     expect(optIn).not.toBeChecked()
@@ -414,7 +559,7 @@ describe('ChapterProductionDialog', () => {
     })
     mockRestore(restored)
     vi.spyOn(api, 'getChapter').mockResolvedValue(chapter)
-    const next = snapshot({ outlines: restored.outlines })
+    const next = snapshot({ outlines: [outline()] })
     next.production.id = 'production-2'
     const restart = vi.spyOn(api, 'restartChapterProduction').mockResolvedValue(next)
     const onChapterChanged = vi.fn()
@@ -433,24 +578,25 @@ describe('ChapterProductionDialog', () => {
     const oldJob = job({ state, current_step: '旧轮次的任务记录' })
     mockRestore(snapshot({ baseRevision: 2 }), [oldJob])
     vi.spyOn(api, 'getJob').mockResolvedValue({ ...oldJob, chunks: [], attempts: [], artifacts: [], events: [] })
-    const next = snapshot()
+    const next = snapshot({ outlines: [outline()] })
     next.production.id = 'production-2'
     vi.mocked(api.getChapterProductionRecoverableJob).mockImplementation(async (id) => id === 'production-1' ? oldJob : null)
     vi.spyOn(api, 'getChapter').mockResolvedValue(chapter)
     vi.spyOn(api, 'restartChapterProduction').mockResolvedValue(next)
     const props = { project, chapter, onClose: vi.fn(), onChapterChanged: vi.fn(), onOpenTaskCenter: vi.fn() }
     const view = render(<ChapterProductionDialog {...props} />)
-    expect(await screen.findByText('旧轮次的任务记录')).toBeVisible()
+    const oldStatus = state === 'failed' ? '任务失败' : '旧轮次的任务记录'
+    expect(await screen.findByText(oldStatus)).toBeVisible()
     await userEvent.click(screen.getByRole('button', { name: '刷新正文并重新检查' }))
     await screen.findByText('已按最新正文开启新一轮；旧轮次和候选仍保留，作者编辑可从下方恢复。')
     vi.mocked(api.getCurrentChapterProduction).mockResolvedValue(next)
     view.rerender(<ChapterProductionDialog {...props} chapter={{ ...chapter }} />)
     await waitFor(() => expect(api.getChapterProductionRecoverableJob).toHaveBeenCalledWith('production-2'))
-    expect(screen.queryByText('旧轮次的任务记录')).not.toBeInTheDocument()
+    expect(screen.queryByText(oldStatus)).not.toBeInTheDocument()
     view.unmount()
     render(<ChapterProductionDialog {...props} />)
     expect(await screen.findByRole('button', { name: '生成本章候选' })).toBeEnabled()
-    expect(screen.queryByText('旧轮次的任务记录')).not.toBeInTheDocument()
+    expect(screen.queryByText(oldStatus)).not.toBeInTheDocument()
     expect(api.listJobs).not.toHaveBeenCalled()
   })
 
@@ -486,7 +632,7 @@ describe('ChapterProductionDialog', () => {
   })
 
   it('restores server state, traps keyboard focus, makes the background inert and returns on Escape', async () => {
-    mockRestore(snapshot())
+    mockRestore(snapshot({ outlines: [outline()] }))
     const onClose = vi.fn()
     const user = userEvent.setup()
     render(
@@ -510,8 +656,9 @@ describe('ChapterProductionDialog', () => {
     expect(onClose).toHaveBeenCalledOnce()
   })
 
-  it('shows an immutable outbound preview and does not queue work before explicit confirmation', async () => {
-    const restored = snapshot()
+  it.each(['先拟本章章纲', '让 AI 重拟章纲'])('shows an immutable preview for %s and waits for confirmation', async (button) => {
+    const regenerate = button === '让 AI 重拟章纲'
+    const restored = snapshot({ outlines: regenerate ? [outline()] : [] })
     mockRestore(restored)
     const previewOutline = vi.spyOn(api, 'previewChapterProductionOutline').mockResolvedValue(preview)
     const start = vi.spyOn(api, 'startChapterProductionOutlineJob').mockResolvedValue(job({ state: 'failed' }))
@@ -524,26 +671,68 @@ describe('ChapterProductionDialog', () => {
       profile_name: null,
     })
     const user = userEvent.setup()
-    render(<ChapterProductionDialog project={project} chapter={chapter} onClose={vi.fn()} onChapterChanged={vi.fn()} onOpenTaskCenter={vi.fn()} />)
+    render(<ChapterProductionDialog project={project} chapter={regenerate ? chapter : { ...chapter, opening_hook: '' }}
+      onClose={vi.fn()} onChapterChanged={vi.fn()} onOpenTaskCenter={vi.fn()} />)
 
-    await user.click(await screen.findByRole('button', { name: '生成本章候选' }))
+    await user.click(await screen.findByRole('button', { name: button }))
+    if (regenerate) expect(await screen.findByText(/会生成新的章纲候选，不改动已保存的正式章纲/)).toBeVisible()
     expect(previewOutline).toHaveBeenCalledWith('production-1', {
       author_intent: '',
       token_budget: 8000,
-      label: 'AI 章纲',
+      label: regenerate ? 'AI 章纲 2' : 'AI 章纲',
     })
     expect(start).not.toHaveBeenCalled()
     expect(await screen.findByRole('heading', { name: '发送前确认' })).toHaveFocus()
     expect(screen.getByText('章节计划')).toBeVisible()
-
-    await user.click(screen.getByRole('button', { name: '确认外发与费用，开始任务' }))
+    const raw = JSON.stringify({ items: ['内容'.repeat(8000), '完整清单的最后一行'] })
+    const getPacket = vi.spyOn(api, 'getContextPacket').mockResolvedValue({
+      id: preview.context_packet_id, packet_sha256: preview.context_packet_sha256, rendered_context: raw,
+    } as ContextPacket)
+    const summary = screen.getByText('查看完整发送内容')
+    expect(summary.closest('details')).not.toHaveAttribute('open')
+    const confirm = screen.getByRole('button', { name: '确认发送并开始' })
+    expect(confirm.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(getPacket).not.toHaveBeenCalled()
+    await user.click(summary)
+    expect(await screen.findByText(raw)).toBeVisible()
+    expect(getPacket).toHaveBeenCalledWith(preview.context_packet_id)
+    expect(start).not.toHaveBeenCalled()
+    await user.click(confirm)
     expect(start).toHaveBeenCalledWith('production-1', expect.objectContaining({
+      label: regenerate ? 'AI 章纲 2' : 'AI 章纲',
       context_packet_id: preview.context_packet_id,
       context_packet_sha256: preview.context_packet_sha256,
       confirm_external_processing: true,
       confirm_unknown_cost: false,
       max_estimated_cost_microusd: preview.estimated_cost_microusd,
     }))
+  })
+
+  it('separates review suggestions from the explanation for both old and new summaries', async () => {
+    const current = candidate()
+    const restored = snapshot({ outlines: [outline()], candidates: [current] })
+    restored.reviews = [{
+      id: 'review', candidate_id: current.id, candidate_version_id: current.current_version.id,
+      candidate_revision: current.current_version.revision, candidate_content_sha256: current.current_version.content_sha256,
+      source_job_id: null, created_at: project.created_at,
+      trace: {
+        ...preview, purpose: 'candidate_review', prompt_version: 'test', profile_fingerprint_sha256: null,
+      },
+      findings: [
+        { dimension: 'serial_rhythm', severity: 'warning', summary: '两章重复：钥匙出现', suggestion: '换一个开头。' },
+        { dimension: 'continuity', severity: 'info', summary: '人物状态不明。第 1 章提到老陈。', suggestion: '补齐人物状态。' },
+      ],
+    }]
+    mockRestore(restored)
+    render(<ChapterProductionDialog project={project} chapter={chapter} onClose={vi.fn()}
+      onChapterChanged={vi.fn()} onOpenTaskCenter={vi.fn()} />)
+    await userEvent.click(await screen.findByText('七维审校'))
+    expect(screen.getByText('两章重复：钥匙出现')).toBeVisible()
+    expect(screen.getByText('建议：换一个开头。')).toBeVisible()
+    expect(screen.getByText('人物状态不明。第 1 章提到老陈。')).toBeVisible()
+    expect(screen.getByText('建议：补齐人物状态。')).toBeVisible()
+    expect(screen.getAllByText('未发现问题')).toHaveLength(5)
+    expect(screen.getByText(/严重 0 · 警告 1 · 提示 1/)).toBeVisible()
   })
 
   it('repeats server preflight and never previews the draft when the current outline is blocked', async () => {
@@ -672,5 +861,15 @@ describe('ChapterProductionDialog', () => {
       expect.objectContaining({ expected_candidate_revision: 1, expected_chapter_revision: chapter.revision, mode: 'whole' }),
     )
     expect(onChapterChanged).toHaveBeenCalledWith(updatedChapter)
+    expect(api.adoptChapterProductionCandidate).toHaveBeenCalledWith('production-1', 'candidate-1',
+      expect.objectContaining({ adopt_bound_outline: false }))
+    expect(await screen.findByRole('heading', { name: /已写入第 1 章，约/ })).toHaveFocus()
+    expect(screen.getByText(/恢复到采用前的版本/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: '生成本章候选' })).not.toBeInTheDocument()
+    expect(api.getCurrentChapterProduction).toHaveBeenCalledTimes(1)
+    vi.mocked(api.getCurrentChapterProduction).mockResolvedValue(snapshot({ baseRevision: updatedChapter.revision, outlines: [outline()] }))
+    await user.click(screen.getByRole('button', { name: '再生成一轮' }))
+    expect(await screen.findByText('候选区还是空的')).toBeVisible()
+    expect(api.getCurrentChapterProduction).toHaveBeenCalledTimes(2)
   })
 })

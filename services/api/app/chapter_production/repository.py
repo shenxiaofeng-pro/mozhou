@@ -7,7 +7,7 @@ from sqlite3 import Connection, Row
 from typing import cast
 from uuid import uuid4
 
-from app.context.models import CreativeContextPurpose
+from app.context.models import ContextItemKind, ContextPacket, CreativeContextPurpose
 from app.database import Database
 from app.models import ChapterStatus, ChapterVersionSource
 from app.review.repository import ReviewRepository
@@ -89,66 +89,13 @@ class ChapterProductionRepository:
         expected_chapter_revision: int,
         expected_chapter_content_sha256: str,
     ) -> ChapterProduction:
-        timestamp = now_iso()
-        production_id = str(uuid4())
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             chapter = self._chapter_row(connection, project_id, chapter_id)
             self._require_chapter_guard(
-                chapter,
-                expected_chapter_revision,
-                expected_chapter_content_sha256,
+                chapter, expected_chapter_revision, expected_chapter_content_sha256,
             )
-            existing = connection.execute(
-                """
-                SELECT * FROM chapter_productions
-                WHERE project_id = ? AND chapter_id = ?
-                  AND base_chapter_revision = ? AND base_chapter_content_sha256 = ?
-                  AND state NOT IN ('adopted', 'rejected')
-                ORDER BY created_at DESC, id DESC LIMIT 1
-                """,
-                (
-                    project_id,
-                    chapter_id,
-                    expected_chapter_revision,
-                    expected_chapter_content_sha256,
-                ),
-            ).fetchone()
-            if existing is not None:
-                return self._parse_production(existing)
-            connection.execute(
-                """
-                INSERT INTO chapter_productions (
-                    id, project_id, chapter_id, base_chapter_revision,
-                    base_chapter_content_sha256, state, revision,
-                    current_outline_candidate_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'created', 0, NULL, ?, ?)
-                """,
-                (
-                    production_id,
-                    project_id,
-                    chapter_id,
-                    expected_chapter_revision,
-                    expected_chapter_content_sha256,
-                    timestamp,
-                    timestamp,
-                ),
-            )
-            self._append_event(
-                connection,
-                production_id=production_id,
-                event_type="production_created",
-                from_state=None,
-                to_state=ChapterProductionState.CREATED,
-                detail={
-                    "chapter_revision": expected_chapter_revision,
-                    "chapter_content_sha256": expected_chapter_content_sha256,
-                },
-                timestamp=timestamp,
-            )
-            row = self._production_row(connection, production_id)
-        assert row is not None
-        return self._parse_production(row)
+            return self._open_production(connection, chapter, expected_chapter_content_sha256)
 
     def get_current_production(self, project_id: str, chapter_id: str) -> ChapterProduction:
         """Return the latest open aggregate without repairing or materialising anything."""
@@ -176,8 +123,6 @@ class ChapterProductionRepository:
         expected_chapter_content_sha256: str,
     ) -> ChapterProduction:
         """Start on the current manuscript without rebasing or erasing old candidates."""
-        timestamp = now_iso()
-        new_id = str(uuid4())
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             previous = self._require_mutable_production(connection, production_id)
@@ -191,17 +136,35 @@ class ChapterProductionRepository:
             self._require_chapter_guard(
                 chapter, expected_chapter_revision, expected_chapter_content_sha256,
             )
-            existing = connection.execute(
-                """
-                SELECT * FROM chapter_productions
-                WHERE chapter_id = ? AND base_chapter_revision = ?
-                  AND base_chapter_content_sha256 = ?
-                  AND state NOT IN ('adopted', 'rejected')
-                """,
-                (str(chapter["id"]), expected_chapter_revision, expected_chapter_content_sha256),
-            ).fetchone()
-            if existing is not None:
-                return self._parse_production(existing)
+            return self._open_production(
+                connection, chapter, expected_chapter_content_sha256, previous=previous,
+            )
+
+    def _open_production(
+        self, connection: Connection, chapter: Row, content_sha256: str, *, previous: Row | None = None,
+    ) -> ChapterProduction:
+        """Create or reopen the guarded base within the caller's write transaction."""
+        timestamp = now_iso()
+        row = connection.execute(
+            """
+            SELECT * FROM chapter_productions
+            WHERE project_id = ? AND chapter_id = ?
+              AND base_chapter_revision = ? AND base_chapter_content_sha256 = ?
+              AND state NOT IN ('adopted', 'rejected')
+            """,
+            (chapter["project_id"], chapter["id"], chapter["revision"], content_sha256),
+        ).fetchone()
+        if row is not None and (
+            row["state"] != "created" or row["current_outline_candidate_id"] is not None
+        ):
+            return self._parse_production(row)
+
+        formal = ChapterOutline.model_validate(
+            {field: chapter[field] for field in ("title", *PREWRITE_FIELDS)}
+        )
+        formal_digest = outline_sha256(formal)
+        if row is None:
+            production_id = str(uuid4())
             connection.execute(
                 """
                 INSERT INTO chapter_productions (
@@ -211,70 +174,132 @@ class ChapterProductionRepository:
                 ) VALUES (?, ?, ?, ?, ?, 'created', 0, NULL, ?, ?)
                 """,
                 (
-                    new_id, str(previous["project_id"]), str(chapter["id"]),
-                    expected_chapter_revision, expected_chapter_content_sha256,
-                    timestamp, timestamp,
+                    production_id, chapter["project_id"], chapter["id"], chapter["revision"],
+                    content_sha256, timestamp, timestamp,
                 ),
             )
+            detail: dict[str, object] = {
+                "chapter_revision": chapter["revision"],
+                "chapter_content_sha256": content_sha256,
+                # Snapshot even a partial brief. A manuscript revision alone cannot
+                # distinguish editing the prose from changing the formal outline.
+                "formal_outline_sha256": formal_digest,
+            }
+            if previous is not None:
+                detail.update(
+                    previous_production_id=previous["id"],
+                    previous_production_revision=previous["revision"],
+                )
             self._append_event(
-                connection, production_id=new_id, event_type="production_restarted",
+                connection, production_id=production_id,
+                event_type="production_restarted" if previous is not None else "production_created",
                 from_state=None, to_state=ChapterProductionState.CREATED,
-                detail={
-                    "previous_production_id": production_id,
-                    "previous_production_revision": expected_production_revision,
-                    "chapter_revision": expected_chapter_revision,
-                    "chapter_content_sha256": expected_chapter_content_sha256,
-                },
-                timestamp=timestamp,
+                detail=detail, timestamp=timestamp,
             )
-            row = self._production_row(connection, new_id)
+            row = self._production_row(connection, production_id)
             assert row is not None
-            if previous["current_outline_candidate_id"] is not None:
-                previous_outline = self._outline_row(
-                    connection, str(previous["current_outline_candidate_id"]), production_id,
-                )
-                if previous_outline is None:
-                    raise ChapterProductionConflictError("outline_candidate_changed")
-                outline_id, version_id = str(uuid4()), str(uuid4())
-                connection.execute(
-                    """
-                    INSERT INTO chapter_outline_candidates (
-                        id, production_id, ordinal, label, state, current_revision,
-                        current_content_sha256, created_at, updated_at
-                    ) VALUES (?, ?, 1, ?, 'available', 0, ?, ?, ?)
-                    """,
-                    (
-                        outline_id, new_id, "沿用上一轮章纲",
-                        str(previous_outline["content_sha256"]), timestamp, timestamp,
-                    ),
-                )
-                connection.execute(
-                    """
-                    INSERT INTO chapter_outline_candidate_versions (
-                        id, candidate_id, revision, content_json, content_sha256,
-                        operation, parent_version_id, created_at
-                    ) VALUES (?, ?, 0, ?, ?, 'author_edit', ?, ?)
-                    """,
-                    (
-                        version_id, outline_id, str(previous_outline["content_json"]),
-                        str(previous_outline["content_sha256"]),
-                        str(previous_outline["version_id"]), timestamp,
-                    ),
-                )
-                connection.execute(
-                    "UPDATE chapter_productions SET current_outline_candidate_id = ? WHERE id = ?",
-                    (outline_id, new_id),
-                )
-                self._transition(
-                    connection, row, ChapterProductionState.OUTLINE_READY, "outline_carried_forward",
-                    {
-                        "outline_candidate_id": outline_id,
-                        "outline_version_id": version_id,
-                        "previous_outline_version_id": str(previous_outline["version_id"]),
-                    },
-                    timestamp,
-                )
-                row = self._production_row(connection, new_id)
+
+        parent_id = None
+        outline = formal
+        if (
+            previous is not None and previous["current_outline_candidate_id"] is not None
+            and self._base_outline_digest(connection, previous) == formal_digest
+        ):
+            prior = self._outline_row(
+                connection, previous["current_outline_candidate_id"], previous["id"],
+            )
+            if prior is None:
+                raise ChapterProductionConflictError("outline_candidate_changed")
+            outline = ChapterOutline.model_validate_json(prior["content_json"])
+            parent_id = str(prior["version_id"])
+        elif not all(getattr(formal, field) for field in PREWRITE_FIELDS):
+            return self._parse_production(row)
+
+        return self._carry_outline(connection, row, outline, parent_id, timestamp)
+
+    @staticmethod
+    def _base_outline_digest(connection: Connection, production: Row) -> str | None:
+        baseline = connection.execute(
+            """
+            SELECT json_extract(detail_json, '$.formal_outline_sha256')
+            FROM chapter_production_events
+            WHERE production_id = ? AND event_type IN (
+                'production_created', 'production_restarted', 'outline_carried_forward'
+            ) AND json_extract(detail_json, '$.formal_outline_sha256') IS NOT NULL
+            ORDER BY sequence LIMIT 1
+            """,
+            (production["id"],),
+        ).fetchone()
+        if baseline is not None:
+            return str(baseline[0])
+
+        # Older rounds predate the event fingerprint. Only a brief packet at
+        # that revision contains the formal plan (a draft packet uses a candidate).
+        packet = connection.execute(
+            """
+            SELECT packet_json FROM context_packets
+            WHERE chapter_id = ? AND chapter_revision = ? AND purpose = 'brief'
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (production["chapter_id"], production["base_chapter_revision"]),
+        ).fetchone()
+        # With neither source we cannot establish that the old candidate is current.
+        if packet is None:
+            return None
+        try:
+            frozen = ContextPacket.model_validate_json(packet[0])
+            for item in frozen.items:
+                if item.kind == ContextItemKind.CURRENT_CHAPTER:
+                    fields = json.loads(item.content)
+                    return outline_sha256(ChapterOutline.model_validate(
+                        {key: fields[key] for key in ("title", *PREWRITE_FIELDS)}
+                    ))
+        except (KeyError, TypeError, ValueError):
+            return None
+        return None
+
+    def _carry_outline(
+        self, connection: Connection, production: Row, outline: ChapterOutline,
+        parent_id: str | None, timestamp: str,
+    ) -> ChapterProduction:
+        production_id = str(production["id"])
+        outline_id, version_id = str(uuid4()), str(uuid4())
+        digest = outline_sha256(outline)
+        label = "沿用上一轮章纲" if parent_id else "沿用本章正式章纲"
+        connection.execute(
+            """
+            INSERT INTO chapter_outline_candidates (
+                id, production_id, ordinal, label, state, current_revision,
+                current_content_sha256, created_at, updated_at
+            ) VALUES (?, ?, 1, ?, 'available', 0, ?, ?, ?)
+            """,
+            (outline_id, production_id, label, digest, timestamp, timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO chapter_outline_candidate_versions (
+                id, candidate_id, revision, content_json, content_sha256,
+                operation, parent_version_id, created_at
+            ) VALUES (?, ?, 0, ?, ?, 'author_edit', ?, ?)
+            """,
+            (version_id, outline_id, outline.model_dump_json(), digest, parent_id, timestamp),
+        )
+        connection.execute(
+            "UPDATE chapter_productions SET current_outline_candidate_id = ? WHERE id = ?",
+            (outline_id, production_id),
+        )
+        detail: dict[str, object] = {
+            "outline_candidate_id": outline_id, "outline_version_id": version_id,
+        }
+        if parent_id:
+            detail["previous_outline_version_id"] = parent_id
+        else:
+            detail["formal_outline_sha256"] = digest
+        self._transition(
+            connection, production, ChapterProductionState.OUTLINE_READY,
+            "outline_carried_forward", detail, timestamp,
+        )
+        row = self._production_row(connection, production_id)
         assert row is not None
         return self._parse_production(row)
 

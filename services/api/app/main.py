@@ -20,6 +20,7 @@ from app.ai import (
     AiGatewayManager,
     AiNotConfiguredError,
     AiWritingService,
+    OpenAiGateway,
     ReferenceAnalysisService,
 )
 from app.archive import (
@@ -50,6 +51,8 @@ from app.beta import (
     BetaTemplate,
     CreateBetaFeedbackRequest,
 )
+from app.canon_reconciliation.reading import CanonReadingService
+from app.canon_reconciliation.reading_output import READING_WORKFLOW
 from app.canon_reconciliation.repository import (
     CanonReconciliationConflictError,
     CanonReconciliationNotFoundError,
@@ -143,6 +146,7 @@ from app.models import (
     AcknowledgeOriginalityReportRequest,
     AiChapterBriefProposal,
     AiChapterBriefRequest,
+    AiConnectionStatus,
     AiDraftRequest,
     AiStatus,
     ApplyDirectorProposalRequest,
@@ -199,7 +203,6 @@ from app.models import (
     ManuscriptImportPreview,
     MoveDirectoryNodeRequest,
     OriginalityReport,
-    Project,
     RecoveryPointSummary,
     ReferenceFilePreview,
     ReferenceFormat,
@@ -227,6 +230,7 @@ from app.models import (
     SerialDashboard,
     SetSerialDailyGoalRequest,
     SetSourceCardConfirmationRequest,
+    ShelfProject,
     SourceCard,
     SourceConfidence,
     SourceDocument,
@@ -280,6 +284,8 @@ from app.providers import (
     UpdateAiTaskDefaultRequest,
     UpdateModelProfileRequest,
 )
+from app.providers.connection import check_connection
+from app.providers.models import CheckConnectionRequest, ConnectionResult
 from app.reference_jobs import ReferenceJobService
 from app.repository import (
     InvalidChapterStateError,
@@ -508,9 +514,15 @@ def create_app(
             application.state.creative_context_service,
         )
 
+        application.state.canon_reading_service = CanonReadingService(
+            application.state.canon_reconciliation_repository, application.state.review_service,
+        )
+
         def handle_review_job(context: JobExecutionContext, job: Job) -> None:
             if application.state.canon_reconciliation_service.handles(job):
                 application.state.canon_reconciliation_service.handle(context, job)
+            elif job.workflow == READING_WORKFLOW:
+                application.state.canon_reading_service.handle(context, job)
             elif application.state.chapter_production_service.handles(job):
                 application.state.chapter_production_service.handle(context, job)
             elif job.workflow == REVIEW_WORKFLOW:
@@ -1343,24 +1355,63 @@ def create_app(
     def retry_job(
         job_id: UUID,
         jobs: Annotated[JobRepository, Depends(get_job_repository)],
+        manager: Annotated[AiGatewayManager, Depends(get_ai_manager)],
     ) -> Job:
         try:
+            current = jobs.get_job(str(job_id))
+            if current.error_code == "profile_not_active":
+                profile_ready = (
+                    manager.has_profile(current.provider_profile_id)
+                    if current.provider_profile_id is not None
+                    else manager.status().configured
+                )
+                if not profile_ready:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="模型线路尚未激活，请先重新连接后再继续",
+                    )
             job = jobs.retry_job(str(job_id))
             get_job_runtime_from_repository(application, jobs).wake()
             return job
         except JobNotFoundError as error:
             raise HTTPException(status_code=404, detail="任务不存在") from error
         except JobRequiresNewPreflightError as error:
+            if current.workflow == READING_WORKFLOW:
+                raise HTTPException(
+                    status_code=409, detail="请回到定稿章节重新确认通读内容",
+                ) from error
             raise HTTPException(
                 status_code=409,
                 detail="该拆书任务需要从写作模式工作台重新预检并提交",
             ) from error
 
-    @application.get("/api/ai/status", response_model=AiStatus)
+    @application.get(
+        "/api/ai/status", response_model=AiConnectionStatus, response_model_exclude_unset=True,
+    )
     def get_ai_status(
         manager: Annotated[AiGatewayManager, Depends(get_ai_manager)],
-    ) -> AiStatus:
-        return manager.status()
+        profiles: Annotated[ModelProfileRepository, Depends(get_model_profile_repository)],
+    ) -> AiConnectionStatus:
+        result = AiConnectionStatus(**manager.status().model_dump())
+        if not result.configured and profiles.list_profiles():
+            result.needs_key = True
+        defaults = profiles.list_task_defaults()
+        if defaults:
+            result.task_routes = {
+                route.task_type.value: manager.gateway_for(route.profile_id).status().model_copy(
+                    update={"profile_id": route.profile_id, "profile_name": route.profile_name}
+                )
+                for route in defaults
+            }
+        return result
+
+    @application.post("/api/ai/test-connection", response_model=ConnectionResult)
+    def test_ai_connection(
+        body: CheckConnectionRequest,
+        manager: Annotated[AiGatewayManager, Depends(get_ai_manager)],
+    ) -> ConnectionResult:
+        gateway = manager.gateway_for(body.profile_id) if body.profile_id else None
+        return check_connection(body, gateway.adapter if isinstance(gateway, OpenAiGateway) else None)
 
     @application.get("/api/ai/profiles", response_model=list[ModelProfile])
     def list_ai_profiles(
@@ -1437,7 +1488,7 @@ def create_app(
     ) -> ModelProfile:
         try:
             profile = profiles.update_profile(str(profile_id), body)
-            manager.unload_profile(str(profile_id))
+            manager.refresh_profile(profile)
             return profile
         except ModelProfileNotFoundError as error:
             raise HTTPException(status_code=404, detail="模型配置不存在") from error
@@ -1673,10 +1724,10 @@ def create_app(
         except (NotFoundError, TypeError, ValueError) as error:
             raise HTTPException(status_code=409, detail="正文任务尚无可用结果") from error
 
-    @application.get("/api/projects", response_model=list[Project])
+    @application.get("/api/projects", response_model=list[ShelfProject])
     def list_projects(
         repository: Annotated[ProjectRepository, Depends(get_repository)],
-    ) -> list[Project]:
+    ) -> list[ShelfProject]:
         return repository.list_projects()
 
     @application.post(

@@ -1,3 +1,4 @@
+import { authorLabel, formatCost } from './authorLabels'
 import type {
   ChapterSummary,
   ComicAiPreview,
@@ -13,6 +14,7 @@ import type {
 } from '@mozhou/contracts'
 import { useEffect, useMemo, useState } from 'react'
 
+import { ModelAction } from './ModelAction'
 import { api } from '../api'
 import { useUnsavedChangesGuard } from '../useUnsavedChangesGuard'
 import './ComicDramaWorkbenchPage.css'
@@ -63,6 +65,12 @@ function downloadBlob(blob: Blob, filename: string) {
   URL.revokeObjectURL(url)
 }
 
+function lastAvailable(chapters: ChapterSummary[], start: number) {
+  let end = start
+  while (chapters[end + 1]?.has_content) end++
+  return end
+}
+
 export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskCenter, onNavigationGuardChanged }: Props) {
   const [projects, setProjects] = useState<ComicProject[]>([])
   const [workspace, setWorkspace] = useState<ComicWorkspace | null>(null)
@@ -80,10 +88,11 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
   const [error, setError] = useState<string | null>(null)
   const [outlineDraft, setOutlineDraft] = useState<ComicEpisodeOutlineDraft | null>(null)
   const [formDirty, setFormDirty] = useState(false)
+  const firstChapter = chapters.findIndex((chapter) => chapter.has_content)
   const [form, setForm] = useState({
     title: `${project.title}·漫剧第一季`,
-    startIndex: 0,
-    endIndex: Math.min(chapters.length - 1, 9),
+    startIndex: firstChapter,
+    endIndex: Math.min(lastAvailable(chapters, firstChapter), firstChapter + 9),
     episodeCount: 8,
     duration: 90,
     aspectRatio: '9:16' as '9:16' | '16:9' | '1:1',
@@ -180,7 +189,9 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
   })
   const confirmOutlineDiscard = useUnsavedChangesGuard({ dirty: outlineDirty, busy, label: '漫剧大纲' })
   const approvedCount = workspace?.episodes.filter((item) => item.script_state === 'approved').length ?? 0
-  const selectedSourceCount = Math.max(0, form.endIndex - form.startIndex + 1)
+  const lastChapter = lastAvailable(chapters, form.startIndex)
+  const selectedSourceCount = form.startIndex < 0 || form.endIndex > lastChapter
+    ? 0 : Math.max(0, form.endIndex - form.startIndex + 1)
   const selectedAudit = useMemo(
     () => audit.filter((item) => !selectedEpisode || item.episode_id === selectedEpisode.id),
     [audit, selectedEpisode],
@@ -232,6 +243,7 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
     setBusy(true)
     setError(null)
     try {
+      if (!selectedSourceCount) return
       const sourceChapters = chapters.slice(form.startIndex, form.endIndex + 1)
       const created = await api.createComicProject(project.id, {
         title: form.title,
@@ -421,7 +433,7 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
     <main className="comic-workbench">
       <header className="comic-topbar">
         <div>
-          <small>MOZHOU · AI COMIC DRAMA</small>
+          <small>墨舟 · 剧本创作</small>
           <h1>AI 漫剧改编</h1>
           <p>《{project.title}》 · 文字剧本与制作包，不修改小说原稿</p>
         </div>
@@ -458,7 +470,7 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
       {!workspace ? (
         <section className="comic-create-sheet">
           <div className="comic-slate-heading">
-            <span>SCENE 00</span>
+            <span>改编范围</span>
             <div><small>新建改编季</small><h2>先圈定一段连续小说剧情</h2></div>
           </div>
           {projects.length ? (
@@ -473,8 +485,8 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
           ) : null}
           <fieldset className="comic-create-grid" disabled={busy} onChange={() => setFormDirty(true)}>
             <label>季名<input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /></label>
-            <label>起始章<select value={form.startIndex} onChange={(event) => setForm({ ...form, startIndex: Number(event.target.value), endIndex: Math.max(Number(event.target.value), form.endIndex) })}>{chapters.map((chapter, index) => <option key={chapter.id} value={index}>{chapter.chapter_number}. {chapter.title}</option>)}</select></label>
-            <label>结束章<select value={form.endIndex} onChange={(event) => setForm({ ...form, endIndex: Number(event.target.value) })}>{chapters.map((chapter, index) => <option key={chapter.id} value={index} disabled={index < form.startIndex}>{chapter.chapter_number}. {chapter.title}</option>)}</select></label>
+            <label>起始章<select value={form.startIndex} onChange={(event) => setForm({ ...form, startIndex: Number(event.target.value), endIndex: Math.min(lastAvailable(chapters, Number(event.target.value)), Math.max(Number(event.target.value), form.endIndex)) })}>{chapters.map((chapter, index) => <option key={chapter.id} value={index} disabled={!chapter.has_content}>{chapter.chapter_number}. {chapter.title}{!chapter.has_content && '（无正文）'}</option>)}</select></label>
+            <label>结束章<select value={form.endIndex} onChange={(event) => setForm({ ...form, endIndex: Number(event.target.value) })}>{chapters.map((chapter, index) => <option key={chapter.id} value={index} disabled={!chapter.has_content || index < form.startIndex || index > lastChapter}>{chapter.chapter_number}. {chapter.title}{!chapter.has_content && '（无正文）'}</option>)}</select></label>
             <label>目标集数<input type="number" min={1} max={100} value={form.episodeCount} onChange={(event) => setForm({ ...form, episodeCount: Number(event.target.value) })} /></label>
             <label>单集秒数<input type="number" min={30} max={300} value={form.duration} onChange={(event) => setForm({ ...form, duration: Number(event.target.value) })} /></label>
             <label>画幅<select value={form.aspectRatio} onChange={(event) => setForm({ ...form, aspectRatio: event.target.value as typeof form.aspectRatio })}><option value="9:16">9:16 竖屏</option><option value="16:9">16:9 横屏</option><option value="1:1">1:1 方屏</option></select></label>
@@ -484,14 +496,14 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
             <label className="comic-wide">作者要求<textarea value={form.requirements} onChange={(event) => setForm({ ...form, requirements: event.target.value })} /></label>
           </fieldset>
           <footer>
-            <p>已选连续 {selectedSourceCount} 章；创建时冻结章节 revision 与正文 SHA-256。</p>
+            <p>{selectedSourceCount ? `已选连续 ${selectedSourceCount} 章，创建时保留当前正文版本。无正文的章节不能改编。` : '请先写好至少一章正文，再建立改编季。'}</p>
             <button type="button" disabled={busy || !form.title.trim() || selectedSourceCount < 1} onClick={() => { void createProject() }}>建立漫剧改编季</button>
           </footer>
         </section>
       ) : (
         <div className="comic-layout">
           <aside className="comic-reel" aria-label="漫剧剧集轨">
-            <header><small>EPISODE REEL</small><h2>{workspace.project.title}</h2><p>{approvedCount} / {workspace.episodes.length || workspace.project.episode_target_count} 集剧本已批准</p></header>
+            <header><small>分集目录</small><h2>{workspace.project.title}</h2><p>{approvedCount} / {workspace.episodes.length || workspace.project.episode_target_count} 集剧本已批准</p></header>
             {workspace.episodes.length ? workspace.episodes.map((episode) => (
               <button
                 type="button"
@@ -521,7 +533,7 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
             <label className="comic-direction">本轮导演要求<textarea disabled={busy} maxLength={1000} value={authorDirection} onChange={(event) => { setAuthorDirection(event.target.value); setPreview(null) }} /></label>
 
             {!seasonVersion ? (
-              <section className="comic-empty-stage"><span>01</span><h3>把小说剧情压成一季可拍的节奏</h3><p>模型会生成季纲和完整分集候选，但不会自动批准任何一集。</p><button type="button" disabled={busy || Boolean(jobId)} onClick={() => { void inspectSeason() }}>预览季方案范围与费用</button></section>
+              <section className="comic-empty-stage"><span>01</span><h3>把小说剧情压成一季可拍的节奏</h3><p>模型会生成季纲和完整分集候选，但不会自动批准任何一集。</p><ModelAction task="comic_season_plan" type="button" disabled={busy || Boolean(jobId)} onClick={() => { void inspectSeason() }}>预览季方案范围与费用</ModelAction></section>
             ) : !workspace.episodes.length ? (
               <SeasonCard version={seasonVersion} onAdopt={() => { void adoptSeason() }} busy={busy} />
             ) : selectedEpisode && outlineVersion ? (
@@ -548,18 +560,18 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
                   )
                 ) : null}
                 {selectedEpisode.outline_state === 'candidate' ? <div className="comic-approval-bar"><span>第一道批准门 · 仅确认本集大纲</span><button type="button" disabled={busy} onClick={() => { void reviewOutline('reject') }}>退回大纲</button><button type="button" disabled={busy} className="approve" onClick={() => { void reviewOutline('approve') }}>批准大纲</button></div> : null}
-                {selectedEpisode.outline_state === 'approved' && (!scriptVersion || selectedEpisode.script_state === 'rejected') ? <section className="comic-empty-stage compact"><span>02</span><h3>{selectedEpisode.script_state === 'rejected' ? '剧本已退回，重新生成候选' : '大纲已锁定，生成完整单集剧本'}</h3><p>输出场次、可见动作、结构化对白、旁白、画面重点和资产需求。</p><button type="button" disabled={busy || Boolean(jobId)} onClick={() => { void inspectEpisode() }}>预览本集剧本范围与费用</button></section> : null}
+                {selectedEpisode.outline_state === 'approved' && (!scriptVersion || selectedEpisode.script_state === 'rejected') ? <section className="comic-empty-stage compact"><span>02</span><h3>{selectedEpisode.script_state === 'rejected' ? '剧本已退回，重新生成候选' : '大纲已锁定，生成完整单集剧本'}</h3><p>输出场次、可见动作、结构化对白、旁白、画面重点和资产需求。</p><ModelAction task="comic_episode_script" type="button" disabled={busy || Boolean(jobId)} onClick={() => { void inspectEpisode() }}>预览本集剧本范围与费用</ModelAction></section> : null}
                 {scriptVersion ? <ScriptCard version={scriptVersion} /> : null}
                 {selectedEpisode.script_state === 'candidate' && scriptVersion ? <div className="comic-approval-bar second"><span>第二道批准门 · 批准后才物化正式场次</span><button type="button" disabled={busy} onClick={() => { void reviewScript('reject') }}>退回剧本</button><button type="button" disabled={busy} className="approve" onClick={() => { void reviewScript('approve') }}>批准完整剧本</button></div> : null}
               </>
             ) : null}
 
-            {preview ? <div className="comic-cost-card"><header><strong>{previewKind === 'season' ? '季方案外发确认' : '单集剧本外发确认'}</strong><span>{preview.profile_name} · {preview.model}</span></header><p>{preview.content_scope}</p><ul>{preview.data_types.map((item) => <li key={item}>{item}</li>)}</ul><label><input type="checkbox" checked={externalConfirmed} onChange={(event) => setExternalConfirmed(event.target.checked)} />确认向当前模型线路发送上述内容；预估费用上限 {preview.estimated_cost_microusd === null ? '未知' : `US$ ${(preview.estimated_cost_microusd / 1_000_000).toFixed(4)}`}</label><button type="button" disabled={!externalConfirmed || busy || Boolean(jobId)} onClick={() => { void (previewKind === 'season' ? submitSeason() : submitEpisode()) }}>{jobId ? '任务运行中…' : '确认并创建可恢复任务'}</button></div> : null}
+            {preview ? <div className="comic-cost-card"><header><strong>{previewKind === 'season' ? '季方案外发确认' : '单集剧本外发确认'}</strong><span>{preview.profile_name} · {preview.model}</span></header><p>{preview.content_scope}</p><ul>{preview.data_types.map((item) => <li key={item}>{item}</li>)}</ul><label><input type="checkbox" checked={externalConfirmed} onChange={(event) => setExternalConfirmed(event.target.checked)} />确认向当前模型线路发送上述内容；预估费用上限 {formatCost(preview.estimated_cost_microusd)}</label><ModelAction task={previewKind === 'season' ? 'comic_season_plan' : 'comic_episode_script'} type="button" disabled={!externalConfirmed || busy || Boolean(jobId)} onClick={() => { void (previewKind === 'season' ? submitSeason() : submitEpisode()) }}>{jobId ? '任务运行中…' : '确认并创建可恢复任务'}</ModelAction></div> : null}
           </section>
 
           <aside className="comic-inspector">
-            <section><header><small>SCRIPT DOCTOR</small><h2>审校提示</h2></header>{selectedAudit.length ? selectedAudit.map((item) => <article key={`${item.code}-${item.episode_id}-${item.scene_number ?? 0}`} data-severity={item.severity}><strong>{item.scene_number ? `场 ${item.scene_number}` : `第 ${item.episode_number} 集`}</strong><p>{item.message}</p></article>) : <p className="comic-clear">当前没有结构性提示。</p>}</section>
-            <section><header><small>ASSET BIBLE</small><h2>制作资产</h2></header>{assets.length ? assets.map((asset) => <article key={`${asset.kind}-${asset.name}`}><strong>{asset.name}</strong><span>{asset.kind} · 首见第 {asset.first_episode} 集</span><p>{asset.description}</p></article>) : <p className="comic-clear">批准一集剧本后生成资产清单。</p>}</section>
+            <section><header><small>剧本检查</small><h2>审校提示</h2></header>{selectedAudit.length ? selectedAudit.map((item) => <article key={`${item.code}-${item.episode_id}-${item.scene_number ?? 0}`} data-severity={item.severity}><strong>{item.scene_number ? `场 ${item.scene_number}` : `第 ${item.episode_number} 集`}</strong><p>{item.message}</p></article>) : <p className="comic-clear">当前没有结构性提示。</p>}</section>
+            <section><header><small>拍摄准备</small><h2>制作资产</h2></header>{assets.length ? assets.map((asset) => <article key={`${asset.kind}-${asset.name}`}><strong>{asset.name}</strong><span>{authorLabel(asset.kind)} · 首见第 {asset.first_episode} 集</span><p>{asset.description}</p></article>) : <p className="comic-clear">批准一集剧本后生成资产清单。</p>}</section>
             <footer><strong>AI 生成内容</strong><p>制作包内含显式 AIGC 提示和发布前检查清单，不代替平台审核。</p></footer>
           </aside>
         </div>
@@ -570,12 +582,12 @@ export function ComicDramaWorkbenchPage({ project, chapters, onBack, onOpenTaskC
 
 function SeasonCard({ version, onAdopt, busy }: { version: ComicVersion; onAdopt: () => void; busy: boolean }) {
   const season = version.content as ComicSeasonDraft
-  return <article className="comic-season-card"><header><span>SEASON / V{version.version_number}</span><strong data-state={version.state}>{approvalLabels[version.state]}</strong></header><h3>{season.logline}</h3><dl><div><dt>主题</dt><dd>{season.theme}</dd></div><div><dt>核心欲望</dt><dd>{season.core_desire}</dd></div><div><dt>主冲突</dt><dd>{season.main_conflict}</dd></div><div><dt>改编策略</dt><dd>{season.adaptation_strategy}</dd></div></dl><ol>{season.episode_outlines.map((episode) => <li key={episode.episode_number}><span>{String(episode.episode_number).padStart(2, '0')}</span><div><strong>{episode.title}</strong><p>{episode.opening_hook} → {episode.ending_cliffhanger}</p></div></li>)}</ol>{version.state === 'candidate' ? <button type="button" disabled={busy} onClick={onAdopt}>采用季方案，建立逐集候选</button> : null}</article>
+  return <article className="comic-season-card"><header><span>季方案 · 版本 {version.version_number}</span><strong data-state={version.state}>{approvalLabels[version.state]}</strong></header><h3>{season.logline}</h3><dl><div><dt>主题</dt><dd>{season.theme}</dd></div><div><dt>核心欲望</dt><dd>{season.core_desire}</dd></div><div><dt>主冲突</dt><dd>{season.main_conflict}</dd></div><div><dt>改编策略</dt><dd>{season.adaptation_strategy}</dd></div></dl><ol>{season.episode_outlines.map((episode) => <li key={episode.episode_number}><span>{String(episode.episode_number).padStart(2, '0')}</span><div><strong>{episode.title}</strong><p>{episode.opening_hook} → {episode.ending_cliffhanger}</p></div></li>)}</ol>{version.state === 'candidate' ? <button type="button" disabled={busy} onClick={onAdopt}>采用季方案，建立逐集候选</button> : null}</article>
 }
 
 function OutlineCard({ version }: { version: ComicVersion }) {
   const outline = version.content as ComicEpisodeOutlineDraft
-  return <article className="comic-outline-card"><header><span>EPISODE OUTLINE / V{version.version_number}</span><strong data-state={version.state}>{approvalLabels[version.state]}</strong></header><h3>{outline.opening_hook}</h3><div className="comic-beat-line"><p><small>目标</small>{outline.episode_goal}</p><p><small>冲突</small>{outline.core_conflict}</p><p><small>反转</small>{outline.reversal}</p><p><small>兑现</small>{outline.emotional_payoff}</p><p><small>卡点</small>{outline.ending_cliffhanger}</p></div><footer><span>人物：{outline.cast.join('、') || '待定'}</span><span>地点：{outline.locations.join('、') || '待定'}</span></footer></article>
+  return <article className="comic-outline-card"><header><span>分集大纲 · 版本 {version.version_number}</span><strong data-state={version.state}>{approvalLabels[version.state]}</strong></header><h3>{outline.opening_hook}</h3><div className="comic-beat-line"><p><small>目标</small>{outline.episode_goal}</p><p><small>冲突</small>{outline.core_conflict}</p><p><small>反转</small>{outline.reversal}</p><p><small>兑现</small>{outline.emotional_payoff}</p><p><small>卡点</small>{outline.ending_cliffhanger}</p></div><footer><span>人物：{outline.cast.join('、') || '待定'}</span><span>地点：{outline.locations.join('、') || '待定'}</span></footer></article>
 }
 
 function OutlineEditor({ draft, onChange, busy, changed, onSave, onCancel }: {
@@ -589,7 +601,7 @@ function OutlineEditor({ draft, onChange, busy, changed, onSave, onCancel }: {
   const fields = [
     ['title', '本集标题', 120], ['opening_hook', '开场钩子', 1000],
     ['episode_goal', '本集目标', 1000], ['core_conflict', '核心冲突', 1200],
-    ['reversal', '剧情反转', 1000], ['emotional_payoff', '情绪兑现', 1000],
+    ['reversal', '剧情反转', 1000], ['emotional_payoff', '情绪回报', 1000],
     ['ending_cliffhanger', '结尾卡点', 1000], ['next_episode_promise', '下集承诺', 1000],
   ] as const
   return (
@@ -604,7 +616,7 @@ function OutlineEditor({ draft, onChange, busy, changed, onSave, onCancel }: {
           <label key={key}>{label}（每行一项）<textarea value={draft[key].join('\n')} onChange={(event) => onChange({ ...draft, [key]: event.target.value.split('\n') })} /></label>
         ))}
         <div className="comic-approval-bar">
-          <button type="button" onClick={onCancel}>取消调整</button>
+          <button className="secondary-control" type="button" onClick={onCancel}>取消调整</button>
           <button type="submit" disabled={!changed}>保存为新候选</button>
         </div>
       </fieldset>
@@ -614,5 +626,5 @@ function OutlineEditor({ draft, onChange, busy, changed, onSave, onCancel }: {
 
 function ScriptCard({ version }: { version: ComicVersion }) {
   const script = version.content as ComicEpisodeScriptDraft
-  return <section className="comic-script-card"><header><div><span>FULL SCRIPT / V{version.version_number}</span><h3>{script.title}</h3></div><strong data-state={version.state}>{approvalLabels[version.state]} · {script.estimated_seconds}s</strong></header>{script.scenes.map((scene) => <article key={scene.scene_number}><header><span>SC {String(scene.scene_number).padStart(2, '0')}</span><strong>{scene.interior_exterior} · {scene.location} · {scene.time_of_day}</strong><small>{scene.cast.join(' / ')}</small></header><p className="comic-action">{scene.action}</p><div className="comic-dialogue">{scene.dialogue.map((line, index) => <p key={`${line.character}-${index}`}><strong>{line.character}</strong>{line.emotion ? <em>{line.emotion}</em> : null}<span>{line.line}</span></p>)}</div>{scene.narration ? <blockquote>旁白：{scene.narration}</blockquote> : null}<footer><span>画面：{scene.visual_focus}</span><strong>场尾：{scene.ending_beat}</strong></footer></article>)}</section>
+  return <section className="comic-script-card"><header><div><span>分场剧本 · 版本 {version.version_number}</span><h3>{script.title}</h3></div><strong data-state={version.state}>{approvalLabels[version.state]} · {script.estimated_seconds} 秒</strong></header>{script.scenes.map((scene) => <article key={scene.scene_number}><header><span>分场 {String(scene.scene_number).padStart(2, '0')}</span><strong>{authorLabel(scene.interior_exterior)} · {scene.location} · {scene.time_of_day}</strong><small>{scene.cast.join(' / ')}</small></header><p className="comic-action">{scene.action}</p><div className="comic-dialogue">{scene.dialogue.map((line, index) => <p key={`${line.character}-${index}`}><strong>{line.character}</strong>{line.emotion ? <em>{line.emotion}</em> : null}<span>{line.line}</span></p>)}</div>{scene.narration ? <blockquote>旁白：{scene.narration}</blockquote> : null}<footer><span>画面：{scene.visual_focus}</span><strong>场尾：{scene.ending_beat}</strong></footer></article>)}</section>
 }

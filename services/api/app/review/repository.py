@@ -23,6 +23,7 @@ from app.models import (
     TextChangeSet,
     TextChangeSetState,
 )
+from app.review.rules import LOCAL_RULES_VERSION
 
 
 class ReviewNotFoundError(LookupError):
@@ -275,6 +276,19 @@ class ReviewRepository:
             )
         return self.list_findings_for_job(findings[0].review_job_id or "")
 
+    def finding_decisions(self, chapter_id: str, chapter_revision: int) -> dict[str, ReviewFindingState]:
+        """Reuse explicit decisions only for unchanged evidence at the same revision."""
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT dedupe_key, state FROM review_findings
+                WHERE chapter_id = ? AND chapter_revision = ? AND state != 'open'
+                ORDER BY created_at, id
+                """,
+                (chapter_id, chapter_revision),
+            )
+            return {row["dedupe_key"]: ReviewFindingState(row["state"]) for row in rows}
+
     def list_findings(
         self,
         chapter_id: str,
@@ -299,8 +313,26 @@ class ReviewRepository:
                 """,
                 parameters,
             ).fetchall()
+            # A scoped local rerun replaces that dimension's list, even if it
+            # found nothing. Keep the original rows intact for per-job history.
+            latest_local: dict[tuple[int, str], str] = {}
+            for result in connection.execute(
+                """
+                SELECT j.id, json_extract(j.input_json, '$.chapter_revision') AS revision,
+                       json_extract(a.metadata_json, '$.dimension') AS dimension
+                FROM jobs j JOIN job_artifacts a ON a.job_id = j.id
+                WHERE j.chapter_id = ? AND j.workflow = 'chapter_review'
+                  AND a.kind = 'review_findings' AND a.provider = 'local' AND a.model = ?
+                ORDER BY a.created_at DESC, a.id DESC
+                """,
+                (chapter_id, LOCAL_RULES_VERSION),
+            ):
+                latest_local.setdefault((result["revision"], result["dimension"]), result["id"])
         deduplicated: dict[str, ReviewFinding] = {}
         for row in rows:
+            latest_job = latest_local.get((row["chapter_revision"], row["dimension"]))
+            if latest_job is not None and row["review_job_id"] != latest_job:
+                continue
             finding = self.parse_finding(row)
             deduplicated.setdefault(finding.dedupe_key, finding)
         severity_order = {"critical": 0, "warning": 1, "info": 2}

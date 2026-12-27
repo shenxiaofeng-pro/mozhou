@@ -89,52 +89,46 @@ class ActivateModelProfileRequest(BaseModel):
     make_active: bool = True
 
 
-class CreateModelProfileRequest(BaseModel):
+class ModelEndpointRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    name: str = Field(min_length=1, max_length=80)
     provider: ProviderKind
     base_url: str = Field(min_length=1, max_length=2048)
     model: str = Field(min_length=1, max_length=100, pattern=r"^[\w.:/-]+$")
+
+    @model_validator(mode="after")
+    def validate_base_url(self) -> ModelEndpointRequest:
+        from app.providers.validation import normalize_provider_base_url
+
+        if "\x00" in self.base_url:
+            raise ValueError("模型地址不能包含空字节")
+        self.base_url = normalize_provider_base_url(self.provider, self.base_url)
+        return self
+
+
+class CheckConnectionRequest(ModelEndpointRequest):
+    api_key: SecretStr | None = None
+    profile_id: str | None = Field(default=None, min_length=36, max_length=36)
+
+
+class ConnectionResult(BaseModel):
+    success: bool
+    duration_ms: int
+    message: str
+
+
+class CreateModelProfileRequest(ModelEndpointRequest):
+    name: str = Field(min_length=1, max_length=80)
     input_cost_microusd_per_million: int | None = Field(default=None, ge=0)
     output_cost_microusd_per_million: int | None = Field(default=None, ge=0)
 
-    @field_validator("name", "base_url", "model")
+    @field_validator("name")
     @classmethod
     def reject_null_bytes(cls, value: str) -> str:
         if "\x00" in value:
             raise ValueError("模型配置不能包含空字节")
         return value
 
-    @model_validator(mode="after")
-    def validate_base_url(self) -> CreateModelProfileRequest:
-        from app.providers.validation import normalize_provider_base_url
 
-        self.base_url = normalize_provider_base_url(self.provider, self.base_url)
-        return self
-
-
-class UpdateModelProfileRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    name: str = Field(min_length=1, max_length=80)
-    provider: ProviderKind
-    base_url: str = Field(min_length=1, max_length=2048)
-    model: str = Field(min_length=1, max_length=100, pattern=r"^[\w.:/-]+$")
-    input_cost_microusd_per_million: int | None = Field(default=None, ge=0)
-    output_cost_microusd_per_million: int | None = Field(default=None, ge=0)
+class UpdateModelProfileRequest(CreateModelProfileRequest):
     expected_revision: int = Field(ge=0)
-
-    @field_validator("name", "base_url", "model")
-    @classmethod
-    def reject_null_bytes(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("模型配置不能包含空字节")
-        return value
-
-    @model_validator(mode="after")
-    def validate_base_url(self) -> UpdateModelProfileRequest:
-        from app.providers.validation import normalize_provider_base_url
-
-        self.base_url = normalize_provider_base_url(self.provider, self.base_url)
-        return self

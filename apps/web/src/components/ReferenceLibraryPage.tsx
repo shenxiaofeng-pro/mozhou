@@ -6,6 +6,7 @@ import { ReferenceLabPanel } from './ReferenceLabPanel'
 
 interface ReferenceLibraryPageProps {
   workspace: WorkspaceSummary
+  recoveryJobId?: string | null
   onWorkspaceChanged: (workspace: Workspace | WorkspaceSummary) => void
   onBack: () => void
   onOpenTaskCenter: () => void
@@ -19,6 +20,7 @@ export function ReferenceLibraryPage(props: ReferenceLibraryPageProps) {
 
 function ProjectReferenceLibraryPage({
   workspace,
+  recoveryJobId,
   onWorkspaceChanged,
   onBack,
   onOpenTaskCenter,
@@ -51,7 +53,7 @@ function ProjectReferenceLibraryPage({
 
       <section className="reference-library-hero" aria-labelledby="reference-library-title">
         <div>
-          <p>REFERENCE DOSSIER / {genreLabels[workspace.project.genre]}</p>
+          <p>拆书资料 / {genreLabels[workspace.project.genre]}</p>
           <h1 id="reference-library-title">先拆成规律，再带回你的书</h1>
           <span>参考原文留在隔离库；阶段、整书与跨书规律会保存为可追溯素材，当前不会直接写入正文。</span>
         </div>
@@ -85,6 +87,7 @@ function ProjectReferenceLibraryPage({
         <div className="reference-library-content">
           <ReferenceLabPanel
             workspace={workspace}
+            recoveryJobId={recoveryJobId}
             onWorkspaceChanged={onWorkspaceChanged}
             onOpenTaskCenter={onOpenTaskCenter}
             onOpenWritingPatternRecipe={onOpenWritingPatternRecipe}

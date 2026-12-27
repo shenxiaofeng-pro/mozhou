@@ -2,6 +2,7 @@ import type {
   AuthorNextAction,
   BookBlueprint,
   BookBlueprintContent,
+  CanonReconciliationSnapshot,
   Chapter,
   ChapterDraftCandidate,
   ChapterOutlineCandidate,
@@ -23,6 +24,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { App } from './App'
+import { connected, disconnected } from './modelTestHelpers'
 import { ApiError, api } from './api'
 
 const workspace: Workspace = {
@@ -360,6 +362,38 @@ afterEach(() => {
 })
 
 describe('App', () => {
+  it.each([false, true])('opens settings from the shelf and distinguishes a missing session key with projects: %s', async (hasBooks) => {
+    vi.mocked(api.listProjects).mockResolvedValue(hasBooks ? [workspace.project] : [])
+    vi.mocked(api.getAiStatus).mockResolvedValue({ ...disconnected, needs_key: true })
+    const user = userEvent.setup()
+    render(<App />)
+    const trigger = await screen.findByRole('button', { name: '模型设置' })
+    expect(await screen.findByText('重新输入密钥即可继续')).toBeVisible()
+    await user.click(trigger)
+    expect(await screen.findByRole('dialog', { name: '模型线路台' })).toBeVisible()
+    await user.keyboard('{Escape}')
+    expect(trigger).toHaveFocus()
+  })
+
+  it('opens model setup from the formal outline without discarding unsaved text', async () => {
+    vi.spyOn(api, 'createProject').mockResolvedValue(workspace)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    await user.click(screen.getByRole('button', { name: '改标题与章纲' }))
+    const outline = screen.getByRole('region', { name: '正式章纲' })
+    const title = within(outline).getByRole('textbox', { name: '章节标题' })
+    fireEvent.change(title, { target: { value: '未保存的标题' } })
+    const trigger = within(outline).getByRole('button', { name: '先连接 AI 模型' })
+    await user.click(trigger)
+    expect(await screen.findByRole('dialog', { name: '模型线路台' })).toBeVisible()
+    expect(screen.getByLabelText('服务商')).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(trigger).toHaveFocus()
+    expect(title).toHaveValue('未保存的标题')
+  })
+
   it.each([false, true])('preserves unfinished new-project inputs when restoring from trash with an existing shelf: %s', async (hasExistingProject) => {
     vi.mocked(api.listProjects).mockResolvedValue(hasExistingProject ? [workspace.project] : [])
     const restoredProject = { ...workspace.project, id: 'restored-original-project', title: '从回收站恢复的作品' }
@@ -403,6 +437,49 @@ describe('App', () => {
     expect(api.restoreTrashedProject).toHaveBeenCalledWith(workspace.project.id, 'trash-token')
   })
 
+  it('opens the new work from the imported manuscript card', async () => {
+    vi.spyOn(api, 'previewManuscript').mockResolvedValue({
+      source_filename: '旧稿.txt', source_format: 'txt', source_sha256: 'a'.repeat(64), source_encoding: 'utf-8',
+      encoding_confidence: 1, inferred_project_title: workspace.project.title, unrecognized_text: '',
+      warnings: [], total_characters: 2, chapter_count: 1, volumes: [{
+        client_id: 'vol-1', title: '序卷', chapters: [{
+          client_id: 'chapter-1', title: '初见', content: '雨声', heading_confidence: 1, warnings: [],
+        }],
+      }],
+    })
+    vi.spyOn(api, 'confirmManuscriptImport').mockResolvedValue(workspace)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('button', { name: /识别卷章后接续/ }))
+    await user.upload(screen.getByLabelText('选择 TXT、Markdown、DOCX 或 EPUB 稿件'), new File(['雨声'], '旧稿.txt', { type: 'text/plain' }))
+    await user.click(screen.getByRole('button', { name: '识别卷章结构' }))
+    const dialog = screen.getByRole('dialog')
+    await user.selectOptions(await within(dialog).findByLabelText('类型'), 'urban_rebirth')
+    await user.type(within(dialog).getByLabelText('重生年份'), '1992')
+    await user.type(within(dialog).getByLabelText('重生地点'), '苏州')
+    await user.click(within(dialog).getByRole('button', { name: '确认并创建作品' }))
+    await user.click(await screen.findByRole('button', { name: '打开这部作品' }))
+    expect(await screen.findByLabelText('章节正文')).toBeVisible()
+  })
+
+  it('opens shelf tools from the keyboard and returns to the book with Escape', async () => {
+    vi.mocked(api.listProjects).mockResolvedValue([{ ...workspace.project, last_written_chapter: 23 }])
+    const user = userEvent.setup()
+    render(<App />)
+    const trigger = await screen.findByRole('button', { name: /更多操作/ })
+    expect(screen.getByText('写到第 23 章')).toBeVisible()
+    expect(screen.queryByText('移入回收站')).not.toBeInTheDocument()
+    trigger.focus()
+    await user.keyboard('{Enter}')
+    const menu = screen.getByRole('dialog', { name: /更多操作/ })
+    expect(menu).toContainElement(document.activeElement as HTMLElement)
+    await user.tab()
+    expect(screen.getByRole('combobox', { name: /正文导出格式/ })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(menu).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+  })
+
   it('keeps the last-project trash action on an empty shelf and allows restoring it without a refresh', async () => {
     vi.mocked(api.listProjects).mockResolvedValue([workspace.project])
     const entry = {
@@ -418,6 +495,7 @@ describe('App', () => {
     vi.spyOn(api, 'restoreTrashedProject').mockResolvedValue(workspace.project)
     const user = userEvent.setup()
     render(<App />)
+    await user.click(await screen.findByRole('button', { name: `《${workspace.project.title}》更多操作` }))
     await user.click(await screen.findByRole('button', { name: `将《${workspace.project.title}》移入回收站` }))
     await waitFor(() => expect(screen.getByRole('button', { name: '确认移入回收站' })).toBeEnabled())
     await user.click(screen.getByRole('button', { name: '确认移入回收站' }))
@@ -462,6 +540,7 @@ describe('App', () => {
   })
 
   it('opens a project at the server-selected current task', async () => {
+    vi.mocked(api.getAiStatus).mockResolvedValue(connected)
     const secondChapter: Chapter = {
       ...workspace.chapters[0],
       id: 'suggested-chapter-2',
@@ -604,14 +683,15 @@ describe('App', () => {
   })
 
   it('keeps a delayed history load out while a newly started author save is pending', async () => {
+    const withBody = { ...workspace, chapters: [{ ...workspace.chapters[0], content: '有正文才能改编。' }] }
     const otherProject = { ...workspace.project, id: 'busy-project-b', title: '保存中不可切换到 B' }
     const otherChapter = { ...workspace.chapters[0], id: 'busy-chapter-b', project_id: otherProject.id }
     let resolveOther!: (value: WorkspaceSummary) => void
     let rejectSave!: (error: Error) => void
     vi.mocked(api.getProjectSummary).mockImplementation((projectId) => projectId === otherProject.id
       ? new Promise((resolve) => { resolveOther = resolve })
-      : Promise.resolve(summarizeWorkspace(workspace)))
-    vi.mocked(api.getChapter).mockImplementation(async (chapterId) => chapterId === otherChapter.id ? otherChapter : workspace.chapters[0])
+      : Promise.resolve(summarizeWorkspace(withBody)))
+    vi.mocked(api.getChapter).mockImplementation(async (chapterId) => chapterId === otherChapter.id ? otherChapter : withBody.chapters[0])
     vi.spyOn(api, 'createComicProject').mockImplementation(() => new Promise((_resolve, reject) => { rejectSave = reject }))
     window.history.replaceState({}, '', `/?project=${workspace.project.id}&view=comic-drama&stage=book`)
     const user = userEvent.setup()
@@ -716,6 +796,156 @@ describe('App', () => {
     expect(screen.queryByLabelText('章节正文')).not.toBeInTheDocument()
   })
 
+  it('edits the official title and five fields, links each missing item and submits the saved revision', async () => {
+    const draft = { ...workspace.chapters[0], content: '旧稿。', status: 'drafted' as const,
+      opening_hook: ' ', state_change: '', ending_cliffhanger: '', revision: 4 }
+    const fields = { title: '车站的信', reader_promise: '找回遗物', opening_hook: '站台失火',
+      state_change: '失去车票', emotional_payoff: '父子重逢', ending_cliffhanger: '来信无署名' }
+    const saved = { ...draft, ...fields, revision: 5 }
+    vi.spyOn(api, 'createProject').mockResolvedValue(withAuthorAction({ ...workspace, chapters: [draft] }))
+    const save = vi.spyOn(api, 'updateChapterBrief').mockResolvedValue(saved)
+    const transition = vi.spyOn(api, 'transitionChapter').mockResolvedValue({ ...saved, status: 'reviewing', revision: 6 })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    expect(screen.getByText('接下来')).toBeVisible()
+    expect(screen.getByRole('button', { name: /4，审校定稿.*确认故事事实/ })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '规划第 1 章' }))
+    expect(screen.queryByText('单章 AI 入口已合并')).not.toBeInTheDocument()
+    const submit = screen.getByRole('button', { name: '提交审校' })
+    expect(submit).toBeDisabled()
+    for (const [name, value] of [['开篇钩子', fields.opening_hook], ['状态变化', fields.state_change], ['章尾悬念', fields.ending_cliffhanger]]) {
+      await user.click(screen.getByRole('button', { name }))
+      const input = screen.getByRole('textbox', { name })
+      expect(input).toHaveFocus()
+      expect(input).toHaveAccessibleDescription(/提交审校/)
+      fireEvent.change(input, { target: { value } })
+    }
+    for (const [name, value] of [['章节标题', fields.title], ['读者承诺', fields.reader_promise], ['情绪回报', fields.emotional_payoff]]) {
+      fireEvent.change(screen.getByRole('textbox', { name }), { target: { value } })
+    }
+    expect(submit).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '保存章纲' }))
+    expect(save).toHaveBeenCalledWith(draft.id, { ...fields, expected_revision: 4 })
+    expect(submit).toBeEnabled()
+    await user.click(submit)
+    expect(transition).toHaveBeenCalledWith(draft.id, { target_status: 'reviewing', expected_revision: 5 })
+    await user.keyboard('{Escape}')
+    expect(screen.getByRole('heading', { name: fields.title })).toBeVisible()
+  })
+
+  it('preserves edits on conflict and compares the latest chapter before an explicit retry', async () => {
+    const latest = { ...workspace.chapters[0], title: '别处的标题', state_change: '新变化', revision: 8 }
+    vi.spyOn(api, 'createProject').mockResolvedValue(workspace)
+    vi.mocked(api.getChapter).mockResolvedValue(latest)
+    const save = vi.spyOn(api, 'updateChapterBrief')
+      .mockRejectedValueOnce(new ApiError('chapter_changed', 409))
+      .mockResolvedValue({ ...latest, title: '我的标题', revision: 9 })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    await user.click(screen.getByRole('button', { name: '改标题与章纲' }))
+    const title = screen.getByRole('textbox', { name: '章节标题' })
+    expect(title).toHaveFocus()
+    fireEvent.change(title, { target: { value: '我的标题' } })
+    await user.click(screen.getByRole('button', { name: '保存章纲' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('你的修改已保留')
+    await user.click(screen.getByRole('button', { name: '读取最新章节并对照' }))
+    expect(await screen.findByText('最新章节标题：别处的标题')).toBeVisible()
+    expect(title).toHaveValue('我的标题')
+    expect(save).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: '保存章纲' }))
+    expect(save).toHaveBeenLastCalledWith(latest.id, expect.objectContaining({
+      title: '我的标题', state_change: '新变化', expected_revision: 8,
+    }))
+  })
+
+  it('protects a dirty brief on Escape and history chapter navigation until explicitly discarded', async () => {
+    const next = { ...workspace.chapters[0], id: 'second', chapter_number: 2 }
+    vi.spyOn(api, 'createProject').mockResolvedValue({ ...workspace, chapters: [...workspace.chapters, next] })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    await user.click(screen.getByRole('button', { name: '改标题与章纲' }))
+    const title = screen.getByRole('textbox', { name: '章节标题' })
+    fireEvent.change(title, { target: { value: '待保存' } })
+    await user.keyboard('{Escape}')
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent('本章标题与章纲')
+    await user.keyboard('{Escape}')
+    expect(title).toHaveValue('待保存')
+    window.history.pushState({}, '', '/?project=' + workspace.project.id + '&view=writing&stage=plan&chapter=second')
+    fireEvent.popState(window)
+    await user.click(await screen.findByRole('button', { name: '继续编辑' }))
+    expect(api.getChapter).not.toHaveBeenCalled()
+    expect(title).toHaveValue('待保存')
+    await user.click(screen.getByRole('button', { name: '关闭 AI 导演' }))
+    await user.click(await screen.findByRole('button', { name: '丢弃并离开' }))
+    await user.click(screen.getByRole('button', { name: '改标题与章纲' }))
+    expect(screen.getByRole('textbox', { name: '章节标题' })).toHaveValue(workspace.chapters[0].title)
+  })
+
+  it('keeps Escape and focus on the top portal above the director, including during composition', async () => {
+    vi.spyOn(api, 'createProject').mockResolvedValue(workspace)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    const opener = screen.getByRole('button', { name: '打开 AI 导演' })
+    await user.click(opener)
+    const settings = screen.getByRole('button', { name: '模型设置' })
+    await user.click(settings)
+    const top = await screen.findByRole('dialog', { name: '模型线路台' })
+    fireEvent.keyDown(within(top).getByLabelText('线路名称'), { key: 'Escape', isComposing: true })
+    expect(top).toBeVisible()
+    await user.tab({ shift: true })
+    expect(top.contains(document.activeElement)).toBe(true)
+    await user.keyboard('{Escape}')
+    expect(top).not.toBeInTheDocument()
+    expect(settings).toHaveFocus()
+    expect(opener).toHaveAttribute('aria-expanded', 'true')
+    await user.keyboard('{Escape}')
+    expect(opener).toHaveFocus()
+    expect(opener).toHaveAttribute('aria-expanded', 'false')
+    expect(document.querySelectorAll('[inert]')).toHaveLength(0)
+  })
+
+  it('moves focus to the first new book candidate in the open director after confirmation', async () => {
+    vi.mocked(api.getAiStatus).mockResolvedValue(connected)
+    vi.spyOn(api, 'createProject').mockResolvedValue(withAuthorAction(withTopic(topicDecision({ status: 'confirmed' }), 'continue_writing'), {
+      kind: 'plan_book', target_stage: 'book',
+    }))
+    const job = { ...queuedJob('review'), workflow: 'director_startup' }
+    vi.spyOn(api, 'previewDirectorStartup').mockResolvedValue({
+      ...productionPreview(), workflow: 'director_startup', estimated_calls: 1,
+    })
+    const start = vi.spyOn(api, 'startDirectorStartupJob').mockResolvedValue(job)
+    vi.spyOn(api, 'getJob').mockResolvedValue(jobDetail({ ...job, state: 'succeeded' }))
+    vi.spyOn(api, 'getDirectorStartupResult').mockResolvedValue({
+      job_id: job.id, project_id: workspace.project.id, idea: '旧厂重生',
+      candidates: [1, 2, 3].map((ordinal) => ({
+        id: String(ordinal), label: '开书方向 ' + ordinal, ordinal, risks: [], why_distinct: '不同的选择',
+        blueprint: {
+          title: '旧厂重生', genre: 'urban_rebirth', rebirth_year: 1998, rebirth_location: '南平',
+          target_audience: '年代文读者', core_selling_points: ['产业创业'], core_desire: '保住工厂',
+          divergence_point: '名单提前公布', long_term_promise: '改变家乡', ending_direction: '建成新厂',
+          protagonist_arc: '主动担责', resource_growth: '技术积累', relationship_design: '父子合作',
+        },
+      })),
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    await user.click(screen.getByRole('button', { name: '生成整书规划候选' }))
+    await user.click(screen.getByRole('button', { name: '生成 3 个差异化开书方案' }))
+    expect(start).not.toHaveBeenCalled()
+    await user.click(await screen.findByRole('button', { name: '确认发送并开始' }))
+    expect(await screen.findByRole('heading', { name: '开书方向 1' })).toHaveFocus()
+  })
+
   it('opens workflow stages at visible, focusable content instead of empty anchors', async () => {
     vi.spyOn(api, 'createProject').mockResolvedValue(workspace)
     const user = userEvent.setup()
@@ -725,12 +955,12 @@ describe('App', () => {
 
     await user.click(screen.getByRole('button', { name: /2，当前章计划/ }))
 
-    expect(await screen.findByRole('dialog', { name: '本章候选生产台' })).toBeVisible()
-    await waitFor(() => expect(screen.getByRole('heading', { name: '章纲' })).toHaveFocus())
+    expect(await screen.findByRole('dialog', { name: 'AI 导演' })).toBeVisible()
+    await waitFor(() => expect(screen.getByRole('textbox', { name: '章节标题' })).toHaveFocus())
     expect(document.querySelector('.director-stage-anchor')).not.toBeInTheDocument()
     expect(window.location.search).toContain('stage=plan')
 
-    await user.click(screen.getByRole('button', { name: '关闭单章生产工作台' }))
+    await user.click(screen.getByRole('button', { name: '关闭 AI 导演' }))
     await user.click(screen.getByRole('button', { name: /4，审校定稿/ }))
 
     expect(screen.getByRole('dialog', { name: 'AI 导演' })).toHaveAttribute('data-open', 'true')
@@ -931,6 +1161,7 @@ describe('App', () => {
     const user = userEvent.setup()
 
     render(<App />)
+    await user.click(await screen.findByRole('button', { name: `《${workspace.project.title}》更多操作` }))
     await user.click(await screen.findByRole('button', { name: `导出《${workspace.project.title}》归档` }))
 
     expect(exportProject).toHaveBeenCalledWith(workspace.project.id, false)
@@ -961,6 +1192,7 @@ describe('App', () => {
     const user = userEvent.setup()
 
     render(<App />)
+    await user.click(await screen.findByRole('button', { name: `《${workspace.project.title}》更多操作` }))
     await user.click(await screen.findByRole('button', {
       name: `导出《${workspace.project.title}》含资料原文的完整归档`,
     }))
@@ -1041,6 +1273,7 @@ describe('App', () => {
     const user = userEvent.setup()
 
     render(<App />)
+    await user.click(await screen.findByRole('button', { name: `《${workspace.project.title}》更多操作` }))
     await user.click(await screen.findByRole('button', { name: `管理《${workspace.project.title}》恢复点` }))
     await user.type(screen.getByLabelText(`《${workspace.project.title}》恢复点备注`), '第二卷大改前')
     await user.click(screen.getByRole('button', { name: '创建恢复点' }))
@@ -1325,6 +1558,7 @@ describe('App', () => {
   })
 
   it('does not run a cross-chapter author action when the target chapter cannot load', async () => {
+    vi.mocked(api.getAiStatus).mockResolvedValue(connected)
     const secondChapter = {
       ...workspace.chapters[0],
       id: '14eb18c0-4ea7-44aa-b30f-cb39825a9961',
@@ -1360,6 +1594,23 @@ describe('App', () => {
     expect(screen.queryByRole('dialog', { name: '本章候选生产台' })).not.toBeInTheDocument()
   })
 
+  it('returns to the same auxiliary drawer when the sandbox closes', async () => {
+    vi.spyOn(api, 'createProject').mockResolvedValue(workspace)
+    vi.spyOn(api, 'listSandboxTemplates').mockResolvedValue([])
+    vi.spyOn(api, 'getSandboxWorkspace').mockResolvedValue({ snapshots: [], branches: [], runs: [], candidates: [] })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    await user.click(await screen.findByRole('button', { name: '打开辅助工具' }))
+    const entry = await screen.findByRole('button', { name: '打开剧情沙盘' })
+    await user.click(entry)
+    await user.click(await screen.findByRole('button', { name: '返回辅助工具' }))
+    expect(entry).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(screen.getByRole('button', { name: '打开辅助工具' })).toHaveFocus()
+  })
+
   it('keeps the editor open when navigation cannot save the latest text', async () => {
     vi.spyOn(api, 'createProject').mockResolvedValue(workspace)
     vi.spyOn(api, 'updateChapter').mockRejectedValue(new Error('本地服务暂时不可用'))
@@ -1378,7 +1629,22 @@ describe('App', () => {
     expect(screen.queryByRole('heading', { name: '先拆成规律，再带回你的书' })).not.toBeInTheDocument()
   })
 
-  it('opens the unified chapter-production desk instead of the legacy brief editor', async () => {
+  it('offers to regenerate when the chapter already has all five outline fields', async () => {
+    vi.mocked(api.getAiStatus).mockResolvedValue(connected)
+    const full = { ...workspace.chapters[0], reader_promise: '保住渡口', opening_hook: '雨夜来信',
+      state_change: '失去航权', emotional_payoff: '父子和解', ending_cliffhanger: '河道被封' }
+    vi.spyOn(api, 'createProject').mockResolvedValue({ ...workspace, chapters: [full] })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    await user.click(screen.getByRole('button', { name: /2，当前章计划/ }))
+    expect(await screen.findByRole('button', { name: '让 AI 重拟章纲' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: '让 AI 先拟章纲' })).not.toBeInTheDocument()
+  })
+
+  it('opens the formal plan and keeps AI generation in the candidate desk', async () => {
+    vi.mocked(api.getAiStatus).mockResolvedValue(connected)
     vi.spyOn(api, 'createProject').mockResolvedValue(workspace)
     const legacyBriefSave = vi.spyOn(api, 'updateChapterBrief')
     const user = userEvent.setup()
@@ -1392,8 +1658,13 @@ describe('App', () => {
     expect(screen.queryByRole('button', { name: '准备章节上下文' })).not.toBeInTheDocument()
     await user.click(primary)
 
-    expect(await screen.findByRole('dialog', { name: '本章候选生产台' })).toBeVisible()
-    expect(await screen.findByLabelText('开篇钩子')).toHaveValue(workspace.chapters[0].opening_hook)
+    expect(await screen.findByRole('dialog', { name: 'AI 导演' })).toBeVisible()
+    expect(screen.getByRole('textbox', { name: '开篇钩子' })).toHaveValue(workspace.chapters[0].opening_hook)
+    expect(legacyBriefSave).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '让 AI 先拟章纲' }))
+    const desk = await screen.findByRole('dialog', { name: '本章候选生产台' })
+    expect(await within(desk).findByLabelText('开篇钩子')).toHaveValue(workspace.chapters[0].opening_hook)
+    expect(within(desk).getByRole('button', { name: '先拟本章章纲' })).toBeEnabled()
     expect(legacyBriefSave).not.toHaveBeenCalled()
     await user.click(screen.getByRole('button', { name: '关闭单章生产工作台' }))
     await waitFor(() => expect(primary).toHaveFocus())
@@ -1491,6 +1762,193 @@ describe('App', () => {
     expect(api.getProjectSummary).toHaveBeenCalledWith(workspace.project.id)
   })
 
+  it('keeps a choice across drawer closes and opens the next blank chapter after skipping feedback', async () => {
+    const approved: Chapter = { ...workspace.chapters[0], status: 'approved', content: '林川抵达南平。', revision: 3 }
+    const source = withAuthorAction({ ...workspace, chapters: [approved] }, {
+      kind: 'review_canon_reconciliation', target_stage: 'feedback', reconciliation_id: 'feedback-1',
+    })
+    const after = withAuthorAction(source, {
+      kind: 'create_next_chapter', chapter_id: null, chapter_number: 2, last_approved_chapter_id: approved.id,
+    })
+    const next = { ...workspace.chapters[0], id: 'next', chapter_number: 2, title: '第2章 新的起点' }
+    const { project_id, updated_at } = approved
+    const sha = 'a'.repeat(64)
+    const ready: CanonReconciliationSnapshot = {
+      approval: {
+        id: 'approval', project_id, chapter_id: approved.id, chapter_revision: approved.revision,
+        chapter_content_sha256: sha, chapter_version_id: 'version', source_writing_outcome_id: null, created_at: updated_at,
+      },
+      reconciliation: {
+        id: 'feedback-1', project_id, chapter_id: approved.id, approval_id: 'approval',
+        state: 'ready', job_id: 'job-1', error_message: null, revision: 1, context_packet_id: null,
+        context_packet_sha256: null, preference_skip_reason: 'no_adopted_writing_outcome',
+        context_dependency_fingerprint_sha256: null, created_at: updated_at, updated_at, completed_at: null,
+      },
+      canon_candidates: [{
+        id: 'location-1', project_id, reconciliation_id: 'feedback-1', ordinal: 1,
+        kind: 'location_state', subject_key: '林川', summary: approved.content,
+        payload: { subject_name: '林川', location: '南平', movement: '抵达' },
+        payload_sha256: sha, evidence_sha256: sha,
+        evidence: {
+          approval_version_id: 'version', chapter_id: approved.id, chapter_revision: approved.revision,
+          chapter_content_sha256: sha, start_char: 0, end_char: approved.content.length, excerpt: approved.content, excerpt_sha256: sha,
+        },
+        conflicts: [], state: 'candidate', revision: 0, rejection_reason: null,
+        accepted_record_id: null, created_at: updated_at, updated_at, decided_at: null,
+      }],
+      preference_candidates: [], rolling_plan_replenishment: null,
+    }
+    vi.spyOn(api, 'createProject').mockResolvedValue(source)
+    vi.spyOn(api, 'getLatestCanonReconciliation').mockResolvedValueOnce(ready).mockResolvedValue({
+      ...ready, reconciliation: { ...ready.reconciliation, revision: 2, state: 'decided' },
+      canon_candidates: [{ ...ready.canon_candidates[0], revision: 1, state: 'skipped' }],
+    })
+    const decide = vi.spyOn(api, 'decideCanonReconciliation').mockResolvedValue({
+      batch_id: 'skip-1', reconciliation_id: 'feedback-1', reconciliation_revision: 2, replayed: false,
+      accepted_canon_record_ids: [], confirmed_preference_ids: [], rejected_candidate_ids: [],
+      rolling_plan_replenishment_id: null,
+    })
+    vi.mocked(api.getProjectSummary).mockResolvedValueOnce(summarizeWorkspace(after))
+      .mockResolvedValue(summarizeWorkspace(withAuthorAction({ ...workspace, chapters: [approved, next] }, {
+        chapter_id: next.id, chapter_number: 2, last_approved_chapter_id: approved.id,
+      })))
+    const create = vi.spyOn(api, 'createChapter').mockResolvedValue(next)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    await user.click(await screen.findByRole('button', { name: '确认第 1 章事实与偏好' }))
+    const feedback = within(await screen.findByRole('region', { name: '这一章留下了什么' }))
+    await user.click(await feedback.findByRole('button', { name: '接受' }))
+    await user.click(screen.getByRole('button', { name: '关闭 AI 导演' }))
+    await user.click(screen.getByRole('button', { name: '确认第 1 章事实与偏好' }))
+    expect(feedback.getByRole('button', { name: '接受' })).toHaveAttribute('aria-pressed', 'true')
+    await user.click(feedback.getByRole('button', { name: '这一章先不处理，继续写下一章' }))
+    expect(decide.mock.calls[0][2]).toMatchObject({ skip_remaining: true, canon_decisions: [], preference_decisions: [] })
+    expect(create).not.toHaveBeenCalled()
+    await user.click(await feedback.findByRole('button', { name: '进入下一章' }))
+    expect(create).toHaveBeenCalledWith(project_id, { expected_last_chapter_number: 1 })
+    expect(await screen.findByRole('heading', { name: next.title })).toBeVisible()
+    expect(screen.getByLabelText('章节正文')).toHaveValue('')
+  })
+
+  it('automatically unlocks the main action after approval without navigating or reloading the chapter', async () => {
+    const reviewing = { ...workspace.chapters[0], status: 'reviewing' as const, content: '正文。', revision: 3 }
+    const approved = { ...reviewing, status: 'approved' as const, revision: 4 }
+    const pending = withAuthorAction({ ...workspace, chapters: [approved] }, {
+      kind: 'review_canon_reconciliation', target_stage: 'feedback', blocked: true,
+    })
+    vi.spyOn(api, 'createProject').mockResolvedValue({ ...workspace, chapters: [reviewing] })
+    vi.spyOn(api, 'transitionChapter').mockResolvedValue(approved)
+    vi.spyOn(api, 'getLatestCanonReconciliation').mockResolvedValue(null)
+    vi.mocked(api.getProjectSummary).mockResolvedValueOnce(summarizeWorkspace(pending))
+      .mockResolvedValue(summarizeWorkspace(withAuthorAction(pending, { ...pending.author_next_action, blocked: false })))
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    await user.click(screen.getByRole('button', { name: '批准定稿' }))
+    expect(await screen.findByRole('button', { name: '正在整理定稿变化' })).toBeDisabled()
+    expect(await screen.findByRole('button', { name: '确认第 1 章事实与偏好' }, { timeout: 3000 })).toBeEnabled()
+    expect(api.getProjectSummary).toHaveBeenCalledTimes(2)
+    expect(api.getChapter).not.toHaveBeenCalled()
+  })
+
+  it('reports a failed reconciliation on the rail and retries its exact job', async () => {
+    const approved = { ...workspace.chapters[0], status: 'approved' as const, content: '终稿。' }
+    const source = withAuthorAction({ ...workspace, chapters: [approved] }, {
+      kind: 'review_canon_reconciliation', target_stage: 'feedback', blocked: false,
+    })
+    vi.spyOn(api, 'createProject').mockResolvedValue(source)
+    const failed: CanonReconciliationSnapshot = {
+      approval: {
+        id: 'approval', project_id: approved.project_id, chapter_id: approved.id,
+        chapter_revision: approved.revision, chapter_content_sha256: 'a'.repeat(64),
+        chapter_version_id: 'version', source_writing_outcome_id: null, created_at: approved.updated_at,
+      },
+      reconciliation: {
+        id: 'reconciliation', project_id: approved.project_id, chapter_id: approved.id,
+        approval_id: 'approval', state: 'failed', job_id: 'failed-job', error_message: '整理时连接中断',
+        revision: 1, context_packet_id: null, context_packet_sha256: null, preference_skip_reason: null,
+        context_dependency_fingerprint_sha256: null, created_at: approved.updated_at,
+        updated_at: approved.updated_at, completed_at: approved.updated_at,
+      },
+      canon_candidates: [], preference_candidates: [], rolling_plan_replenishment: null,
+    }
+    vi.spyOn(api, 'getLatestCanonReconciliation').mockResolvedValueOnce(failed)
+      .mockResolvedValueOnce({
+        ...failed, reconciliation: { ...failed.reconciliation, state: 'pending', error_message: null, completed_at: null },
+      })
+      .mockResolvedValue({
+        ...failed, reconciliation: { ...failed.reconciliation, state: 'ready', error_message: null },
+      })
+    const retry = vi.spyOn(api, 'retryJob').mockResolvedValue({
+      ...queuedJob('review', approved.id), id: failed.reconciliation.job_id, workflow: 'canon_reconciliation_v1',
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
+    const rail = within(screen.getByRole('complementary', { name: '本章创作流程' }))
+    expect(await rail.findByRole('alert')).toHaveTextContent('整理时连接中断')
+    await user.click(rail.getByRole('button', { name: '重试' }))
+    expect(retry).toHaveBeenCalledWith('failed-job')
+    expect(await rail.findByRole('button', { name: '正在整理定稿变化' })).toBeDisabled()
+    expect(await rail.findByRole('button', { name: '确认第 1 章事实与偏好' })).toBeEnabled()
+  })
+
+  it('stops polling after a progress error and resumes only on retry', async () => {
+    const pending = withAuthorAction(workspace, {
+      kind: 'review_canon_reconciliation', target_stage: 'feedback', blocked: true,
+    })
+    vi.spyOn(api, 'createProject').mockResolvedValue(pending)
+    vi.mocked(api.getProjectSummary).mockRejectedValueOnce(new Error('暂时离线'))
+      .mockResolvedValue(summarizeWorkspace(withAuthorAction(pending, { ...pending.author_next_action, blocked: false })))
+    const user = userEvent.setup()
+    render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    vi.useFakeTimers()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '创建作品并进入工作台' })) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+    const rail = within(screen.getByRole('complementary', { name: '本章创作流程' }))
+    expect(rail.getByRole('alert')).toHaveTextContent('暂时无法读取任务进度')
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+    expect(api.getProjectSummary).toHaveBeenCalledOnce()
+    fireEvent.click(rail.getByRole('button', { name: '重试' }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+    expect(rail.getByRole('button', { name: '确认第 1 章事实与偏好' })).toBeEnabled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+    expect(api.getProjectSummary).toHaveBeenCalledTimes(2)
+  })
+
+  it('slows hidden polling, ignores late status while editing and clears timers on unmount', async () => {
+    const pending = withAuthorAction(workspace, {
+      kind: 'review_canon_reconciliation', target_stage: 'feedback', blocked: true,
+    })
+    vi.spyOn(api, 'createProject').mockResolvedValue(pending)
+    let resolve!: (value: WorkspaceSummary) => void
+    vi.mocked(api.getProjectSummary).mockImplementationOnce(() => new Promise((done) => { resolve = done }))
+    const user = userEvent.setup()
+    const view = render(<App />)
+    await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    vi.useFakeTimers()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '创建作品并进入工作台' })) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(4500) })
+    expect(api.getProjectSummary).not.toHaveBeenCalled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(5500) })
+    expect(api.getProjectSummary).toHaveBeenCalledTimes(1)
+    const editor = screen.getByLabelText('章节正文')
+    fireEvent.change(editor, { target: { value: '作者刚写的句子。' } })
+    await act(async () => { resolve(summarizeWorkspace(withAuthorAction(workspace, { chapter_id: 'another' }))) })
+    expect(editor).toHaveValue('作者刚写的句子。')
+    expect(screen.getByRole('button', { name: '正在整理定稿变化' })).toBeDisabled()
+    view.unmount()
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+    expect(api.getProjectSummary).toHaveBeenCalledTimes(1)
+    expect(api.getChapter).not.toHaveBeenCalled()
+  })
+
   it('moves a saved draft into review and binds approval to the current body digest', async () => {
     const draftedWorkspace: Workspace = {
       ...workspace,
@@ -1540,7 +1998,10 @@ describe('App', () => {
       expected_content_sha256: expectedContentSha256,
     })
     const stateCard = screen.getByRole('heading', { name: '章节状态' }).closest('section')
-    const feedbackCard = (await screen.findByRole('heading', { name: '定稿回流审签' })).closest('section')
+    const feedbackCard = (await screen.findByRole('heading', { name: '这一章留下了什么' })).closest('section')
+    for (const name of ['章节标题', '读者承诺', '开篇钩子', '状态变化', '情绪回报', '章尾悬念']) {
+      expect(screen.getByRole('textbox', { name })).toHaveAttribute('readonly')
+    }
     expect(stateCard?.nextElementSibling).toBe(feedbackCard)
     expect(feedbackCard).toHaveClass('director-stage-target')
     ;(feedbackCard as HTMLElement).focus()
@@ -1562,7 +2023,7 @@ describe('App', () => {
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
     expect(screen.queryByRole('button', { name: '生成示范候选稿' })).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '打开本章计划' }))
+    await user.click(screen.getByRole('button', { name: /3，AI 候选/ }))
     expect(await screen.findByRole('textbox', { name: '编辑正面交锋版候选副本' })).toHaveValue(content)
     expect((document.querySelector('.manuscript') as HTMLTextAreaElement).value).toBe('')
     expect(legacyGeneration).not.toHaveBeenCalled()
@@ -1583,7 +2044,7 @@ describe('App', () => {
     render(<App />)
     await user.type(await screen.findByLabelText('作品名'), currentWorkspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
-    await user.click(screen.getByRole('button', { name: '打开本章计划' }))
+    await user.click(screen.getByRole('button', { name: /3，AI 候选/ }))
 
     const editor = await screen.findByRole('textbox', { name: '编辑正面交锋版候选副本' })
     await user.clear(editor)
@@ -1648,9 +2109,9 @@ describe('App', () => {
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
-    await user.click(screen.getByRole('button', { name: '打开本章计划' }))
+    await user.click(screen.getByRole('button', { name: /3，AI 候选/ }))
     await user.type(await screen.findByLabelText('本章创作意图（可选）'), '让主角用信息差救下父亲')
-    await user.click(await within(screen.getByRole('dialog', { name: '本章候选生产台' })).findByRole('button', { name: '生成本章候选' }))
+    await user.click(await within(await screen.findByRole('dialog', { name: '本章候选生产台' })).findByRole('button', { name: '先拟本章章纲' }))
 
     expect(previewBrief).toHaveBeenCalledWith('chapter-production-1', {
       author_intent: '让主角用信息差救下父亲',
@@ -1660,7 +2121,7 @@ describe('App', () => {
     expect(startBrief).not.toHaveBeenCalled()
     expect(await screen.findByRole('heading', { name: '发送前确认' })).toBeVisible()
     expect(screen.getByText('已编译创作上下文')).toBeVisible()
-    await user.click(screen.getByRole('button', { name: '确认外发与费用，开始任务' }))
+    await user.click(screen.getByRole('button', { name: '确认发送并开始' }))
     expect(startBrief).toHaveBeenCalledWith('chapter-production-1', expect.objectContaining({
       author_intent: '让主角用信息差救下父亲',
       context_packet_id: 'production-packet-1',
@@ -1668,7 +2129,7 @@ describe('App', () => {
       confirm_external_processing: true,
     }))
     await waitFor(() => {
-      expect(screen.getByLabelText('读者承诺')).toHaveValue(
+      expect(within(screen.getByRole('dialog', { name: '本章候选生产台' })).getByLabelText('读者承诺')).toHaveValue(
         proposedOutline.current_version.content.reader_promise,
       )
     })
@@ -1694,8 +2155,8 @@ describe('App', () => {
     render(<App />)
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
-    await user.click(await screen.findByRole('button', { name: '打开本章计划' }))
-    await user.click(await within(screen.getByRole('dialog', { name: '本章候选生产台' })).findByRole('button', { name: '生成本章候选' }))
+    await user.click(await screen.findByRole('button', { name: /3，AI 候选/ }))
+    await user.click(await within(await screen.findByRole('dialog', { name: '本章候选生产台' })).findByRole('button', { name: '先拟本章章纲' }))
 
     expect(await screen.findByText('缺少已启用的写作模式，请先完成写作配方。')).toBeVisible()
     expect(screen.queryByRole('heading', { name: '发送前确认' })).not.toBeInTheDocument()
@@ -1733,35 +2194,30 @@ describe('App', () => {
     const createProfile = vi.spyOn(api, 'createAiProfile').mockResolvedValue(profile)
     const activateProfile = vi.spyOn(api, 'activateAiProfile').mockResolvedValue(activeStatus)
     vi.mocked(api.getAiStatus)
-      .mockResolvedValueOnce({
-        configured: false,
-        provider: 'unavailable',
-        model: '',
-        key_source: null,
-        profile_id: null,
-        profile_name: null,
-      })
+      .mockResolvedValueOnce(disconnected)
+      .mockResolvedValueOnce(disconnected)
       .mockResolvedValue(activeStatus)
     const user = userEvent.setup()
 
     render(<App />)
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
-    const settingsTrigger = await screen.findByRole('button', { name: '打开模型线路台' })
+    const settingsTrigger = await screen.findByRole('button', { name: '模型设置' })
     await user.click(settingsTrigger)
 
     let dialog = await screen.findByRole('dialog', { name: '模型线路台' })
-    expect(within(dialog).getByRole('button', { name: '关闭模型设置' })).toHaveFocus()
+    expect(within(dialog).getByLabelText('服务商')).toHaveFocus()
     await user.keyboard('{Escape}')
     await waitFor(() => expect(settingsTrigger).toHaveFocus())
     await user.click(settingsTrigger)
     dialog = await screen.findByRole('dialog', { name: '模型线路台' })
     await user.type(within(dialog).getByLabelText('线路名称'), profile.name)
-    await user.selectOptions(within(dialog).getByLabelText('端点类型'), 'openai_compatible')
+    await user.selectOptions(within(dialog).getByLabelText('服务商'), 'custom')
     await user.clear(within(dialog).getByLabelText('API 地址'))
     await user.type(within(dialog).getByLabelText('API 地址'), profile.base_url)
     await user.clear(within(dialog).getByLabelText('模型名'))
     await user.type(within(dialog).getByLabelText('模型名'), profile.model)
+    await user.click(within(dialog).getByText('高级设置'))
     await user.type(within(dialog).getByLabelText(/输入价格/), '0.5')
     await user.type(within(dialog).getByLabelText(/输出价格/), '2')
     await user.type(within(dialog).getByLabelText('模型 API Key'), 'browser-session-test-key')
@@ -1778,8 +2234,10 @@ describe('App', () => {
       })
       expect(activateProfile).toHaveBeenCalledWith(profile.id, 'browser-session-test-key')
     })
+    expect(await within(dialog).findByText(`当前使用：${profile.name} · ${profile.model}`)).toBeVisible()
     expect(within(dialog).getByLabelText('模型 API Key')).toHaveValue('')
-    await user.click(within(dialog).getByRole('button', { name: '关闭模型设置' }))
+    await user.click(within(dialog).getByRole('button', { name: '返回继续创作' }))
+    expect(settingsTrigger).toHaveFocus()
     expect(await screen.findByText(`${profile.name} · ${profile.model}`)).toBeVisible()
     expect(screen.queryByDisplayValue('browser-session-test-key')).not.toBeInTheDocument()
   })
@@ -1819,7 +2277,8 @@ describe('App', () => {
     render(<App />)
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
-    await user.click(await screen.findByRole('button', { name: '打开模型线路台' }))
+    await user.click(await screen.findByRole('button', { name: '模型设置' }))
+    await user.click(screen.getByText('高级设置'))
     const route = await screen.findByLabelText('章纲设计模型线路')
     expect(screen.getByLabelText('写作模式迁移模型线路')).toBeInTheDocument()
     await user.selectOptions(route, profile.id)
@@ -1930,13 +2389,13 @@ describe('App', () => {
     await user.type(await screen.findByLabelText('作品名'), workspace.project.title)
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
-    await user.click(await screen.findByRole('button', { name: '打开本章计划' }))
-    await user.click(await within(screen.getByRole('dialog', { name: '本章候选生产台' })).findByRole('button', { name: '生成本章候选' }))
+    await user.click(await screen.findByRole('button', { name: /3，AI 候选/ }))
+    await user.click(await within(await screen.findByRole('dialog', { name: '本章候选生产台' })).findByRole('button', { name: '生成本章候选' }))
 
     expect(startDraft).not.toHaveBeenCalled()
-    expect(await screen.findByText('当前线路未配置价格')).toBeVisible()
+    expect(await screen.findByText('未配置价格，无法估算')).toBeVisible()
     await user.click(screen.getByRole('checkbox', { name: '我知道该线路费用未知，仍要启动这一次' }))
-    await user.click(screen.getByRole('button', { name: '确认外发与费用，开始任务' }))
+    await user.click(screen.getByRole('button', { name: '确认发送并开始' }))
     expect(startDraft).toHaveBeenCalledWith('chapter-production-1', expect.objectContaining({
       outline_candidate_id: outline.id,
       confirm_external_processing: true,
@@ -1946,6 +2405,12 @@ describe('App', () => {
     expect(screen.getByLabelText('章节正文')).toHaveValue('')
     await user.click(screen.getByRole('button', { name: '确认采用这份候选' }))
     await waitFor(() => expect(screen.getByLabelText('章节正文')).toHaveValue(candidateText))
+    expect(await screen.findByRole('heading', { name: '已写入第 1 章，约 ' + candidateText.length + ' 字' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '回到正文调整' })).toBeEnabled()
+    expect(api.getCurrentChapterProduction).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: '去审校定稿' }))
+    expect(await screen.findByRole('dialog', { name: 'AI 导演' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '提交审校' })).toBeEnabled()
   })
 
   it('adds evidence to the original timeline without changing the novel timeline', async () => {
@@ -2338,12 +2803,14 @@ describe('App', () => {
     await user.click(screen.getByRole('button', { name: '创建作品并进入工作台' }))
 
     await openUtilityDestination('打开任务中心')
-    await user.click(await screen.findByText('章节候选已生成'))
-    await user.click(await screen.findByRole('button', { name: 'chapter_brief · aaaaaaaa' }))
+    expect(await screen.findByText('选一项任务查看详情')).toBeVisible()
+    await user.click(await screen.findByRole('button', { name: /本章章纲候选.*已完成/ }))
+    await user.click(await screen.findByRole('button', { name: '查看任务结果 1' }))
+    await user.click(screen.getByText('查看技术详情'))
     expect(await screen.findByText('{"title":"第一章 名单之前"}')).toBeVisible()
     await user.click(screen.getByRole('button', { name: '回到单章生产台' }))
     expect(await screen.findByRole('dialog', { name: '本章候选生产台' })).toBeVisible()
-    expect(await screen.findByLabelText('开篇钩子')).toHaveValue(outline.current_version.content.opening_hook)
+    expect(await within(await screen.findByRole('dialog', { name: '本章候选生产台' })).findByLabelText('开篇钩子')).toHaveValue(outline.current_version.content.opening_hook)
     expect(legacyUpdate).not.toHaveBeenCalled()
   })
 

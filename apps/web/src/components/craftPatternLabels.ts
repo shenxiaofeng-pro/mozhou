@@ -23,3 +23,13 @@ export const craftAssetTypeLabels: Record<CraftPatternAssetType, string> = {
   book_evolution: '单书演变卡',
   fusion_material: '多书融合素材',
 }
+
+export function craftText(text: string) {
+  return text.replace(/\b[a-z]+(?:_[a-z]+)*\b/g, (key) =>
+    Object.hasOwn(craftDimensionLabels, key) ? craftDimensionLabels[key as CraftPatternDimension] : key)
+}
+
+export function craftName(name: string, dimension: CraftPatternDimension) {
+  if (!/^[a-z][\w-]*$/i.test(name)) return craftText(name)
+  return craftDimensionLabels[dimension] ?? '未知状态'
+}

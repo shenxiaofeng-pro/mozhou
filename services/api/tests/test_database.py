@@ -188,7 +188,7 @@ def test_database_upgrades_v21_to_latest_without_losing_existing_jobs(
     database.initialize()
 
     with database.connect() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 32
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 34
         assert (
             connection.execute("SELECT id FROM jobs WHERE id = ?", (job.id,)).fetchone()[0]
             == job.id
@@ -335,7 +335,7 @@ def test_database_upgrades_v23_projects_to_nonblocking_topic_drafts(
         migration_count = connection.execute(
             "SELECT COUNT(*) FROM schema_migrations WHERE version = 24"
         ).fetchone()[0]
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 32
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 34
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
     by_project = {row["project_id"]: row for row in rows}
@@ -349,7 +349,7 @@ def test_database_upgrades_v23_projects_to_nonblocking_topic_drafts(
     assert all(row["confirmed_revision"] is None for row in rows)
     assert all(row["onboarding_required"] == 0 for row in rows)
     assert migration_count == 1
-    assert len(list((tmp_path / "backups").glob("mozhou-before-v32-*.db"))) == 1
+    assert len(list((tmp_path / "backups").glob("mozhou-before-v34-*.db"))) == 1
 
     assert repository.get_workspace(with_blueprint.project.id).next_action == "continue_writing"
     assert repository.get_workspace(without_blueprint.project.id).next_action == "plan_book"
@@ -405,7 +405,7 @@ def test_database_upgrades_v24_with_append_only_craft_pattern_tables(
             "craft_pattern_job_outputs",
             "project_craft_pattern_assets",
         } <= names
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 32
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 34
         assert (
             connection.execute(
                 "SELECT title FROM projects WHERE id = ?",
@@ -421,7 +421,7 @@ def test_database_upgrades_v24_with_append_only_craft_pattern_tables(
         )
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
-    assert len(list((tmp_path / "backups").glob("mozhou-before-v32-*.db"))) == 1
+    assert len(list((tmp_path / "backups").glob("mozhou-before-v34-*.db"))) == 1
 
 
 def test_database_upgrades_v25_with_immutable_writing_pattern_tables(
@@ -468,7 +468,7 @@ def test_database_upgrades_v25_with_immutable_writing_pattern_tables(
             "writing_pattern_profile_versions",
             "project_writing_pattern_profiles",
         } <= names
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 32
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 34
         assert (
             connection.execute(
                 "SELECT title FROM projects WHERE id = ?",
@@ -484,7 +484,7 @@ def test_database_upgrades_v25_with_immutable_writing_pattern_tables(
         )
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
-    assert len(list((tmp_path / "backups").glob("mozhou-before-v32-*.db"))) == 1
+    assert len(list((tmp_path / "backups").glob("mozhou-before-v34-*.db"))) == 1
 
 
 def test_database_adds_brief_columns_to_existing_chapter_table(tmp_path: Path) -> None:
@@ -548,17 +548,17 @@ def test_database_upgrade_creates_one_backup_and_records_schema_version(tmp_path
     database = Database(database_path)
     database.initialize()
 
-    backups = list((tmp_path / "backups").glob("mozhou-before-v32-*.db"))
+    backups = list((tmp_path / "backups").glob("mozhou-before-v34-*.db"))
     assert len(backups) == 1
     assert list((tmp_path / "backups").iterdir()) == backups
     with closing(sqlite3.connect(database_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (32,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (34,)
     with closing(sqlite3.connect(backups[0])) as connection:
         assert connection.execute("SELECT value FROM markers").fetchone() == ("升级前内容",)
 
     database.initialize()
 
-    assert list((tmp_path / "backups").glob("mozhou-before-v32-*.db")) == backups
+    assert list((tmp_path / "backups").glob("mozhou-before-v34-*.db")) == backups
 
 
 @pytest.mark.parametrize("source_version", [1, 2])
@@ -618,7 +618,7 @@ def test_database_runs_v1_and_v2_fixtures_to_latest_without_losing_data(
         assert connection.execute("SELECT value FROM markers").fetchone() == (
             f"v{source_version} 原稿",
         )
-        assert connection.execute("PRAGMA user_version").fetchone() == (32,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (34,)
 
     assert chapter == ("原稿", "", "", "")
     assert generation == ("demo", "replay-v1")
@@ -655,8 +655,10 @@ def test_database_runs_v1_and_v2_fixtures_to_latest_without_losing_data(
         (30, "chapter_production_workbench"),
         (31, "canon_reconciliation_and_author_preferences"),
         (32, "project_trash"),
+        (33, "repair_manuscript_chapters"),
+        (34, "skippable_chapter_feedback"),
     ]
-    assert len(list((tmp_path / "backups").glob("mozhou-before-v32-*.db"))) == 1
+    assert len(list((tmp_path / "backups").glob("mozhou-before-v34-*.db"))) == 1
 
 
 def test_v19_rebuilds_job_constraints_without_losing_v18_jobs(
@@ -703,7 +705,7 @@ def test_v19_rebuilds_job_constraints_without_losing_v18_jobs(
     assert was_created is True
     assert created.kind == JobKind.SANDBOX_AI_ROUND
     with closing(sqlite3.connect(database_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (32,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (34,)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         for table in ("generation_runs", "fact_change_sets", "text_change_sets"):
             columns = {
@@ -794,7 +796,7 @@ def test_v28_adds_dedicated_pattern_routes_without_losing_v27_jobs(
     assert pattern_job.kind == JobKind.PATTERN_ADAPTATION
     assert pattern_chunk.kind == JobKind.PATTERN_ADAPTATION
     with closing(sqlite3.connect(database_path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (32,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (34,)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
@@ -1099,7 +1101,7 @@ def test_failed_migration_keeps_original_database_and_readable_backup(
             is None
         )
 
-    backups = list((tmp_path / "backups").glob("mozhou-before-v32-*.db"))
+    backups = list((tmp_path / "backups").glob("mozhou-before-v34-*.db"))
     assert len(backups) == 1
     with closing(sqlite3.connect(backups[0])) as connection:
         assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
@@ -1132,3 +1134,84 @@ def test_database_rejects_corrupt_file_without_replacing_it(tmp_path: Path) -> N
 
     assert database_path.read_bytes() == original_content
     assert not (tmp_path / "backups").exists()
+
+
+def test_v33_repairs_missing_directory_and_versions_including_trash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = Database(tmp_path / "orphans.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(database_module, "MIGRATIONS", MIGRATIONS[:32])
+        patch.setattr(database_module, "CURRENT_SCHEMA_VERSION", 32)
+        database.initialize()
+    projects = ProjectRepository(database)
+    for name in ("作品", "回收站作品"):
+        workspace = projects.create_project(
+            CreateProjectRequest(
+                title=name,
+                genre=Genre.URBAN_REBIRTH,
+                rebirth_year=1998,
+                rebirth_location="南平",
+            )
+        )
+        pid = workspace.project.id
+        with database.connect() as connection:
+            for number, volume in ((2, 1), (3, 2), (4, 2)):
+                connection.execute(
+                    "INSERT INTO chapters(id,project_id,volume_number,chapter_number,title,"
+                    "content,status,revision,updated_at) VALUES(?,?,?,?,?,?,'planned',0,'before')",
+                    (f"{pid}-{number}", pid, volume, number, f"第{number}章", "旧正文"),
+                )
+            # The broken director insert hard-coded volume 1 even for another volume plan.
+            connection.execute(
+                "UPDATE chapters SET volume_number = 1 WHERE project_id = ? AND chapter_number = 3",
+                (pid,),
+            )
+            connection.execute(
+                "INSERT INTO volume_plans(id, project_id, volume_number, content_json, created_at, "
+                "updated_at) VALUES (?, ?, 2, ?, 'before', 'before')",
+                (pid, pid, json.dumps({"title": "旧计划第二卷"})),
+            )
+            connection.execute(
+                "INSERT INTO rolling_chapter_plans(id, project_id, volume_plan_id, chapter_number, "
+                "content_json, created_at, updated_at) VALUES (?, ?, ?, 3, '{}', 'before', 'before')",
+                (pid, pid, pid),
+            )
+            if name == "回收站作品":
+                connection.execute("INSERT INTO project_trash VALUES (?, 'before', ?)", (pid, pid))
+    database.initialize()
+    with database.connect() as connection:
+        rows = connection.execute(
+            "SELECT c.id,c.chapter_number,c.content,c.sort_key,v.volume_number,cv.source,"
+            "cv.content,cv.content_sha256 FROM chapters c "
+            "LEFT JOIN manuscript_volumes v ON v.id=c.volume_id AND v.project_id=c.project_id "
+            "LEFT JOIN chapter_versions cv ON cv.chapter_id=c.id ORDER BY c.project_id,c.chapter_number"
+        ).fetchall()
+        assert len(rows) == 8
+        for row in rows:
+            number = row["chapter_number"]
+            assert row["volume_number"] == (1 if number <= 2 else 2)
+            assert row["sort_key"] == (1024 if number % 2 else 2048)
+            assert row["source"] == "initial"
+            assert row[2] == row[6] == ("" if number == 1 else "旧正文")
+            assert row[7] == sha256(row[2].encode()).hexdigest()
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM manuscript_volumes WHERE title='旧计划第二卷'"
+            ).fetchone()[0]
+            == 2
+        )
+        assert tuple(connection.execute("SELECT * FROM project_trash").fetchone()) == (
+            pid,
+            "before",
+            pid,
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute("UPDATE chapters SET title='禁止修改' WHERE project_id=?", (pid,))
+        assert not connection.execute("PRAGMA foreign_key_check").fetchall()
+        before = list(connection.iterdump())
+        MIGRATIONS[32].upgrade(connection, SCHEMA)
+        assert list(connection.iterdump()) == before
+    database.initialize()
+    assert len(list((tmp_path / "backups").glob("mozhou-before-v34-*.db"))) == 1

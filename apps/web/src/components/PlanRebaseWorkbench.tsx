@@ -53,7 +53,7 @@ const volumeFields: Array<{ field: keyof VolumePlanContent; label: string; multi
   { field: 'verification', label: '验证标准', multiline: true },
 ]
 
-const rollingFields: Array<{ field: Exclude<keyof RollingChapterPlanContent, 'scene_beats'>; label: string; multiline?: boolean }> = [
+const rollingFields: Array<{ field: Exclude<keyof RollingChapterPlanContent, 'scene_beats' | 'volume_number' | 'foreshadowing'>; label: string; multiline?: boolean }> = [
   { field: 'chapter_number', label: '章节序号' },
   { field: 'title', label: '章节标题' },
   { field: 'reader_promise', label: '读者承诺', multiline: true },
@@ -126,7 +126,7 @@ function dependencyReasonLabel(reason: string): string {
     base_blueprint_dependency_changed: '整书蓝图版本发生变化',
     creative_context_dependency_changed: '创作依赖快照发生变化',
   }
-  return labels[reason] ?? reason
+  return labels[reason] ?? '未知状态'
 }
 
 function conflictMessage(code: string | null, preservesInput = true): string {
@@ -276,20 +276,20 @@ export function PlanRebaseWorkbench({ projectId, active, onAdopted }: PlanRebase
   }
 
   const affectedLabels = useMemo(() => (
-    impact?.affected_blueprint_fields.map((field) => blueprintFields.find((item) => item.field === field)?.label ?? field) ?? []
+    impact?.affected_blueprint_fields.map((field) => blueprintFields.find((item) => item.field === field)?.label ?? '未知状态') ?? []
   ), [impact?.affected_blueprint_fields])
 
-  if (!active) return null
+  if (!active || (impact && !impact.can_rebase && !impact.reasons.length && !candidate && !error)) return null
 
   return (
     <section className="plan-rebase-workbench" aria-labelledby="plan-rebase-title">
       <header>
         <div>
-          <small>PLAN REBASE</small>
+          <small>后续计划</small>
           <h4 id="plan-rebase-title">安全更新全书计划</h4>
         </div>
         <span data-state={candidate?.state ?? (impact?.can_rebase ? 'ready' : 'current')}>
-          {candidate?.state === 'adopted' ? '已采用' : candidate ? '候选未采用' : impact?.can_rebase ? '等待生成候选' : '无需更新'}
+          {candidate?.state === 'adopted' ? '已采用' : candidate ? '候选未采用' : impact?.can_rebase ? '等待生成候选' : loading ? '正在核对' : '待复核'}
         </span>
       </header>
 

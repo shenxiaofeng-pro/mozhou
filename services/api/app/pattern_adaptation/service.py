@@ -9,7 +9,7 @@ from typing import Literal, Protocol, cast
 from urllib.parse import urlparse
 from uuid import uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.ai import (
     AiGateway,
@@ -22,9 +22,9 @@ from app.context.compiler import estimate_tokens
 from app.creative_safety import CreativeSafetyProvenance
 from app.database import Database
 from app.director.repository import DirectorRepository
-from app.jobs.models import AttemptState, Job, JobKind
+from app.jobs.models import AttemptState, Job, JobKind, JobState
 from app.jobs.repository import JobRepository
-from app.jobs.runtime import JobExecutionContext, JobExecutionError
+from app.jobs.runtime import JobCancellationRequested, JobExecutionContext, JobExecutionError
 from app.models import (
     AiStatus,
     BookBlueprint,
@@ -68,7 +68,14 @@ from app.pattern_adaptation.repository import (
     PatternAdaptationRepository,
     candidate_content_sha256,
 )
-from app.providers import AiTaskType, ModelProfile, ModelProfileRepository
+from app.providers import (
+    AiErrorCategory,
+    AiTaskType,
+    ModelProfile,
+    ModelProfileNotFoundError,
+    ModelProfileRepository,
+)
+from app.providers.errors import TruncatedProviderResponseError
 from app.repository import now_iso
 from app.topic_decisions import (
     TopicDecisionNotConfirmedError,
@@ -90,6 +97,49 @@ from app.writing_patterns.repository import (
 PATTERN_ADAPTATION_PROMPT_VERSION = "pattern-adaptation-v1"
 PATTERN_ADAPTATION_WORKFLOW = "pattern_adaptation"
 PATTERN_ADAPTATION_OUTPUT_TOKENS = 12_000
+
+_DRAFT_ERRORS = {
+    "exactly_three_candidates_required": "模型没有给出完整的三套方案，请重新预览后再试",
+    "source_term_in_output": "方案中保留了来源作品的专名，请重新预览并要求重构",
+    "relationships_must_be_rebuilt": "三套方案里有一套沿用了原来的人物关系，请要求重构人物关系",
+    "duplicate_candidates": "三套方案过于相似，至少两套内容重复，请重新预览后再试",
+    "candidates_not_structurally_distinct": "三套方案过于相似，请拉开核心冲突、人物关系或场景安排的差异",
+    "declared_axes_not_supported": "方案标出的差异与实际内容不符，请重新预览后再试",
+    "incomplete_blueprint": "有方案的整书蓝图不完整，请重新预览并要求补齐蓝图",
+    "invalid_key_scenes": "每套方案需要列出三到八个不同的关键场景，请重新预览后再试",
+    "invalid_distinct_axes": "每套方案至少需要说明两处结构差异，请重新预览后再试",
+    "truncated_response": "方案超出了模型的输出长度限制，请精简要求后重新预览",
+    "invalid_response": "模型没有按要求给出完整的蓝图、关键场景和改编说明，请重新预览后再试",
+}
+
+
+def _draft_error(error: Exception) -> tuple[str, str]:
+    # Only expose known codes. Validation errors can embed untrusted model text.
+    code = "invalid_response"
+    if isinstance(error, PatternAdaptationConflictError) and str(error) in _DRAFT_ERRORS:
+        code = str(error)
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, TruncatedProviderResponseError):
+            code = "truncated_response"
+            break
+        if isinstance(cause, ValidationError):
+            for item in cause.errors(include_input=False, include_context=False):
+                location = item["loc"]
+                if location[:1] != ("candidates",):
+                    continue
+                if len(location) <= 2:
+                    code = "exactly_three_candidates_required"
+                else:
+                    code = {
+                        "blueprint": "incomplete_blueprint",
+                        "key_scene_sequence": "invalid_key_scenes",
+                        "distinct_axes": "invalid_distinct_axes",
+                    }.get(str(location[2]), code)
+                break
+            break
+        cause = cause.__cause__
+    return code, _DRAFT_ERRORS[code]
 
 
 class PatternAdaptationGateway(Protocol):
@@ -162,6 +212,7 @@ class PatternAdaptationService:
                     exclude={
                         "expected_preview_sha256",
                         "confirm_external_processing",
+                        "confirm_unknown_cost",
                         "max_estimated_cost_microusd",
                     }
                 )
@@ -170,13 +221,18 @@ class PatternAdaptationService:
         preview = planned.preview
         if preview.preview_sha256 != request.expected_preview_sha256:
             raise PatternAdaptationConflictError("preview_changed")
-        if preview.cost_status == PatternAdaptationCostStatus.UNAVAILABLE:
+        if (
+            preview.cost_status == PatternAdaptationCostStatus.UNAVAILABLE
+            and not request.confirm_unknown_cost
+        ):
             raise PatternAdaptationConflictError("cost_unavailable")
-        if not planned.is_local:
-            if not request.confirm_external_processing:
-                raise PatternAdaptationConflictError("external_processing_not_confirmed")
-            if request.max_estimated_cost_microusd is None:
-                raise PatternAdaptationConflictError("cost_limit_required")
+        if not planned.is_local and not request.confirm_external_processing:
+            raise PatternAdaptationConflictError("external_processing_not_confirmed")
+        if (
+            preview.cost_status == PatternAdaptationCostStatus.KNOWN
+            and request.max_estimated_cost_microusd is None
+        ):
+            raise PatternAdaptationConflictError("cost_limit_required")
         if (
             request.max_estimated_cost_microusd is not None
             and preview.estimated_cost_microusd is not None
@@ -239,9 +295,22 @@ class PatternAdaptationService:
                 "base_blueprint_revision": preview.base_blueprint_revision,
             },
         )
+        # Explicit resubmission of an unchanged preview reuses the frozen job.
+        if job.state in {JobState.FAILED, JobState.CANCELLED, JobState.INTERRUPTED}:
+            return self.jobs.retry_job(job.id)
         return self.jobs.get_job(job.id)
 
     def handle(self, context: JobExecutionContext, job: Job) -> None:
+        try:
+            self._generate(context, job)
+        except (JobExecutionError, JobCancellationRequested):
+            raise
+        except Exception as error:
+            raise JobExecutionError(
+                "local_processing_failed", "原创迁移在本地处理失败，请重新预览后再试"
+            ) from error
+
+    def _generate(self, context: JobExecutionContext, job: Job) -> None:
         if job.kind != JobKind.PATTERN_ADAPTATION or job.workflow != PATTERN_ADAPTATION_WORKFLOW:
             raise JobExecutionError("invalid_workflow", "原创迁移任务类型无效")
         task = _PatternAdaptationJobInput.model_validate(self.jobs.load_input(job.id))
@@ -286,27 +355,22 @@ class PatternAdaptationService:
                 duration_ms=metrics.duration_ms if metrics else None,
                 estimated_cost_microusd=(metrics.estimated_cost_microusd if metrics else None),
             )
-        except AiProviderError as error:
+        except (AiProviderError, PatternAdaptationConflictError, ValidationError) as error:
+            if (
+                isinstance(error, AiProviderError)
+                and error.category != AiErrorCategory.INVALID_RESPONSE
+            ):
+                code, message = error.category.value, error.safe_message
+            else:
+                code, message = _draft_error(error)
             self.jobs.finish_attempt(
                 attempt.id,
                 AttemptState.FAILED,
-                duration_ms=error.duration_ms,
-                error_code=error.category.value,
-                error_message=error.safe_message,
+                duration_ms=error.duration_ms if isinstance(error, AiProviderError) else None,
+                error_code=code,
+                error_message=message,
             )
-            raise JobExecutionError(error.category.value, error.safe_message) from error
-        except (PatternAdaptationConflictError, ValueError) as error:
-            self.jobs.finish_attempt(
-                attempt.id,
-                AttemptState.FAILED,
-                error_code="invalid_response",
-                error_message="AI 返回的原创迁移方案未通过结构校验",
-            )
-            self.repository.mark_invalid(proposal.id, str(error))
-            raise JobExecutionError(
-                "invalid_response",
-                "AI 返回的原创迁移方案未通过结构校验",
-            ) from error
+            raise JobExecutionError(code, message) from error
 
         self.jobs.put_artifact(
             job.id,
@@ -415,6 +479,13 @@ class PatternAdaptationService:
         timestamp = now_iso()
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            content = DirectorRepository.adoption_content(
+                connection, project_id, version.blueprint, adopt_title=request.adopt_title
+            )
+            content_hash = canonical_sha256(content.model_dump(mode="json"))
+            adopted_version_id = self.repository.adoption_version_id(
+                connection, candidate, content, timestamp
+            )
             replay = connection.execute(
                 """
                 SELECT * FROM writing_pattern_adoptions
@@ -425,7 +496,8 @@ class PatternAdaptationService:
             if replay is not None:
                 if (
                     replay["candidate_id"] != candidate_id
-                    or replay["candidate_version_id"] != version.id
+                    or replay["blueprint_content_sha256"] != content_hash
+                    or replay["candidate_version_id"] != adopted_version_id
                 ):
                     raise PatternAdaptationConflictError("idempotency_conflict")
                 blueprint_row = connection.execute(
@@ -443,8 +515,6 @@ class PatternAdaptationService:
                 "SELECT * FROM book_blueprints WHERE project_id = ?",
                 (project_id,),
             ).fetchone()
-            content = version.blueprint
-            content_hash = canonical_sha256(content.model_dump(mode="json"))
             if current_row is None:
                 if proposal.base_blueprint_id is not None:
                     raise PatternAdaptationConflictError("base_blueprint_changed")
@@ -547,7 +617,7 @@ class PatternAdaptationService:
                     project_id,
                     proposal.id,
                     candidate_id,
-                    version.id,
+                    adopted_version_id,
                     blueprint_id,
                     revision,
                     content_hash,
@@ -854,13 +924,7 @@ class PatternAdaptationService:
                 is None
             ):
                 raise PatternAdaptationNotFoundError(project_id)
-            adoption_row = connection.execute(
-                """
-                SELECT * FROM writing_pattern_adoptions
-                WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 1
-                """,
-                (project_id,),
-            ).fetchone()
+            adoption_row = self._latest_adoption(connection, project_id)
         if adoption_row is None:
             try:
                 self.patterns.get_active_profile(project_id)
@@ -1077,7 +1141,7 @@ class PatternAdaptationService:
                 input_tokens * input_rate + output_tokens * output_rate + 999_999
             ) // 1_000_000
             cost_status = PatternAdaptationCostStatus.KNOWN
-        elif is_local:
+        elif is_local and provider_profile is None:
             estimated_cost = 0
             cost_status = PatternAdaptationCostStatus.FREE
         else:
@@ -1181,7 +1245,15 @@ class PatternAdaptationService:
             profile = self.profiles.get_task_profile(AiTaskType.PATTERN_ADAPTATION)
         gateway = self.manager.gateway_for(profile.id) if profile else self.manager.gateway()
         status = gateway.status()
-        if not status.configured or (profile is not None and status.profile_id != profile.id):
+        if profile is None and status.profile_id is not None:
+            try:
+                profile = self.profiles.get_profile(status.profile_id)
+            except ModelProfileNotFoundError as error:
+                raise AiNotConfiguredError from error
+        if not status.configured or (
+            profile is not None
+            and (status.profile_id != profile.id or status.model != profile.model)
+        ):
             raise AiNotConfiguredError
         return gateway, profile, status
 
@@ -1464,6 +1536,18 @@ class PatternAdaptationService:
             raise PatternAdaptationConflictError("topic_invalid")
         return premise
 
+    @staticmethod
+    def _latest_adoption(connection: Connection, project_id: str) -> Row | None:
+        # Blueprint revisions are unique per project and survive clock changes
+        # and archive imports that assign fresh record IDs.
+        return connection.execute(
+            """
+            SELECT * FROM writing_pattern_adoptions
+            WHERE project_id = ? ORDER BY blueprint_revision DESC LIMIT 1
+            """,
+            (project_id,),
+        ).fetchone()
+
     def _current_adoption_inputs(
         self, project_id: str
     ) -> tuple[
@@ -1473,13 +1557,7 @@ class PatternAdaptationService:
         BookBlueprint,
     ]:
         with self.database.connect() as connection:
-            row = connection.execute(
-                """
-                SELECT * FROM writing_pattern_adoptions
-                WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 1
-                """,
-                (project_id,),
-            ).fetchone()
+            row = self._latest_adoption(connection, project_id)
         if row is None:
             raise PatternOriginalityGateError("adaptation_not_adopted")
         adoption = self._adoption(row)
@@ -1512,9 +1590,10 @@ class PatternAdaptationService:
             with self.database.connect() as connection:
                 version_row = connection.execute(
                     """
-                    SELECT v.*, c.proposal_id, c.ordinal, c.label, c.why_distinct,
+                    SELECT c.id, c.proposal_id, c.ordinal, c.label, c.why_distinct,
                            c.distinct_axes_json, c.risk_hypotheses_json,
-                           c.created_at, c.updated_at,
+                           c.created_at, c.updated_at, v.blueprint_json, v.changed_fields_json,
+                           v.source, v.key_scene_sequence_json, v.transformation_notes_json,
                            v.revision AS current_revision,
                            v.content_sha256 AS current_content_sha256,
                            v.id AS version_id, v.created_at AS version_created_at

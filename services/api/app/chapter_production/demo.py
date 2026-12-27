@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from app.models import ReviewDimension, ReviewSeverity
+from app.review.rules import EXTERNAL_REVIEW_DIMENSIONS
 
 from .models import (
     AdapterOutlineResult,
@@ -86,10 +87,11 @@ class DeterministicDemoChapterAdapter:
                     CandidateReviewFinding(
                         dimension=dimension,
                         severity=ReviewSeverity.INFO,
-                        summary=f"{dimension.value} 维度已检查 {character_count} 字候选稿。",
+                        summary=f"已检查 {character_count} 字候选稿。",
                         suggestion="由作者结合本章目标决定是否调整。",
                     )
                     for dimension in ReviewDimension
+                    if dimension in EXTERNAL_REVIEW_DIMENSIONS
                 ]
             ),
             prompt_version="chapter-review-demo-v1",

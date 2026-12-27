@@ -1,8 +1,9 @@
 import type { ChapterSummary, ComicEpisodeOutlineDraft, ComicWorkspace, Project } from '@mozhou/contracts'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { checkModelSetup, mockConnected, mockDisconnected } from '../modelTestHelpers'
 import { api } from '../api'
 import { ComicDramaWorkbenchPage } from './ComicDramaWorkbenchPage'
 
@@ -102,6 +103,21 @@ afterEach(() => {
 })
 
 describe('ComicDramaWorkbenchPage', () => {
+  beforeEach(mockConnected)
+
+  it('keeps the current comic season when connecting a model', async () => {
+    mockDisconnected()
+    vi.spyOn(api, 'listComicProjects').mockResolvedValue([comicWorkspace.project])
+    vi.spyOn(api, 'getComicProject').mockResolvedValue(comicWorkspace)
+    vi.spyOn(api, 'getComicAudit').mockResolvedValue([])
+    vi.spyOn(api, 'getComicAssets').mockResolvedValue([])
+    const inspect = vi.spyOn(api, 'previewComicSeason')
+    render(<ComicDramaWorkbenchPage project={project} chapters={[chapter]} onBack={vi.fn()} onOpenTaskCenter={vi.fn()} />)
+    await checkModelSetup()
+    expect(screen.getByRole('heading', { name: comicWorkspace.project.title })).toBeVisible()
+    expect(inspect).not.toHaveBeenCalled()
+  })
+
   it('preserves edits after a failed revision and protects a new season form', async () => {
     const rejected = rejectedWorkspace()
     vi.spyOn(api, 'listComicProjects').mockResolvedValue([rejected.project])
@@ -235,6 +251,20 @@ describe('ComicDramaWorkbenchPage', () => {
     })))
     expect(await screen.findByRole('button', { name: '批准大纲' })).toBeVisible()
   })
+  it('defaults to the first continuous written range and prevents crossing a gap', async () => {
+    vi.spyOn(api, 'listComicProjects').mockResolvedValue([])
+    const chapters = [false, true, true, false, true].map((has_content, index) => ({
+      ...chapter, id: String(index), chapter_number: index + 1, has_content,
+    }))
+    render(<ComicDramaWorkbenchPage project={project} chapters={chapters} onBack={vi.fn()} onOpenTaskCenter={vi.fn()} />)
+    const start = await screen.findByRole('combobox', { name: '起始章' })
+    const end = screen.getByRole('combobox', { name: '结束章' })
+    expect(start).toHaveValue('1')
+    expect(end).toHaveValue('2')
+    expect(start.querySelector('option[value="0"]')).toBeDisabled()
+    expect(end.querySelector('option[value="4"]')).toBeDisabled()
+  })
+
   it('creates an isolated comic project from a continuous chapter range', async () => {
     vi.spyOn(api, 'listComicProjects').mockResolvedValue([])
     const create = vi.spyOn(api, 'createComicProject').mockResolvedValue(comicWorkspace)

@@ -40,6 +40,8 @@
       },
       "ai_body": "赵峥在仓库门口反复回想过去，慢慢解释自己为什么要查盐引，又慢慢罗列每一种可能。他记得1983年的盐业流通政策会调整，这个秘密尚未告诉县令。他继续解释很久，最后才拿到三百斤盐引。",
       "final_body": "赵峥记得1983年的盐业流通政策会调整，这个秘密尚未告诉县令。赵峥得到三百斤盐引，随后来到南平仓库。",
+      "sentence_kinds": ["future_knowledge", "resource_state"],
+      "explicit_body": "赵峥记得1983年的盐业流通政策会调整。赵峥追查盐引的秘密。赵峥得到三百斤盐引。赵峥抵达南平仓库。",
       "expected_canon_kinds": ["future_knowledge", "story_thread", "resource_state", "location_state"]
     },
     {
@@ -73,8 +75,10 @@
         "scene_beats": ["七天工资倒计时", "林川核对试单", "现金流方案通过", "旧厂徽暴露"]
       },
       "ai_body": "林川站在纸厂门口慢慢思考，他反复解释七天工资的每一个数字，又长篇解释自己为什么必须拿下试单。他得知旧厂订单被截走，决定带着父亲离开南平，并准备三万元现金。",
-      "final_body": "林川得知旧厂订单被截走，决定带着父亲离开南平。林川获得三万元现金。",
-      "expected_canon_kinds": ["character_knowledge", "character_state", "location_state", "resource_state"]
+      "final_body": "林川得知旧厂订单被截走，决定带着父亲离开南平。林川获得三万元现金。林川抵达泉州。",
+      "sentence_kinds": ["character_knowledge", "resource_state", "location_state"],
+      "explicit_body": "林川得知旧厂订单被截走。林川决定带着父亲离开南平。林川获得三万元现金。林川抵达泉州。",
+      "expected_canon_kinds": ["character_knowledge", "character_state", "resource_state", "location_state"]
     },
     {
       "id": "eastern-fantasy",
@@ -108,6 +112,8 @@
       },
       "ai_body": "陆沉在测灵碑前慢慢思索，他用很长的篇幅解释灵石、境界和寿元之间的每一种可能。他耗尽三枚灵石，终于突破筑基境界，随后又反复解释这次突破的意义。",
       "final_body": "陆沉耗尽三枚灵石，终于突破筑基境界。陆沉进入云泽宗门，与师姐结盟。",
+      "sentence_kinds": ["resource_state", "location_state"],
+      "explicit_body": "陆沉耗尽三枚灵石。陆沉终于突破筑基境界。陆沉进入云泽宗门。陆沉与师姐结盟。",
       "expected_canon_kinds": ["resource_state", "progression", "location_state", "relationship"]
     },
     {
@@ -142,6 +148,8 @@
       },
       "ai_body": "艾琳在白塔阶梯上慢慢思考，她用很长的篇幅解释禁咒、金币和阵营的所有可能。她进入白塔，发现禁咒需要献出金币，随后与银盾骑士结盟，又反复解释了很久。",
       "final_body": "艾琳进入白塔，发现禁咒需要献出金币，随后与银盾骑士结盟。",
+      "sentence_kinds": ["location_state"],
+      "explicit_body": "艾琳进入白塔。艾琳发现禁咒需要献出金币。艾琳耗尽金币。艾琳与银盾骑士结盟。",
       "expected_canon_kinds": ["location_state", "character_knowledge", "resource_state", "relationship"]
     }
   ]

@@ -14,6 +14,7 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { checkModelSetup, mockConnected, mockDisconnected } from '../modelTestHelpers'
 import { ApiError, api } from '../api'
 import { PatternAdaptationWorkbench } from './PatternAdaptationWorkbench'
 
@@ -214,6 +215,58 @@ const emptyGate: PatternOriginalityGateState = {
   report_is_current: false,
 }
 
+function mockSecondRound() {
+  const base = {
+    base_blueprint_id: adoption.blueprint.id,
+    base_blueprint_revision: adoption.blueprint.revision,
+    base_blueprint_content_sha256: adoption.adoption.blueprint_content_sha256,
+  }
+  const nextJob = { ...job, id: 'job-2' }
+  const next: PatternAdaptationProposal = {
+    ...proposal, ...base, id: 'proposal-2', job_id: nextJob.id,
+    candidates: proposal.candidates.map((item) => ({
+      ...item, id: `new-${item.id}`, proposal_id: 'proposal-2',
+      current_version: {
+        ...item.current_version, id: `new-${item.current_version.id}`, candidate_id: `new-${item.id}`,
+        blueprint: { ...item.current_version.blueprint, relationship_design: `重构后的关系${item.ordinal}` },
+      },
+    })),
+  }
+  const chosen = next.candidates[1]
+  const edited: PatternAdaptationCandidate = {
+    ...chosen,
+    current_version: {
+      ...chosen.current_version, id: 'edited-version', revision: 1, source: 'author_edit',
+      blueprint: { ...chosen.current_version.blueprint, relationship_design: '师徒转为合伙人' },
+      changed_fields: ['relationship_design'], content_sha256: sha('e'),
+    },
+  }
+  const result: AdoptPatternAdaptationResult = {
+    ...adoption,
+    adoption: {
+      ...adoption.adoption, id: 'adoption-2', proposal_id: next.id,
+      candidate_id: chosen.id, candidate_version_id: edited.current_version.id,
+      blueprint_revision: 1, blueprint_content_sha256: sha('c'),
+    },
+    blueprint: {
+      ...adoption.blueprint, revision: 1, source_candidate_id: chosen.id,
+      content: edited.current_version.blueprint,
+    },
+  }
+  const report: PatternOriginalityReport = {
+    ...mediumReport, id: 'report-2', adoption_id: result.adoption.id, blueprint_revision: 1,
+    candidate_version_id: edited.current_version.id, candidate_content_sha256: sha('e'), blueprint_content_sha256: sha('c'),
+  }
+  vi.mocked(api.previewPatternAdaptation).mockResolvedValue({ ...preflight, ...base })
+  vi.mocked(api.startPatternAdaptation).mockResolvedValue({ ...nextJob, state: 'queued', current_step: '' })
+  vi.spyOn(api, 'getJob').mockResolvedValue({ ...nextJob, chunks: [], attempts: [], artifacts: [], events: [] })
+  vi.mocked(api.getPatternAdaptationResult).mockResolvedValue(next)
+  vi.mocked(api.editPatternAdaptationCandidate).mockResolvedValue(edited)
+  vi.mocked(api.adoptPatternAdaptationCandidate).mockResolvedValue(result)
+  vi.mocked(api.runPatternOriginalityCheck).mockResolvedValue(report)
+  return result
+}
+
 describe('PatternAdaptationWorkbench', () => {
   beforeEach(() => {
     vi.spyOn(api, 'getPatternOriginalityGate').mockResolvedValue(emptyGate)
@@ -235,6 +288,18 @@ describe('PatternAdaptationWorkbench', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+  })
+
+  beforeEach(mockConnected)
+
+  it('keeps adaptation intent when connecting a model instead of requesting a preflight', async () => {
+    mockDisconnected()
+    render(<PatternAdaptationWorkbench workspace={workspace} profile={profile} />)
+    const intent = screen.getByLabelText('这次迁移最想改变什么')
+    await userEvent.type(intent, '重构人物关系')
+    await checkModelSetup()
+    expect(intent).toHaveValue('重构人物关系')
+    expect(api.previewPatternAdaptation).not.toHaveBeenCalled()
   })
 
   it('previews safe external scope, compares exactly three isolated candidates, edits, adopts, then requires viewing a medium report before acknowledgement', async () => {
@@ -282,15 +347,53 @@ describe('PatternAdaptationWorkbench', () => {
     ))
 
     await user.click(within(comparison).getAllByRole('button', { name: '采用并检查原创性' })[0])
+    expect(api.adoptPatternAdaptationCandidate).toHaveBeenCalledWith(
+      projectId, 'candidate-1', expect.objectContaining({ adopt_title: false }),
+    )
     expect(await screen.findByText('中风险 · 58 分')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '确认已完成原创改编' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '查看完整风险报告' }))
     expect(await screen.findByText('人物功能组合与多条抽象规则接近，需要作者确认已完成重构。')).toBeInTheDocument()
+    expect(screen.queryAllByText(/relationship_function|验证指纹|ffffffffff|writing-pattern-originality/)).toHaveLength(0)
     await user.click(screen.getByRole('button', { name: '确认已完成原创改编' }))
     expect(await screen.findByText('原创性检查已通过')).toBeInTheDocument()
   })
 
-  it('refuses to start a remote task when pricing is unavailable', async () => {
+  it('honours the exact known budget and expands a polled result without stale progress', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api.previewPatternAdaptation).mockResolvedValue({
+      ...preflight, estimated_cost_microusd: 12_501,
+    })
+    vi.mocked(api.startPatternAdaptation).mockResolvedValue({ ...job, state: 'queued', current_step: '' })
+    vi.spyOn(api, 'getJob').mockResolvedValue({ ...job, chunks: [], attempts: [], artifacts: [], events: [] })
+    const sameTitle = candidate(2)
+    sameTitle.current_version.blueprint.title = workspace.project.title
+    vi.mocked(api.getPatternAdaptationResult).mockResolvedValue({
+      ...proposal, candidates: [candidate(1), sameTitle, candidate(3)],
+    })
+    render(<PatternAdaptationWorkbench workspace={workspace} profile={profile} />)
+    await user.type(screen.getByLabelText('这次迁移最想改变什么'), '改变冲突。')
+    await user.click(screen.getByRole('button', { name: '预览范围与费用' }))
+    await user.click(await screen.findByLabelText('确认发送上述抽象创作资料'))
+    expect(screen.getByText('约 US$ 0.012501')).toBeVisible()
+    const limit = screen.getByRole('spinbutton')
+    const submit = screen.getByRole('button', { name: '生成 3 套候选' })
+    expect(limit).toHaveValue(0.012501)
+    await user.clear(limit)
+    await user.type(limit, '0.0125')
+    expect(submit).toBeDisabled()
+    await user.clear(limit)
+    await user.type(limit, '0.012501')
+    await user.click(submit)
+    expect(api.startPatternAdaptation).toHaveBeenCalledWith(projectId, expect.objectContaining({
+      confirm_unknown_cost: false, max_estimated_cost_microusd: 12_501,
+    }))
+    expect(await screen.findByRole('region', { name: '三套原创迁移候选' })).toBeVisible()
+    expect(screen.queryByRole('checkbox', { name: `同时把书名改为《${workspace.project.title}》` })).not.toBeInTheDocument()
+    expect(screen.queryByText(/正在生成三套候选|候选任务已创建/)).not.toBeInTheDocument()
+  })
+
+  it('requires separate cost and scope confirmations when pricing is unavailable', async () => {
     const user = userEvent.setup()
     vi.mocked(api.previewPatternAdaptation).mockResolvedValue({
       ...preflight,
@@ -302,10 +405,23 @@ describe('PatternAdaptationWorkbench', () => {
     await user.type(screen.getByLabelText('这次迁移最想改变什么'), '重构人物关系。')
     await user.click(screen.getByRole('button', { name: '预览范围与费用' }))
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('费用未知')
-    expect(screen.queryByLabelText('确认发送上述抽象创作资料')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '生成 3 套候选' })).toBeDisabled()
+    const cost = await screen.findByRole('checkbox', { name: '当前模型未配置价格，我理解费用未知，仍要继续。' })
+    const scope = screen.getByLabelText('确认发送上述抽象创作资料')
+    const generate = screen.getByRole('button', { name: '生成 3 套候选' })
+    expect(cost).not.toBeChecked()
+    expect(generate).toBeDisabled()
+    await user.click(scope)
+    expect(generate).toBeDisabled()
+    await user.click(scope)
+    await user.click(cost)
+    expect(generate).toBeDisabled()
     expect(api.startPatternAdaptation).not.toHaveBeenCalled()
+    await user.click(scope)
+    await user.click(generate)
+    expect(api.startPatternAdaptation).toHaveBeenCalledWith(projectId, expect.objectContaining({
+      confirm_unknown_cost: true, confirm_external_processing: true, max_estimated_cost_microusd: null,
+    }))
+    expect(await screen.findByRole('region', { name: '三套原创迁移候选' })).toBeInTheDocument()
   })
 
   it('hard-blocks a high-risk adopted blueprint and offers no acknowledgement escape hatch', async () => {
@@ -329,15 +445,158 @@ describe('PatternAdaptationWorkbench', () => {
     await user.click(await screen.findByLabelText('确认发送上述抽象创作资料'))
     await user.click(screen.getByRole('button', { name: '生成 3 套候选' }))
     const comparison = await screen.findByRole('region', { name: '三套原创迁移候选' })
+    const rename = within(comparison).getByRole('checkbox', { name: '同时把书名改为《回到九八年·方案1》' })
+    expect(rename).not.toBeChecked()
+    await user.click(rename)
+    expect(within(comparison).getByRole('checkbox', { name: '同时把书名改为《回到九八年·方案2》' })).not.toBeChecked()
     await user.click(within(comparison).getAllByRole('button', { name: '采用并检查原创性' })[0])
+    expect(api.adoptPatternAdaptationCandidate).toHaveBeenCalledWith(
+      projectId, 'candidate-1', expect.objectContaining({ adopt_title: true }),
+    )
 
     expect(await screen.findByText('高风险 · 82 分')).toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent('编辑当前实际蓝图并按最新版本重跑检查')
     await user.click(screen.getByRole('button', { name: '查看完整风险报告' }))
     expect(await screen.findByText(highReport.findings[0].summary)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '确认已完成原创改编' })).not.toBeInTheDocument()
-    expect(within(comparison).getAllByRole('button', { name: /已采用，等待门禁|原候选已过期/ })).toHaveLength(3)
+    expect(within(comparison).getByRole('button', { name: '已采用' })).toBeDisabled()
+    const expired = within(comparison).getAllByRole('button', { name: '原候选已过期' })
+    expect(expired).toHaveLength(2)
+    expired.forEach((button) => expect(button).toBeDisabled())
     expect(api.acknowledgePatternOriginalityReport).not.toHaveBeenCalled()
+  })
+
+  it.each(['restored', 'blocked'] as const)('keeps the %s blueprint gate separate from the next three candidates', async (start) => {
+    const user = userEvent.setup()
+    const oldStatus = start === 'blocked' ? '当前实际蓝图被高风险阻断' : '当前实际蓝图已通过原创性门禁'
+    const oldReport = start === 'blocked' ? '高风险 · 82 分' : '低风险 · 12 分'
+    const previous = {
+      ...workspace, book_blueprint: adoption.blueprint,
+      project: { ...workspace.project, title: adoption.blueprint.content.title },
+    }
+    if (start === 'restored') {
+      vi.mocked(api.getPatternOriginalityGate).mockResolvedValue({
+        ...emptyGate, state: 'passed', requires_check: false, adoption: adoption.adoption,
+        blueprint_id: adoption.blueprint.id, blueprint_revision: 0, blueprint_content_sha256: sha('b'),
+        latest_report: { ...mediumReport, status: 'passed', risk_level: 'low', score: 12, findings: [] },
+        report_is_current: true,
+      })
+    } else {
+      vi.mocked(api.runPatternOriginalityCheck).mockResolvedValue({
+        ...mediumReport, status: 'blocked', risk_level: 'high', score: 82,
+      })
+    }
+    function updateWorkspace(updated: WorkspaceSummary) {
+      view.rerender(<PatternAdaptationWorkbench workspace={updated} profile={profile} onWorkspaceChanged={updateWorkspace} />)
+    }
+    const view = render(<PatternAdaptationWorkbench
+      workspace={start === 'restored' ? previous : workspace}
+      profile={profile}
+      onWorkspaceChanged={start === 'restored' ? updateWorkspace : undefined}
+    />)
+    const generate = async () => {
+      await user.click(screen.getByRole('button', { name: '预览范围与费用' }))
+      const consent = await screen.findByLabelText('确认发送上述抽象创作资料')
+      expect(consent).not.toBeChecked()
+      await user.click(consent)
+      await user.click(screen.getByRole('button', { name: '生成 3 套候选' }))
+    }
+    await user.type(screen.getByLabelText('这次迁移最想改变什么'), '改写家庭与竞争者的关系。')
+    if (start === 'blocked') {
+      await generate()
+      const original = await screen.findByRole('region', { name: '三套原创迁移候选' })
+      await user.click(within(original).getByLabelText('同时把书名改为《回到九八年·方案1》'))
+      await user.click(within(original).getAllByRole('button', { name: '采用并检查原创性' })[0])
+      expect(await screen.findByText('高风险 · 82 分')).toBeVisible()
+      expect(within(original).getAllByRole('button', { name: '原候选已过期' })).toHaveLength(2)
+    }
+    expect(await screen.findByText(oldStatus)).toBeVisible()
+    const adopted = mockSecondRound()
+    const updated = {
+      ...previous, book_blueprint: adopted.blueprint,
+      project: { ...previous.project, title: adopted.blueprint.content.title },
+    }
+    vi.spyOn(api, 'getProjectSummary').mockResolvedValue(updated)
+    await generate()
+    expect(await screen.findByText('正在生成三套候选…')).toBeVisible()
+    expect(screen.getByText(oldStatus)).toBeVisible()
+    expect(screen.getByText(oldReport)).toBeVisible()
+    const comparison = within(await screen.findByRole('region', { name: '三套原创迁移候选' }))
+    const actions = comparison.getAllByRole('button', { name: '采用并检查原创性' })
+    expect(actions).toHaveLength(3)
+    actions.forEach((action) => expect(action).toBeEnabled())
+    expect(comparison.queryByText('原候选已过期')).not.toBeInTheDocument()
+    expect(comparison.queryByLabelText('同时把书名改为《回到九八年·方案1》')).not.toBeInTheDocument()
+    expect(api.previewPatternAdaptation).toHaveBeenLastCalledWith(projectId, expect.objectContaining({
+      expected_base_blueprint_revision: 0, expected_base_blueprint_content_sha256: sha('b'),
+    }))
+    await user.click(comparison.getAllByRole('button', { name: '调整此候选' })[1])
+    const relationship = comparison.getByLabelText('人物关系设计')
+    expect(relationship).toHaveValue('重构后的关系2')
+    await user.clear(relationship)
+    await user.type(relationship, '师徒转为合伙人')
+    await user.click(comparison.getByRole('button', { name: '保存候选调整' }))
+    expect(api.editPatternAdaptationCandidate).toHaveBeenCalledWith(projectId, 'new-candidate-2',
+      expect.objectContaining({ expected_revision: 0, changed_fields: ['relationship_design'] }))
+    expect(await comparison.findByText('师徒转为合伙人')).toBeVisible()
+    const rename = comparison.getByLabelText('同时把书名改为《回到九八年·方案2》')
+    expect(rename).not.toBeChecked()
+    await user.click(rename)
+    const adopt = () => user.click(comparison.getAllByRole('button', { name: '采用并检查原创性' })[1])
+    if (start === 'blocked') {
+      vi.mocked(api.adoptPatternAdaptationCandidate).mockRejectedValueOnce(new Error('暂时无法采用'))
+      await adopt()
+      expect(await screen.findByText('暂时无法采用')).toBeVisible()
+      expect(screen.getByText(oldReport)).toBeVisible()
+      expect(screen.getByText(oldStatus)).toBeVisible()
+    }
+    await adopt()
+    expect(api.adoptPatternAdaptationCandidate).toHaveBeenLastCalledWith(
+      projectId, 'new-candidate-2', expect.objectContaining({
+        adopt_title: true, expected_base_blueprint_revision: 0,
+        expected_candidate_revision: 1, expected_candidate_content_sha256: sha('e'),
+      }),
+    )
+    expect(api.runPatternOriginalityCheck).toHaveBeenLastCalledWith(projectId, expect.objectContaining({
+      expected_blueprint_revision: 1, expected_blueprint_content_sha256: sha('c'),
+    }))
+    expect(await screen.findByText('当前实际蓝图等待作者确认')).toBeVisible()
+    if (start === 'blocked') updateWorkspace(updated)
+    else expect(api.getProjectSummary).toHaveBeenCalledWith(projectId)
+    expect(await screen.findByText('中风险 · 58 分')).toBeVisible()
+    expect(screen.queryByText(oldStatus)).not.toBeInTheDocument()
+    expect(screen.queryByText(oldReport)).not.toBeInTheDocument()
+    expect(comparison.getByRole('button', { name: /^已采用/ })).toBeDisabled()
+    expect(comparison.getAllByRole('button', { name: '原候选已过期' })).toHaveLength(2)
+    expect(api.acknowledgePatternOriginalityReport).not.toHaveBeenCalled()
+  })
+
+  it.each(['queued', 'failed'] as const)('ends progress and offers a new preview on failure from %s', async (state) => {
+    const user = userEvent.setup()
+    const failed: Job = {
+      ...job, state: 'failed', error_code: 'duplicate_candidates',
+      error_message: '三套方案过于相似，请重新预览后再试', current_step: '正在生成三套候选…',
+    }
+    vi.mocked(api.startPatternAdaptation).mockResolvedValue({ ...failed, state })
+    const poll = vi.spyOn(api, 'getJob').mockResolvedValue({
+      ...failed, chunks: [], attempts: [], artifacts: [], events: [],
+    })
+    render(<PatternAdaptationWorkbench workspace={workspace} profile={profile} />)
+    const intent = screen.getByLabelText('这次迁移最想改变什么')
+    await user.type(intent, '重构人物关系。')
+    await user.click(screen.getByRole('button', { name: '预览范围与费用' }))
+    await user.click(await screen.findByLabelText('确认发送上述抽象创作资料'))
+    await user.click(screen.getByRole('button', { name: '生成 3 套候选' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('三套方案过于相似')
+    expect(screen.queryByText(/正在生成三套候选|候选任务已创建|duplicate_candidates/)).not.toBeInTheDocument()
+    expect(poll).toHaveBeenCalledTimes(state === 'queued' ? 1 : 0)
+    expect(api.getPatternAdaptationResult).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '重新预览' }))
+    expect(intent).toHaveValue('重构人物关系。')
+    expect(api.previewPatternAdaptation).toHaveBeenCalledTimes(2)
+    expect(await screen.findByLabelText('确认发送上述抽象创作资料')).not.toBeChecked()
+    expect(screen.getByRole('button', { name: '生成 3 套候选' })).toBeDisabled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('keeps author intent but removes stale confirmation after a 409', async () => {

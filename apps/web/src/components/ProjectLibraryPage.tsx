@@ -1,10 +1,12 @@
 import type { Project, RecoveryPointSummary, Workspace } from '@mozhou/contracts'
 import { type ChangeEvent, useRef, useState } from 'react'
 
+import { useDialogFocus } from '../hooks/useDialogFocus'
 import { api } from '../api'
 import { genreLabels } from '../genre'
 import { BetaEvaluationDialog } from './BetaEvaluationDialog'
 import { ManuscriptImportDialog } from './ManuscriptImportDialog'
+import { ModelAction } from './ModelAction'
 import { NarrativeSandboxDialog } from './NarrativeSandboxDialog'
 import { ProjectTrashConfirmDialog } from './ProjectTrashConfirmDialog'
 import { ProjectTrashDialog } from './ProjectTrashDialog'
@@ -17,7 +19,8 @@ interface ProjectLibraryPageProps {
   onOpen: (projectId: string) => void
   onCreate: () => void
   onOpenGlobalLibrary: () => void
-  onProjectAdded: (workspace: Workspace) => void
+  importedId?: string | null
+  onProjectAdded: (workspace: Workspace, manuscript?: boolean) => void
   onProjectTrashed: (projectId: string) => void
   onProjectRestored: (project: Project) => void
   initialNotice?: string | null
@@ -36,6 +39,7 @@ const updatedAtFormatter = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric',
   month: 'short',
   day: 'numeric',
+  hour: '2-digit', minute: '2-digit',
 })
 
 export function ProjectLibraryPage({
@@ -45,11 +49,15 @@ export function ProjectLibraryPage({
   onOpen,
   onCreate,
   onOpenGlobalLibrary,
+  importedId,
   onProjectAdded,
   onProjectTrashed,
   onProjectRestored,
   initialNotice = null,
 }: ProjectLibraryPageProps) {
+  const [menuId, setMenuId] = useState<string | null>(null)
+  const menuRef = useRef<HTMLElement>(null)
+  useDialogFocus(menuRef, () => setMenuId(null), undefined, menuId !== null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [operationError, setOperationError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(initialNotice)
@@ -216,6 +224,7 @@ export function ProjectLibraryPage({
         </div>
         <div className="project-library-system-status">
           <p><i aria-hidden="true" />作品保存在这台设备上</p>
+          <ModelAction task="settings">模型设置</ModelAction>
           <button type="button" onClick={() => setIsDiagnosticsOpen(true)}>系统诊断</button>
           <button ref={trashButton} type="button" disabled={busyAction !== null || openingProjectId !== null}
             onClick={() => setIsTrashOpen(true)}>作品回收站</button>
@@ -224,7 +233,7 @@ export function ProjectLibraryPage({
 
       <section className="project-library-hero" aria-labelledby="project-library-title">
         <div>
-          <p>MANUSCRIPT DOCK / 作品书架</p>
+          <p>作品书架</p>
           <h1 id="project-library-title">你的作品，都在这里</h1>
           <span>继续上次停下的章节，或者钉住一个新的故事起点。</span>
         </div>
@@ -259,17 +268,33 @@ export function ProjectLibraryPage({
             </span>
             <div className="project-volume-copy">
               <p>{genreLabels[project.genre]} · {project.rebirth_year} · {project.rebirth_location}</p>
-              <h2>{project.title}</h2>
+              <h2><button type="button" disabled={openingProjectId !== null || busyAction !== null}
+                onClick={() => onOpen(project.id)}>{project.title}</button></h2>
               <dl>
-                <div><dt>章节目标</dt><dd>{project.chapter_target_words.toLocaleString('zh-CN')} 字</dd></div>
-                <div><dt>安全存稿</dt><dd>{project.safety_buffer_chapters} 章</dd></div>
+                {project.last_written_chapter !== undefined ? <div><dt>正文</dt>
+                  <dd>{project.last_written_chapter ? `写到第 ${project.last_written_chapter} 章` : '尚未动笔'}</dd></div> : null}
                 <div>
-                  <dt>最近整理</dt>
+                  <dt>最近编辑</dt>
                   <dd><time dateTime={project.updated_at}>{updatedAtFormatter.format(new Date(project.updated_at))}</time></dd>
                 </div>
               </dl>
             </div>
             <div className="project-volume-actions">
+              <button type="button" aria-label={importedId === project.id ? '打开这部作品' : `打开《${project.title}》`}
+                disabled={openingProjectId !== null || busyAction !== null} onClick={() => onOpen(project.id)}>
+                {openingProjectId === project.id ? '正在展开…' : importedId === project.id ? '打开这部作品' : '继续创作'}
+              </button>
+              <button type="button" aria-haspopup="dialog" aria-expanded={menuId === project.id}
+                aria-label={`《${project.title}》更多操作`} disabled={busyAction !== null || openingProjectId !== null}
+                onClick={() => setMenuId(project.id)}>更多</button>
+            </div>
+            {menuId === project.id ? <div className="shelf-menu-layer">
+              <div data-dialog-backdrop onClick={() => setMenuId(null)} />
+              <section ref={menuRef} className="shelf-menu" role="dialog" aria-modal="true" aria-label={`《${project.title}》更多操作`}
+                onClick={(event) => {
+                  if (event.target instanceof Element && event.target.closest('button')) setMenuId(null)
+                }}>
+              <header><strong>{project.title}</strong><button type="button">关闭</button></header>
               <select aria-label={`选择《${project.title}》正文导出格式`} value={exportFormats[project.id] ?? 'markdown'} onChange={(event) => setExportFormats((current) => ({ ...current, [project.id]: event.target.value as 'markdown' | 'docx' | 'epub' }))}>
                 <option value="markdown">Markdown</option><option value="docx">DOCX</option><option value="epub">EPUB</option>
               </select>
@@ -280,14 +305,6 @@ export function ProjectLibraryPage({
                 onClick={() => { void exportManuscript(project) }}
               >
                 {busyAction === `export-manuscript:${project.id}` ? '正在排版…' : '导出正文'}
-              </button>
-              <button
-                type="button"
-                aria-label={`打开《${project.title}》`}
-                disabled={openingProjectId !== null || busyAction !== null}
-                onClick={() => onOpen(project.id)}
-              >
-                {openingProjectId === project.id ? '正在展开…' : '继续创作'}
               </button>
               <button
                 type="button"
@@ -332,13 +349,14 @@ export function ProjectLibraryPage({
               </button>
               <button type="button" aria-label={`将《${project.title}》移入回收站`}
                 disabled={busyAction !== null || openingProjectId !== null}
-                onClick={() => setTrashTarget(project)}>移入回收站</button>
-            </div>
+                className="danger-quiet" onClick={() => setTrashTarget(project)}>移入回收站</button>
+              </section>
+            </div> : null}
             {openRecoveryProjectId === project.id ? (
               <section className="project-recovery-drawer" aria-label={`《${project.title}》恢复点`}>
                 <header>
                   <div>
-                    <p>RECOVERY SEALS / 恢复封签</p>
+                    <p>恢复封签</p>
                     <h3>改写之前，先留一份完整底稿</h3>
                   </div>
                   <span>恢复只会创建副本，不覆盖当前作品</span>
@@ -398,7 +416,7 @@ export function ProjectLibraryPage({
         <ManuscriptImportDialog
           onClose={() => setIsManuscriptImportOpen(false)}
           onImported={(workspace) => {
-            onProjectAdded(workspace)
+            onProjectAdded(workspace, true)
             setNotice(`《${workspace.project.title}》已从稿件创建。`)
           }}
         />

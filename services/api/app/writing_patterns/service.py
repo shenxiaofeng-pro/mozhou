@@ -198,12 +198,14 @@ class WritingPatternService:
             project_id,
             recipe_version_id,
             PreviewWritingPatternReuseRequest.model_validate(
-                request.model_dump(exclude={"expected_preview_sha256"})
+                request.model_dump(exclude={"expected_preview_sha256", "replace_active"})
             ),
         )
         if preview.preview_sha256 != request.expected_preview_sha256:
             raise WritingPatternError("preview_changed")
-        return self.repository.persist_profile(project_id, preview)
+        return self.repository.persist_profile(
+            project_id, preview, replace_active=request.replace_active
+        )
 
     def list_recipes(
         self,

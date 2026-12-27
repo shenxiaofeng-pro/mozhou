@@ -3,6 +3,7 @@ from sqlite3 import Row
 from uuid import uuid4
 
 from app.database import Database
+from app.manuscript.word_count import manuscript_word_count
 from app.models import (
     SerialDailyGoal,
     SerialDashboard,
@@ -22,12 +23,14 @@ class SerialService:
         actual = 0
         for row in version_rows:
             chapter_id = str(row["chapter_id"])
-            current = len(str(row["content"]))
+            if bool(row["is_candidate"]):
+                continue
+            current = manuscript_word_count(str(row["content"]))
             previous = previous_by_chapter.get(chapter_id, 0)
             created_date = (
                 datetime.fromisoformat(str(row["created_at"])).astimezone().date().isoformat()
             )
-            if created_date == goal_date and not bool(row["is_candidate"]):
+            if created_date == goal_date:
                 actual += max(0, current - previous)
             previous_by_chapter[chapter_id] = current
         return actual
@@ -88,7 +91,7 @@ class SerialService:
                 revision=revision,
                 updated_at=updated_at,
             ),
-            total_characters=sum(len(str(row["content"]).replace(" ", "")) for row in chapters),
+            total_characters=sum(manuscript_word_count(str(row["content"])) for row in chapters),
             chapter_count=len(chapters),
             planned_chapters=counts["planned"],
             drafted_chapters=counts["drafted"],

@@ -28,7 +28,7 @@
   color: #193235;
   background: #fdfbf5;
   font: inherit;
-  font-size: .8rem;
+  font-size: var(--text-sm);
 }
 
 .comic-season-switcher button:focus-visible,

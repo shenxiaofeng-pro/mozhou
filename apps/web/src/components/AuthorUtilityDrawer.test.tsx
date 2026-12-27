@@ -11,6 +11,7 @@ function renderDrawer(onClose = vi.fn()) {
     ...render(
       <AuthorUtilityDrawer
         onClose={onClose}
+        onOpenSandbox={() => undefined}
         onOpenSerial={() => undefined}
         onOpenAuthorTools={() => undefined}
         onOpenWritingPatterns={() => undefined}
@@ -28,6 +29,7 @@ describe('AuthorUtilityDrawer', () => {
     renderDrawer()
     expect(screen.getByRole('dialog', { name: '辅助工具' })).toBeVisible()
     expect(screen.getByRole('button', { name: '打开作者工具台' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '打开剧情沙盘' })).toBeVisible()
     expect(screen.getByRole('button', { name: '打开拆书库' })).toBeVisible()
   })
 

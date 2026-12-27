@@ -1,0 +1,86 @@
+/* The preview can sit on either the paper editor or the dark AI toolbar. */
+.context-packet-panel.context-packet-panel {
+  min-width: 0;
+  padding: 0.8rem;
+  border: 1px solid #a5b5b0;
+  color: #233635;
+  background: #f5f7f3;
+  overflow-wrap: anywhere;
+}
+
+.context-packet-panel .context-manifest summary,
+.context-packet-panel :is(header, div, summary, details, ul, li, p, span, strong, small, dl, dt, dd, button, h5) {
+  min-width: 0;
+  font-size: max(12px, 0.81rem);
+  line-height: 1.55;
+  color: #233635;
+}
+
+.context-packet-panel :is(.context-packet-item, .context-packet-item[data-included="false"]) {
+  opacity: 1;
+  border-color: #b3bfba;
+  background: #fffefa;
+}
+
+.context-packet-panel :is(.context-packet-item, .creative-context-preflight, header) :is(p, span, strong, small, dt, dd, h5, li) {
+  color: #304d48;
+  font-size: max(12px, 0.81rem);
+}
+
+.context-packet-panel :is(.creative-context-preflight, header) h5 {
+  color: #18332f;
+  font-size: max(14px, 0.94rem);
+}
+
+.context-packet-panel :is(.context-overflow, .context-conflict-list, .context-conflict-list li, .context-packet-item .context-conflict-note) {
+  background: #fff0e6;
+  color: #753820;
+}
+
+.context-packet-panel .context-item-actions button {
+  border: 1px solid #47645c;
+  color: #20483e;
+  background: #eef5f0;
+  font-size: max(12px, 0.81rem);
+  opacity: 1;
+}
+
+.context-packet-panel .context-manifest-body {
+  max-height: min(24rem, 40vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.context-packet-panel .creative-context-summary {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+}
+
+.context-packet-panel :is(.context-packet-item-head, .creative-context-preflight > header) {
+  flex-wrap: wrap;
+}
+
+:is(.director-outbound, .ai-outbound-preview) > .context-packet-panel {
+  order: 1;
+}
+
+.review-preview > dl {
+  min-width: 0;
+}
+
+.review-preview > dl :is(dt, dd),
+.review-preview > :is(p, small),
+.director-outbound > p,
+.director-outbound > div:first-child span {
+  font-size: max(12px, 0.8rem);
+  overflow-wrap: anywhere;
+}
+
+.review-preview .context-packet-panel .context-packet-item > dl {
+  grid-template-columns: minmax(0, 1fr);
+  border: none;
+}
+
+.review-preview .context-packet-panel .context-packet-item > dl > div {
+  padding: 0;
+  border: none;
+}

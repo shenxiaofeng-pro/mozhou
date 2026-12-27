@@ -47,7 +47,7 @@ def _domain_error(error: ValueError) -> HTTPException:
         "recipe_changed": "写作配方已更新，请重新预览",
         "base_blueprint_changed": "整书蓝图已变化，请重新预览",
         "preview_changed": "预览条件已变化，请刷新后提交",
-        "cost_unavailable": "远程模型费用未配置，不能提交",
+        "cost_unavailable": "当前模型未配置价格，请确认费用未知后再提交",
         "cost_limit_required": "请设置本次任务费用上限",
         "estimated_cost_exceeds_limit": "预计费用超过本次上限",
         "external_processing_not_confirmed": "请先确认将已净化内容发送给外部模型",

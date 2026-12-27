@@ -5,7 +5,7 @@ import type {
   CraftPatternLifecycleState,
 } from '@mozhou/contracts'
 
-import { craftAssetTypeLabels, craftDimensionLabels } from './craftPatternLabels'
+import { craftAssetTypeLabels, craftDimensionLabels, craftName, craftText } from './craftPatternLabels'
 
 interface CraftPatternAssetCardProps {
   asset: CraftPatternAssetSummary
@@ -103,14 +103,14 @@ export function CraftPatternAssetCard({
               <nav className="craft-source-lineage" aria-label="这张卡的来源素材">
                 <strong>由这些已保存素材归纳</strong>
                 <div>
-                  {detail.source_asset_version_ids.map((sourceAssetId) => (
+                  {detail.source_asset_version_ids.map((sourceAssetId, index) => (
                     <button
                       type="button"
                       key={sourceAssetId}
                       onClick={() => onOpenSourceAsset?.(sourceAssetId)}
                       disabled={!onOpenSourceAsset}
                     >
-                      {sourceAssetTitles[sourceAssetId] ?? `查看来源素材 ${sourceAssetId.slice(0, 8)}`}
+                      {sourceAssetTitles[sourceAssetId] ?? '查看来源素材 ' + (index + 1)}
                     </button>
                   ))}
                 </div>
@@ -121,12 +121,12 @@ export function CraftPatternAssetCard({
                 <section className="craft-item" key={`${item.dimension}:${item.name}:${index}`}>
                   <header>
                     <span>{craftDimensionLabels[item.dimension]}</span>
-                    <strong>{item.name}</strong>
+                    <strong>{craftName(item.name, item.dimension)}</strong>
                   </header>
                   <p>{item.observation}</p>
                   <dl>
-                    <div><dt>可迁移规则</dt><dd>{item.transferable_rule}</dd></div>
-                    <div><dt>改编风险</dt><dd>{item.adaptation_risk}</dd></div>
+                    <div><dt>可迁移规则</dt><dd>{craftText(item.transferable_rule)}</dd></div>
+                    <div><dt>改编风险</dt><dd>{craftText(item.adaptation_risk)}</dd></div>
                   </dl>
                   <details className="craft-evidence-drawer">
                     <summary>查看 {item.evidence.length} 条来源证据</summary>
@@ -142,7 +142,6 @@ export function CraftPatternAssetCard({
                             {evidence.stage_label}
                             {evidence.chapter_label ? ` · ${evidence.chapter_label}` : ''}
                             {' · '}{formatCoordinate(evidence.absolute_start_char, evidence.absolute_end_char)}
-                            {' · 证据指纹 '}{evidence.evidence_sha256.slice(0, 10)}
                           </small>
                         </li>
                       ))}
@@ -159,7 +158,7 @@ export function CraftPatternAssetCard({
                 </section>
               ))}
             </div>
-            <small className="craft-content-fingerprint">内容指纹 {detail.content_sha256.slice(0, 12)} · 只供版本校验</small>
+            <details><summary>查看技术详情</summary><code>{detail.content_sha256}</code></details>
           </>
         ) : null}
       </details>

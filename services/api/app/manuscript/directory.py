@@ -4,9 +4,8 @@ from typing import Literal, cast
 from uuid import uuid4
 
 from app.database import Database
+from app.manuscript.chapters import insert_chapter
 from app.models import (
-    ChapterStatus,
-    ChapterVersionSource,
     CreateDirectoryNodeRequest,
     DeleteDirectoryNodeRequest,
     DirectoryDeleteImpact,
@@ -16,7 +15,6 @@ from app.models import (
     WorkspaceSummary,
 )
 from app.repository import NotFoundError, ProjectRepository, StaleRevisionError, now_iso
-from app.review.repository import ReviewRepository
 
 NodeKind = Literal["volume", "chapter", "scene"]
 
@@ -130,33 +128,15 @@ class DirectoryService:
                     "SELECT COALESCE(MAX(chapter_number), 0) + 1 FROM chapters WHERE project_id = ?",
                     (project_id,),
                 ).fetchone()[0])
-                sort_key = int(connection.execute(
-                    "SELECT COALESCE(MAX(sort_key), 0) + 1024 FROM chapters "
-                    "WHERE volume_id = ? AND deleted_at IS NULL",
-                    (request.parent_id,),
-                ).fetchone()[0])
-                connection.execute(
-                    """
-                    INSERT INTO chapters(
-                        id, project_id, volume_id, volume_number, chapter_number,
-                        sort_key, title, content, reader_promise, opening_hook,
-                        state_change, emotional_payoff, ending_cliffhanger,
-                        status, revision, deleted_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', '', '', '', '', ?, 0, NULL, ?)
-                    """,
-                    (
-                        node_id, project_id, request.parent_id, volume["volume_number"],
-                        chapter_number, sort_key, request.title,
-                        ChapterStatus.PLANNED.value, timestamp,
-                    ),
-                )
-                ReviewRepository.append_chapter_version(
+                insert_chapter(
                     connection,
                     chapter_id=node_id,
-                    chapter_revision=0,
-                    content="",
-                    source=ChapterVersionSource.INITIAL,
-                    created_at=timestamp,
+                    project_id=project_id,
+                    volume_id=request.parent_id,
+                    volume_number=volume["volume_number"],
+                    chapter_number=chapter_number,
+                    title=request.title,
+                    timestamp=timestamp,
                 )
             else:
                 if request.parent_id is None:

@@ -150,7 +150,7 @@ export function ManuscriptDirectoryDialog({
     }}>
       <section ref={dialogRef} tabIndex={-1} className="directory-dialog" role="dialog" aria-modal="true" aria-labelledby="directory-dialog-title">
         <header>
-          <div><p>STORY TREE / 稳定目录</p><h2 id="directory-dialog-title">管理卷、章与场景</h2><span>移动不会改变节点标识；删除先展示影响，并可撤销最近一步。</span></div>
+          <div><p>稳定目录</p><h2 id="directory-dialog-title">管理卷、章与场景</h2><span>移动不会改变节点标识；删除先展示影响，并可撤销最近一步。</span></div>
           <button ref={closeRef} type="button" aria-label="关闭目录管理" disabled={isBusy} onClick={onClose}>×</button>
         </header>
         <div className="directory-toolbar">
@@ -234,7 +234,7 @@ export function ManuscriptDirectoryDialog({
           <form className="directory-create-bar" onSubmit={(event) => { event.preventDefault(); void createNode() }}>
             <label><span>新{newKind === 'volume' ? '卷' : newKind === 'chapter' ? '章节' : '场景'}名称</span><input autoFocus value={newTitle} maxLength={120} onChange={(event) => setNewTitle(event.target.value)} /></label>
             <button type="submit" disabled={!newTitle.trim() || isBusy}>创建</button>
-            <button type="button" disabled={isBusy} onClick={() => setNewKind(null)}>取消</button>
+            <button className="secondary-control" type="button" disabled={isBusy} onClick={() => setNewKind(null)}>取消</button>
           </form>
         ) : null}
         {deleteImpact ? (

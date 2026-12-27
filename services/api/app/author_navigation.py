@@ -39,6 +39,7 @@ def build_author_next_action(
     rolling_plans: Sequence[RollingChapterPlan],
     reconciliation: ReconciliationCheckpoint | None = None,
     rolling_replenishment: RollingPlanCheckpoint | None = None,
+    completed_feedback_chapter_id: str | None = None,
 ) -> AuthorNextAction:
     """Choose one deterministic, author-owned next step from persisted state.
 
@@ -103,6 +104,19 @@ def build_author_next_action(
             chapter_number=future_plan.chapter_number,
             last_approved_chapter_id=(last_approved.id if last_approved is not None else None),
             rolling_plan_id=future_plan.id,
+        )
+
+    if (
+        last_approved is not None
+        and last_approved.id == completed_feedback_chapter_id
+        and max_chapter_number < 10_000
+    ):
+        return AuthorNextAction(
+            kind=AuthorNextActionKind.CREATE_NEXT_CHAPTER,
+            target_view=AuthorWorkspaceView.WRITING,
+            target_stage=AuthorWorkflowStage.PLAN,
+            chapter_number=max_chapter_number + 1,
+            last_approved_chapter_id=last_approved.id,
         )
 
     if ordered_chapters:

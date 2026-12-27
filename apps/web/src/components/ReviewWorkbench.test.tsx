@@ -10,8 +10,9 @@ import type {
 } from '@mozhou/contracts'
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { checkModelSetup, mockConnected, mockDisconnected } from '../modelTestHelpers'
 import { api } from '../api'
 import { ReviewWorkbench } from './ReviewWorkbench'
 
@@ -215,6 +216,38 @@ afterEach(() => {
 })
 
 describe('ReviewWorkbench', () => {
+  beforeEach(mockConnected)
+
+  it('only requires a model for the external dimensions', async () => {
+    mockEmptyHistory()
+    mockDisconnected()
+    const user = userEvent.setup()
+    render(<ReviewWorkbench chapter={chapter} canReview onChapterUpdated={vi.fn()} />)
+    await user.click(screen.getByRole('button', { name: /七维审校/ }))
+    await checkModelSetup()
+    for (const input of screen.getAllByRole('checkbox', { name: /模型/ })) await user.click(input)
+    expect(screen.getByRole('button', { name: '查看审校范围与费用' })).toBeEnabled()
+  })
+
+  it.each([['succeeded', '本轮审校已完成'], ['cancelled', '本轮审校已取消']] as const)(
+    'reports the terminal review state %s', async (state, label) => {
+      mockEmptyHistory()
+      vi.spyOn(api, 'previewChapterReview').mockResolvedValue(preview())
+      vi.spyOn(api, 'startChapterReviewJob').mockResolvedValue(reviewJob())
+      vi.spyOn(api, 'getJob').mockResolvedValue(reviewJob(state))
+      vi.spyOn(api, 'getChapterReviewJobResult').mockResolvedValue({
+        ...result(), outcomes: result().outcomes.filter((item) => item.state === 'succeeded'),
+      })
+      const user = userEvent.setup()
+      render(<ReviewWorkbench chapter={chapter} canReview onChapterUpdated={vi.fn()} />)
+      await user.click(screen.getByRole('button', { name: /七维审校/ }))
+      await user.click(screen.getByRole('button', { name: '查看审校范围与费用' }))
+      await user.click(screen.getByRole('button', { name: '确认范围并开始审校' }))
+      expect(await screen.findByText(label)).toBeVisible()
+      expect(screen.queryByText('等待任务运行')).not.toBeInTheDocument()
+    },
+  )
+
   it('requires an outbound preview, retains successful dimensions and prepares a failed dimension rerun', async () => {
     mockEmptyHistory()
     vi.spyOn(api, 'previewChapterReview').mockResolvedValue(preview())
@@ -240,6 +273,10 @@ describe('ReviewWorkbench', () => {
     expect(await screen.findByText('正文与 1998 年现实条件冲突')).toBeVisible()
     expect(screen.getByText('一片寂静')).toBeVisible()
     expect(screen.getByText('0 项')).toBeVisible()
+    expect(screen.getByText('本轮审校部分失败')).toBeVisible()
+    expect(screen.getAllByRole('region', { name: /审校结果$/ })).toHaveLength(7)
+    expect(screen.getByText('未发现问题')).toBeVisible()
+    expect(screen.getByRole('button', { name: /七维审校/ })).toHaveTextContent(/严重 \d+ · 警告 \d+ · 提示 \d+/)
     await user.click(screen.getByRole('button', { name: '准备单独重跑' }))
     await user.click(screen.getByRole('button', { name: '查看审校范围与费用' }))
     expect(api.previewChapterReview).toHaveBeenLastCalledWith(chapter.id, expect.objectContaining({

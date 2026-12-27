@@ -12,6 +12,7 @@ from app.writing_patterns.compiler import (
     canonical_sha256,
     compile_writing_pattern_profile,
     detect_recipe_conflicts,
+    legacy_profile,
     recipe_content_sha256,
     recipe_source_snapshot_sha256,
 )
@@ -286,7 +287,7 @@ def validate_writing_pattern_tables(
                 _json_value(row["profile_json"])
             )
             if (
-                profile != compiled.model_safe_profile
+                profile not in (compiled.model_safe_profile, legacy_profile(compiled.model_safe_profile))
                 or _json_value(row["conflicts_json"])
                 != [item.model_dump(mode="json") for item in compiled.conflicts]
                 or _json_value(row["decisions_json"])
@@ -455,9 +456,11 @@ def rebind_writing_pattern_rows(
             recipe_content_sha256=str(row["recipe_content_sha256"]),
             safety_basis=WritingPatternSafetyBasis(str(row["safety_basis"])),
         )
-        row["profile_json"] = _json_text(
-            compiled.model_safe_profile.model_dump(mode="json")
-        )
+        original = ModelSafeWritingPatternProfile.model_validate(_json_value(row["profile_json"]))
+        rebound_profile = compiled.model_safe_profile
+        if original == legacy_profile(original):
+            rebound_profile = legacy_profile(rebound_profile)
+        row["profile_json"] = _json_text(rebound_profile.model_dump(mode="json"))
         row["conflicts_json"] = _json_text(
             [item.model_dump(mode="json") for item in compiled.conflicts]
         )

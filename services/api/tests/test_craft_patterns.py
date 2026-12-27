@@ -8,14 +8,18 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from app.ai import AiGateway, AiGatewayManager, build_chapter_context
+from app.ai import AiGateway, AiGatewayManager, AiProviderError, build_chapter_context
 from app.archive import ProjectArchiveService, canonical_json
 from app.craft_patterns import (
     CRAFT_ANALYSIS_WORKFLOW,
     CRAFT_FUSION_WORKFLOW,
+    CRAFT_MAP_EVIDENCE_PROTOCOL_VERSION,
     CraftPatternRepository,
     CraftPatternService,
     InvalidCraftPatternError,
+    _compact_reduction_materials,
+    _source_evidence_anchors,
+    _unique_source_span,
 )
 from app.database import Database
 from app.jobs.models import JobKind, JobState
@@ -47,26 +51,194 @@ from app.models import (
     SubmitCraftPatternFusionRequest,
     UpdateCraftPatternLifecycleRequest,
 )
+from app.providers.models import AiErrorCategory, CreateModelProfileRequest, ProviderKind
+from app.providers.repository import ModelProfileRepository
 from app.repository import ProjectRepository, StaleRevisionError
 
 
-def _unique_excerpt(text: str) -> str:
-    for start in range(max(1, len(text) - 16)):
-        candidate = text[start : start + 16]
-        if len(candidate) >= 8 and text.count(candidate) == 1:
-            return candidate
-    raise AssertionError("fixture must contain a unique evidence excerpt")
+def test_evidence_span_accepts_one_normalized_match_but_keeps_source_offsets() -> None:
+    source = "山门之外，顾长安握住第１２３枚铜钱，听见钟声。"
+    start, end = _unique_source_span(source, "顾长安握住第123枚铜钱")
+
+    assert source[start:end] == "顾长安握住第１２３枚铜钱"
+
+    expanded_source = "序章Straße尽头的钟声再次响起"
+    start, end = _unique_source_span(
+        expanded_source, "STRASSE尽头的钟声再次响起"
+    )
+    assert expanded_source[start:end] == "Straße尽头的钟声再次响起"
+
+
+def test_evidence_span_rejects_multiple_normalized_matches() -> None:
+    source = "顾长安握住第１２３枚铜钱。顾长安握住第123枚铜钱。"
+
+    with pytest.raises(InvalidCraftPatternError, match="evidence_not_unique"):
+        _unique_source_span(source, "顾长安握住第1²３枚铜钱")
+
+    with pytest.raises(InvalidCraftPatternError, match="evidence_not_found"):
+        _unique_source_span(
+            "顾长安紧" + "。" * 241 + "握住铜钱", "顾长安紧握住铜钱"
+        )
+
+
+def test_source_evidence_anchors_are_stable_bounded_source_spans() -> None:
+    source = (
+        "第一章 山雨\n"
+        + "少年沿着石阶向上，山门后的钟声一次比一次更近。" * 18
+        + "\n他在雨里停下，记住了屋檐下那句警告。"
+    )
+
+    anchors = _source_evidence_anchors(source)
+
+    assert anchors == _source_evidence_anchors(source)
+    assert len(anchors) > 1
+    assert [anchor.id for anchor in anchors] == [
+        f"E{index:04d}" for index in range(1, len(anchors) + 1)
+    ]
+    assert all(anchor.text == source[anchor.start : anchor.end] for anchor in anchors)
+    assert all(8 <= len(anchor.text) <= 240 for anchor in anchors)
+
+
+def test_map_output_schema_uses_source_anchor_ids_instead_of_freeform_quotes() -> None:
+    evidence_schema = CraftPatternMapEvidenceDraft.model_json_schema()
+
+    assert "source_anchor_id" in evidence_schema["properties"]
+    assert "source_anchor_id" in evidence_schema["required"]
+    assert "evidence_text" not in evidence_schema["properties"]
+    assert CraftPatternMapEvidenceDraft(
+        work_id="work",
+        segment_id="segment",
+        source_anchor_id="e12",
+        evidence_summary="抽象功能",
+        confidence=0.9,
+    ).source_anchor_id == "E0012"
+
+
+def test_reduction_context_uses_short_local_refs_without_persisted_evidence_metadata() -> None:
+    materials: list[CraftPatternMaterial] = []
+    canonical_ids: list[str] = []
+    for material_index in range(10):
+        craft_items: list[CraftPatternItem] = []
+        for item_index, dimension in enumerate(CraftPatternDimension):
+            evidence: list[CraftPatternEvidence] = []
+            for evidence_index in range(4):
+                evidence_id = str(uuid4())
+                canonical_ids.append(evidence_id)
+                evidence.append(
+                    CraftPatternEvidence(
+                        id=evidence_id,
+                        work_id=str(uuid4()),
+                        work_title="参考作品",
+                        segment_id=str(uuid4()),
+                        stage_label=f"第 {material_index + 1} 阶段",
+                        chapter_label=f"第 {item_index + 1} 章",
+                        absolute_start_char=evidence_index * 100,
+                        absolute_end_char=evidence_index * 100 + 80,
+                        evidence_summary="只保留抽象叙事功能",
+                        evidence_sha256="a" * 64,
+                        confidence=0.9,
+                    )
+                )
+            craft_items.append(
+                CraftPatternItem(
+                    dimension=dimension,
+                    name=f"{dimension.value} technique",
+                    observation="阶段观察" * 20,
+                    transferable_rule="可迁移规则" * 20,
+                    adaptation_risk="改编风险" * 10,
+                    evidence=evidence,
+                )
+            )
+        materials.append(
+            CraftPatternMaterial(
+                title=f"处理块 {material_index + 1}",
+                summary="抽象技法摘要",
+                craft_items=craft_items,
+            )
+        )
+
+    compact, allowed = _compact_reduction_materials(materials)
+    serialized = canonical_json(compact).decode("utf-8")
+
+    assert len(allowed) == len(canonical_ids)
+    assert set(allowed) == {
+        f"R{ordinal:06d}" for ordinal in range(1, len(canonical_ids) + 1)
+    }
+    assert not any(evidence_id in serialized for evidence_id in canonical_ids)
+    assert "evidence_sha256" not in serialized
+    assert "absolute_start_char" not in serialized
+    assert len(serialized) < 180_000
+
+
+def test_reduction_allows_one_source_anchor_to_support_multiple_abstract_uses() -> None:
+    evidence = CraftPatternEvidence(
+        id=str(uuid4()),
+        work_id=str(uuid4()),
+        work_title="参考作品",
+        segment_id=str(uuid4()),
+        stage_label="第 1 阶段",
+        chapter_label="第 1 章",
+        absolute_start_char=10,
+        absolute_end_char=90,
+        evidence_summary="作为钩子",
+        evidence_sha256="b" * 64,
+        confidence=0.9,
+    )
+    second_use = evidence.model_copy(
+        update={"evidence_summary": "作为信息差", "confidence": 0.8}
+    )
+    material = CraftPatternMaterial(
+        title="同一证据的多重功能",
+        summary="来源身份不变，抽象用途可不同。",
+        craft_items=[
+            CraftPatternItem(
+                dimension=CraftPatternDimension.HOOK_MECHANICS,
+                name="钩子",
+                observation="引出问题",
+                transferable_rule="先抛结果",
+                adaptation_risk="避免模仿",
+                evidence=[evidence],
+            ),
+            CraftPatternItem(
+                dimension=CraftPatternDimension.INFORMATION_REVEAL,
+                name="信息差",
+                observation="延迟解答",
+                transferable_rule="分层揭示",
+                adaptation_risk="避免拖沓",
+                evidence=[second_use],
+            ),
+        ],
+    )
+
+    _compact, allowed = _compact_reduction_materials([material])
+
+    assert list(allowed) == ["R000001"]
+    assert allowed["R000001"] == evidence
+
+    forged_source = evidence.model_copy(update={"absolute_end_char": 91})
+    forged_material = material.model_copy(
+        update={
+            "craft_items": [
+                material.craft_items[0],
+                material.craft_items[1].model_copy(update={"evidence": [forged_source]}),
+            ]
+        }
+    )
+    with pytest.raises(InvalidCraftPatternError, match="evidence_identity_collision"):
+        _compact_reduction_materials([forged_material])
 
 
 class CraftGateway:
     input_cost_microusd_per_million = 1_000_000
     output_cost_microusd_per_million = 1_000_000
 
-    def __init__(self) -> None:
+    def __init__(self, *, profile_id: str | None = None) -> None:
         self.call_count = 0
         self.contexts: list[str] = []
         self.on_call: Callable[[int], None] | None = None
         self.fusion_first_source_only = False
+        self.profile_id = profile_id
+        self.map_anchor_override: str | None = None
 
     def status(self) -> AiStatus:
         return AiStatus(
@@ -74,6 +246,8 @@ class CraftGateway:
             provider=AiProvider.OPENAI,
             model="craft-test-v2",
             key_source="test",
+            profile_id=self.profile_id,
+            profile_name="拆书测试线路" if self.profile_id is not None else None,
         )
 
     def _called(self, context_text: str) -> None:
@@ -86,7 +260,9 @@ class CraftGateway:
         self._called(context_text)
         value = json.loads(context_text)
         source = value["source"]
-        excerpt = _unique_excerpt(value["reference_text"])
+        anchor_id = self.map_anchor_override or value["evidence_catalog"][0][
+            "source_anchor_id"
+        ]
         return CraftPatternMapDraft(
             title="阶段处理块",
             summary="抽象技法观察",
@@ -101,7 +277,7 @@ class CraftGateway:
                         CraftPatternMapEvidenceDraft(
                             work_id=source["work_id"],
                             segment_id=source["segment_id"],
-                            evidence_text=excerpt,
+                            source_anchor_id=anchor_id,
                             evidence_summary="abstract evidence function",
                             confidence=0.9,
                         )
@@ -118,7 +294,7 @@ class CraftGateway:
         for material in value["materials"]:
             for item in material["craft_items"]:
                 for evidence in item["evidence"]:
-                    evidence_by_segment.setdefault(evidence["segment_id"], evidence["id"])
+                    evidence_by_segment.setdefault(evidence["stage_label"], evidence["id"])
         evidence_ids = list(evidence_by_segment.values())
         return CraftPatternReductionDraft(
             title=title,
@@ -221,6 +397,57 @@ def _system(
     )
     runtime = JobRuntime(jobs, {JobKind.REFERENCE_FUSION: service.handle})
     return repository, jobs, service, runtime, gateway, project_id
+
+
+def _profiled_system(
+    path: Path,
+) -> tuple[
+    ProjectRepository,
+    JobRepository,
+    CraftPatternService,
+    JobRuntime,
+    CraftGateway,
+    AiGatewayManager,
+    ModelProfileRepository,
+    str,
+]:
+    database = Database(path)
+    database.initialize()
+    repository = ProjectRepository(database)
+    project_id = repository.create_project(
+        CreateProjectRequest(
+            title="带持久化线路的写作模式",
+            genre=Genre.URBAN_REBIRTH,
+            rebirth_year=1998,
+            rebirth_location="福建南平",
+        )
+    ).project.id
+    jobs = JobRepository(database)
+    profiles = ModelProfileRepository(database)
+    profile = profiles.create_profile(
+        CreateModelProfileRequest(
+            name="拆书测试线路",
+            provider=ProviderKind.OPENAI,
+            base_url="https://api.openai.com/v1",
+            model="craft-test-v2",
+            input_cost_microusd_per_million=1_000_000,
+            output_cost_microusd_per_million=1_000_000,
+        )
+    )
+    gateway = CraftGateway(profile_id=profile.id)
+    manager = AiGatewayManager(cast(AiGateway, gateway))
+    service = CraftPatternService(repository, jobs, manager, profiles)
+    runtime = JobRuntime(jobs, {JobKind.REFERENCE_FUSION: service.handle})
+    return (
+        repository,
+        jobs,
+        service,
+        runtime,
+        gateway,
+        manager,
+        profiles,
+        project_id,
+    )
 
 
 def _import(
@@ -425,6 +652,10 @@ def test_analysis_is_single_work_and_materializes_stage_then_book(
             expected_preflight_sha256=preview.preflight_sha256,
         ),
     )
+    assert (
+        jobs.load_input(job.id)["map_evidence_protocol_version"]
+        == CRAFT_MAP_EVIDENCE_PROTOCOL_VERSION
+    )
     assert job.workflow == CRAFT_ANALYSIS_WORKFLOW
     assert runtime.run_once() is True
     assert jobs.get_job(job.id).state == JobState.SUCCEEDED
@@ -441,6 +672,250 @@ def test_analysis_is_single_work_and_materializes_stage_then_book(
         )
     assert "evidence_text" not in persisted
     assert _content(60_000, "A")[:100] not in persisted
+    with repository.database.connect() as connection:
+        cache_metadata = [
+            json.loads(str(row[0]))
+            for row in connection.execute(
+                "SELECT metadata_json FROM reference_analysis_cache"
+            ).fetchall()
+        ]
+    assert cache_metadata
+    assert all(
+        item["map_evidence_protocol_version"]
+        == CRAFT_MAP_EVIDENCE_PROTOCOL_VERSION
+        for item in cache_metadata
+    )
+
+
+def test_invalid_anchor_retry_resumes_at_failed_chunk_and_preserves_artifacts(
+    tmp_path: Path,
+) -> None:
+    repository, jobs, service, runtime, gateway, project_id = _system(
+        tmp_path / "anchor-retry.db"
+    )
+    _work_id, segment_ids = _import(
+        repository, project_id, size=120_000, marker="A", segment_size=500_000
+    )
+    preview = service.preview_analysis(
+        project_id,
+        CraftPatternAnalysisPreviewRequest(selected_segment_ids=segment_ids),
+    )
+    job = service.submit_analysis(
+        project_id,
+        SubmitCraftPatternAnalysisRequest(
+            selected_segment_ids=segment_ids,
+            confirm_external_processing=True,
+            max_estimated_cost_microusd=preview.estimated_cost_microusd,
+            expected_preflight_sha256=preview.preflight_sha256,
+        ),
+    )
+
+    # Simulate the persisted task created before source-anchor-v1 shipped.
+    legacy_input = jobs.load_input(job.id)
+    assert (
+        legacy_input.pop("map_evidence_protocol_version")
+        == CRAFT_MAP_EVIDENCE_PROTOCOL_VERSION
+    )
+    with repository.database.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET input_json = ? WHERE id = ?",
+            (
+                json.dumps(
+                    legacy_input,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                job.id,
+            ),
+        )
+
+    gateway.on_call = lambda call_number: (
+        setattr(gateway, "map_anchor_override", "E9999")
+        if call_number == 3
+        else None
+    )
+    assert runtime.run_once() is True
+    failed = jobs.get_job(job.id)
+    assert failed.state == JobState.FAILED
+    assert failed.progress_current == 2
+    assert failed.error_code == "invalid_response_invalid_evidence_reference"
+    completed_artifacts = jobs.get_job_detail(job.id).artifacts
+    assert len(completed_artifacts) == 2
+    preserved_artifacts = {
+        artifact.artifact_key: (artifact.id, artifact.payload_sha256)
+        for artifact in completed_artifacts
+    }
+    with repository.database.connect() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM reference_analysis_cache"
+        ).fetchone()[0] == 0
+
+    gateway.on_call = None
+    gateway.map_anchor_override = None
+    assert jobs.retry_job(job.id).state == JobState.QUEUED
+    assert runtime.run_once() is True
+
+    completed = jobs.get_job(job.id)
+    assert completed.state == JobState.SUCCEEDED
+    assert completed.progress_current == completed.progress_total
+    assert gateway.call_count == preview.uncached_calls + 1
+    resumed_artifacts = jobs.get_job_detail(job.id).artifacts
+    assert {
+        artifact.artifact_key: (artifact.id, artifact.payload_sha256)
+        for artifact in resumed_artifacts
+        if artifact.artifact_key in preserved_artifacts
+    } == preserved_artifacts
+    with repository.database.connect() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM reference_analysis_cache"
+        ).fetchone()[0] == 0
+
+
+def test_stage_reduction_failure_reports_real_step_and_resumes_after_maps(
+    tmp_path: Path,
+) -> None:
+    repository, jobs, service, runtime, gateway, project_id = _system(
+        tmp_path / "stage-reduction-retry.db"
+    )
+    _work_id, segment_ids = _import(
+        repository,
+        project_id,
+        size=500_000,
+        marker="A",
+        segment_size=500_000,
+    )
+    preview = service.preview_analysis(
+        project_id,
+        CraftPatternAnalysisPreviewRequest(selected_segment_ids=segment_ids),
+    )
+    assert preview.map_calls >= 10
+    job = service.submit_analysis(
+        project_id,
+        SubmitCraftPatternAnalysisRequest(
+            selected_segment_ids=segment_ids,
+            confirm_external_processing=True,
+            max_estimated_cost_microusd=preview.estimated_cost_microusd,
+            expected_preflight_sha256=preview.preflight_sha256,
+        ),
+    )
+
+    def fail_first_stage(call_number: int) -> None:
+        if call_number == preview.map_calls + 1:
+            raise AiProviderError(
+                "fixture stage response failed",
+                category=AiErrorCategory.INVALID_RESPONSE,
+                safe_message="模型返回内容不符合要求，可重试当前阶段",
+            )
+
+    gateway.on_call = fail_first_stage
+    assert runtime.run_once() is True
+    failed = jobs.get_job(job.id)
+    assert failed.state == JobState.FAILED
+    assert failed.progress_current == preview.map_calls
+    assert failed.current_step == "归纳 50 万字阶段卡"
+    preserved_artifacts = {
+        artifact.artifact_key: artifact.payload_sha256
+        for artifact in jobs.get_job_detail(job.id).artifacts
+    }
+    assert len(preserved_artifacts) == preview.map_calls
+
+    gateway.on_call = None
+    assert jobs.retry_job(job.id).state == JobState.QUEUED
+    assert runtime.run_once() is True
+    completed = jobs.get_job(job.id)
+    assert completed.state == JobState.SUCCEEDED
+    assert gateway.call_count == preview.uncached_calls + 1
+    assert {
+        artifact.artifact_key: artifact.payload_sha256
+        for artifact in jobs.get_job_detail(job.id).artifacts
+        if artifact.artifact_key in preserved_artifacts
+    } == preserved_artifacts
+
+
+def test_active_persisted_profile_without_task_default_keeps_revision_snapshot(
+    tmp_path: Path,
+) -> None:
+    (
+        repository,
+        jobs,
+        service,
+        runtime,
+        gateway,
+        _manager,
+        profiles,
+        project_id,
+    ) = _profiled_system(tmp_path / "active-profile-fallback.db")
+    _work_id, segment_ids = _import(
+        repository, project_id, size=30_000, marker="A", segment_size=100_000
+    )
+    profile = profiles.list_profiles()[0]
+
+    preview = service.preview_analysis(
+        project_id,
+        CraftPatternAnalysisPreviewRequest(selected_segment_ids=segment_ids),
+    )
+    job = service.submit_analysis(
+        project_id,
+        SubmitCraftPatternAnalysisRequest(
+            selected_segment_ids=segment_ids,
+            confirm_external_processing=True,
+            max_estimated_cost_microusd=preview.estimated_cost_microusd,
+            expected_preflight_sha256=preview.preflight_sha256,
+        ),
+    )
+
+    assert jobs.load_input(job.id)["profile"]["revision"] == profile.revision
+    assert runtime.run_once() is True
+    assert jobs.get_job(job.id).state == JobState.SUCCEEDED
+    assert gateway.call_count == preview.uncached_calls
+
+
+def test_inactive_unchanged_profile_can_be_reactivated_and_resumed(
+    tmp_path: Path,
+) -> None:
+    (
+        repository,
+        jobs,
+        service,
+        runtime,
+        gateway,
+        manager,
+        profiles,
+        project_id,
+    ) = _profiled_system(tmp_path / "profile-reactivation.db")
+    _work_id, segment_ids = _import(
+        repository, project_id, size=30_000, marker="A", segment_size=100_000
+    )
+    preview = service.preview_analysis(
+        project_id,
+        CraftPatternAnalysisPreviewRequest(selected_segment_ids=segment_ids),
+    )
+    job = service.submit_analysis(
+        project_id,
+        SubmitCraftPatternAnalysisRequest(
+            selected_segment_ids=segment_ids,
+            confirm_external_processing=True,
+            max_estimated_cost_microusd=preview.estimated_cost_microusd,
+            expected_preflight_sha256=preview.preflight_sha256,
+        ),
+    )
+    profile = profiles.list_profiles()[0]
+
+    manager.unload_profile(profile.id)
+    assert runtime.run_once() is True
+    interrupted = jobs.get_job(job.id)
+    assert interrupted.state == JobState.INTERRUPTED
+    assert interrupted.error_code == "profile_not_active"
+    assert gateway.call_count == 0
+
+    service.manager = AiGatewayManager(
+        cast(AiGateway, CraftGateway(profile_id=profile.id))
+    )
+    resumed = jobs.retry_job(job.id)
+    assert resumed.state == JobState.QUEUED
+    assert runtime.run_once() is True
+    assert jobs.get_job(job.id).state == JobState.SUCCEEDED
 
 
 def test_full_cache_needs_no_consent_and_focus_reuses_only_map(
@@ -810,7 +1285,8 @@ def test_fusion_rejects_output_that_omits_a_selected_source_work(
     assert runtime.run_once() is True
     failed = jobs.get_job(fusion_job.id)
     assert failed.state == JobState.FAILED
-    assert failed.error_code == "invalid_response"
+    assert failed.error_code == "invalid_response_incomplete_fusion_evidence"
+    assert failed.error_message == "多书融合素材未覆盖全部来源作品，可从当前任务块重试"
     assert CraftPatternRepository(repository.database).get_job_assets(fusion_job.id) == []
     assert jobs.get_job_detail(fusion_job.id).artifacts == []
     fusion_node = jobs.load_input(fusion_job.id)["nodes"][0]

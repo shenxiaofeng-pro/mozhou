@@ -7,7 +7,7 @@ import { ManuscriptImportDialog } from './ManuscriptImportDialog'
 
 interface CreateProjectFormProps {
   onCreated: (workspace: Workspace) => void
-  onImported?: (workspace: Workspace) => void
+  onImported?: (workspace: Workspace, manuscript?: boolean) => void
   onCancel?: () => void
 }
 
@@ -109,7 +109,7 @@ export function CreateProjectForm({ onCreated, onImported, onCancel }: CreatePro
           墨
         </div>
         <p className="eyebrow">本地长篇创作工作台</p>
-        <h1 id="welcome-title">把一部长篇，稳稳写下去。</h1>
+        <h1 id="welcome-title"><span>把一部长篇，</span><span>稳稳写下去。</span></h1>
         <p className="welcome-copy">
           从故事引爆点到下一章悬念，墨舟会保存故事状态，也把最终决定留给作者。
         </p>
@@ -260,7 +260,7 @@ export function CreateProjectForm({ onCreated, onImported, onCancel }: CreatePro
       {isManuscriptImportOpen && onImported ? (
         <ManuscriptImportDialog
           onClose={() => setIsManuscriptImportOpen(false)}
-          onImported={onImported}
+          onImported={(workspace) => onImported(workspace, true)}
         />
       ) : null}
     </main>

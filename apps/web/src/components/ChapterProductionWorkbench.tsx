@@ -1,7 +1,10 @@
+import { reviewCounts, reviewDimensions, severityLabels } from './authorLabels'
 import type { AuthorBoundOutlineFill } from '@mozhou/contracts'
 import type { ChangeEvent } from 'react'
 import { useEffect, useRef, useState } from 'react'
 
+import { ModelAction } from './ModelAction'
+import { focusCandidateHeading } from '../focusCandidateHeading'
 import './ChapterProductionWorkbench.css'
 
 export type ChapterProductionCheckState = 'passed' | 'warning' | 'blocked'
@@ -30,6 +33,7 @@ export interface ChapterProductionPreflight {
 
 export interface ChapterCandidateReviewItem {
   dimension: string
+  suggestion?: string
   state: ChapterProductionCheckState
   summary: string
 }
@@ -49,6 +53,8 @@ export interface ChapterProductionCandidate {
   basedOnChapterRevision: number
   text: string
   state: ChapterProductionCandidateState
+  reviewed?: boolean
+  reviewId?: string
   reviewItems: ChapterCandidateReviewItem[]
   lockedRanges?: ChapterProductionTextRange[]
   hasBoundOutline?: boolean
@@ -129,6 +135,9 @@ export interface ChapterProductionWorkbenchProps {
   preflight: ChapterProductionPreflight
   candidates: ChapterProductionCandidate[]
   initialFocus?: 'outline' | 'candidate'
+  adopted?: boolean
+  emptyBriefFields?: string[]
+  outlineResultId?: string
   isGenerating?: boolean
   conflict?: ChapterProductionConflict | null
   onGenerate: () => void | Promise<void>
@@ -174,8 +183,8 @@ const outlineFields: Array<{
   { field: 'readerPromise', label: '读者承诺', placeholder: '这一章给读者什么明确回报？' },
   { field: 'openingHook', label: '开篇钩子', placeholder: '开场用什么问题抓住读者？' },
   { field: 'stateChange', label: '状态变化', placeholder: '人物、资源或关系如何改变？' },
-  { field: 'emotionalPayoff', label: '情绪兑现', placeholder: '本章兑现什么爽感或情绪？' },
-  { field: 'endingCliffhanger', label: '章末悬念', placeholder: '读者为什么必须点下一章？' },
+  { field: 'emotionalPayoff', label: '情绪回报', placeholder: '本章兑现什么爽感或情绪？' },
+  { field: 'endingCliffhanger', label: '章尾悬念', placeholder: '读者为什么必须点下一章？' },
 ]
 
 const checkLabels: Record<ChapterProductionCheckState, string> = {
@@ -290,6 +299,9 @@ export function ChapterProductionWorkbench({
   preflight,
   candidates,
   initialFocus,
+  adopted = false,
+  emptyBriefFields = [],
+  outlineResultId,
   isGenerating = false,
   conflict = null,
   onGenerate,
@@ -320,15 +332,18 @@ export function ChapterProductionWorkbench({
   const [status, setStatus] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [savingCandidate, setSavingCandidate] = useState(false)
+  const [fillPreferences, setFillPreferences] = useState<Record<string, boolean>>({})
   const [boundOutline, setBoundOutline] = useState<{
-    candidateId: string; chapterRevision: number; preview: BoundOutlinePreview; selected: boolean
+    candidateId: string; chapterRevision: number; preview: BoundOutlinePreview
     authorFill: AuthorBoundOutlineFill
   } | null>(null)
   const outlineHeadingRef = useRef<HTMLHeadingElement>(null)
   const candidateHeadingRef = useRef<HTMLHeadingElement>(null)
   const generateButtonRef = useRef<HTMLButtonElement>(null)
   const initialFocusHandledRef = useRef(false)
-  const previousCandidateCount = useRef(candidates.length)
+  const candidateTitles = useRef(new Map<string, HTMLHeadingElement>())
+  const previousCandidateIds = useRef(new Set(candidates.map(({ id }) => id)))
+  const previousOutlineId = useRef(outlineResultId)
   const editSession = useRef<{ candidateId: string; snapshot: DraftSnapshot } | null>(null)
 
   const activeCandidate = selectedCandidate(candidates, selectedId)
@@ -336,6 +351,7 @@ export function ChapterProductionWorkbench({
     ? resolvedDraft(activeCandidate, drafts[activeCandidate.id])
     : null
   const visibleOutline = outlineDirty ? outlineDraft : outline
+  const outlineEmpty = outlineFields.every(({ field }) => !visibleOutline[field].trim())
   const generationBlocked = preflight.state !== 'ready'
     || preflight.blockingReasons.length > 0
     || isGenerating || Boolean(conflict)
@@ -349,6 +365,9 @@ export function ChapterProductionWorkbench({
     || mergeFragments.length > 0 || Object.keys(boundOutline?.authorFill ?? {}).length > 0
   const activeBoundOutline = boundOutline?.candidateId === activeCandidate?.id
     && boundOutline?.chapterRevision === chapterRevision ? boundOutline : null
+  const preferenceKey = chapterRevision + ':' + activeCandidate?.id
+  const canFill = Boolean(activeCandidate?.hasBoundOutline && onPreviewBoundOutline && emptyBriefFields.length)
+  const shouldFill = canFill && (fillPreferences[preferenceKey] ?? true)
   const boundOutlineBlocked = activeBoundOutline?.preview.fields.some((field) => {
     const value = activeBoundOutline.authorFill[field.key] ?? field.sourceText
     return !field.currentText.trim() && (!value.trim() || Array.from(value.trim()).length > 300)
@@ -374,16 +393,17 @@ export function ChapterProductionWorkbench({
       : candidateHeadingRef.current ?? generateButtonRef.current
     if (!target) return
     initialFocusHandledRef.current = true
-    target.focus()
-    if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start' })
+    focusCandidateHeading(target)
   }, [candidates.length, initialFocus])
 
   useEffect(() => {
-    if (previousCandidateCount.current === 0 && candidates.length > 0) {
-      candidateHeadingRef.current?.focus()
-    }
-    previousCandidateCount.current = candidates.length
-  }, [candidates.length])
+    const added = candidates.filter((candidate) => !previousCandidateIds.current.has(candidate.id))
+    previousCandidateIds.current = new Set(candidates.map(({ id }) => id))
+    if (added.length === 1) focusCandidateHeading(candidateTitles.current.get(added[0].id) ?? candidateHeadingRef.current)
+    else if (added.length > 1) focusCandidateHeading(candidateHeadingRef.current)
+    else if (outlineResultId && previousOutlineId.current !== outlineResultId) focusCandidateHeading(outlineHeadingRef.current)
+    previousOutlineId.current = outlineResultId
+  }, [candidates, outlineResultId])
 
   function updateOutline(field: keyof ChapterProductionOutline, value: string) {
     if (!onOutlineSave || busy) return
@@ -415,7 +435,6 @@ export function ChapterProductionWorkbench({
     try {
       await onGenerate()
       if (onOutlineSave) setOutlineDirty(false)
-      setStatus('已生成发送前预览；只有作者确认后才会启动模型任务。')
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '本章候选准备失败。')
     } finally {
@@ -571,7 +590,7 @@ export function ChapterProductionWorkbench({
         setStatus('选区替换已进入候选副本；正式正文没有改变。')
       } else {
         updateActiveDraft((current) => ({ ...current, dirty: false, history: [] }))
-        setStatus('已准备选区改写；确认外发与费用后才会启动任务。')
+        setStatus(null)
       }
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '局部候选生成失败，当前编辑已保留。')
@@ -694,7 +713,6 @@ export function ChapterProductionWorkbench({
     setStatus(null)
     try {
       await onReview({ candidateId: activeCandidate.id, candidateRevision: activeCandidate.revision })
-      setStatus('已准备七维审校；确认外发与费用后才会启动任务。')
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '候选审校准备失败。')
     } finally {
@@ -704,7 +722,7 @@ export function ChapterProductionWorkbench({
 
   async function adoptCandidate(mode: 'whole' | 'partial') {
     if (!activeCandidate || !activeDraft || !onAdopt || activeConflict || !canEditCandidate || busy) return
-    if (mode === 'whole' && activeBoundOutline?.selected && boundOutlineBlocked) return
+    if (mode === 'whole' && shouldFill && boundOutlineBlocked) return
     if (mode === 'partial' && (
       !selection || selection.end <= selection.start
       || !chapterSelection || chapterSelection.end <= chapterSelection.start
@@ -721,8 +739,8 @@ export function ChapterProductionWorkbench({
         authorText: activeDraft.text,
         lockedRanges: activeDraft.lockedRanges,
         mode,
-        adoptBoundOutline: mode === 'whole' && Boolean(activeBoundOutline?.selected) && !boundOutlineBlocked,
-        ...(mode === 'whole' && activeBoundOutline?.selected && Object.keys(activeBoundOutline.authorFill).length > 0
+        adoptBoundOutline: mode === 'whole' && shouldFill && !boundOutlineBlocked,
+        ...(mode === 'whole' && shouldFill && activeBoundOutline && Object.keys(activeBoundOutline.authorFill).length > 0
           ? { authorBoundOutlineFill: activeBoundOutline.authorFill } : {}),
         ...(mode === 'partial' && selection && chapterSelection ? {
           candidateSelection: {
@@ -736,7 +754,8 @@ export function ChapterProductionWorkbench({
         } : {}),
       })
       updateActiveDraft((current) => ({ ...current, dirty: false, history: [] }))
-      setStatus('采用请求已提交；只有服务端版本校验通过后才会更新正文。')
+      if (mode === 'whole' && shouldFill) setBoundOutline(null)
+      setStatus('候选已写入正文。')
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '候选采用失败，作者编辑已保留。')
     } finally {
@@ -753,7 +772,7 @@ export function ChapterProductionWorkbench({
       setBoundOutline((current) => current?.candidateId === activeCandidate.id
         && current.chapterRevision === chapterRevision && current.preview.versionId === preview.versionId
         ? { ...current, preview }
-        : { candidateId: activeCandidate.id, chapterRevision, preview, selected: false, authorFill: {} })
+        : { candidateId: activeCandidate.id, chapterRevision, preview, authorFill: {} })
     } catch (caught) {
       setStatus(caught instanceof Error ? caught.message : '绑定章纲读取失败，可仅采用正文。')
     } finally {
@@ -762,7 +781,7 @@ export function ChapterProductionWorkbench({
   }
 
   async function rejectCandidate() {
-    if (!activeCandidate || !onReject || !canEditCandidate || busy || !rejectionReason.trim()) return
+    if (!activeCandidate || !onReject || !canEditCandidate || busy) return
     setBusy(true)
     try {
       await onReject({ candidateId: activeCandidate.id, reason: rejectionReason.trim() })
@@ -772,6 +791,23 @@ export function ChapterProductionWorkbench({
     } finally {
       setBusy(false)
     }
+  }
+
+  if (adopted) {
+    if (!hasUnsavedEdits) return null
+    const copies = candidates.flatMap(({ id, label }) => drafts[id]?.dirty ? ['【' + label + '】', drafts[id].text] : [])
+    if (outlineDirty) copies.push(...outlineFields.map(({ field, label }) => label + '：' + visibleOutline[field]))
+    if (mergePreview) copies.push('【拼接片段】', mergePreview)
+    for (const field of boundOutline?.preview.fields ?? []) {
+      const text = boundOutline?.authorFill[field.key]
+      if (text) copies.push(field.label + '：' + text)
+    }
+    return (
+      <details className="chapter-production-recovery" open>
+        <summary>本轮还有未采用的修改，离开前可复制保留</summary>
+        <textarea readOnly aria-label="本轮未采用的修改" value={copies.join('\n')} />
+      </details>
+    )
   }
 
   return (
@@ -820,10 +856,10 @@ export function ChapterProductionWorkbench({
             <button
               type="button"
               className="chapter-production-outline-save"
-              disabled={!outlineDirty || busy}
+              disabled={outlineEmpty || !outlineDirty || busy}
               onClick={() => { void saveOutline() }}
             >
-              {outlineDirty ? '保存章纲候选' : '章纲候选已保存'}
+              {outlineEmpty ? '填写章纲后可保存' : outlineDirty ? '保存章纲' : '没有新的改动'}
             </button>
           ) : null}
         </section>
@@ -834,7 +870,7 @@ export function ChapterProductionWorkbench({
               <p className="section-kicker">正文模型之前</p>
               <h3 id="chapter-preflight-title">写前检查</h3>
             </div>
-            <strong>{preflight.state === 'ready' ? '可以生成' : preflight.state === 'checking' ? '检查中' : '暂不可生成'}</strong>
+            <strong>{preflight.state === 'ready' ? preflight.checks.some((check) => check.state === 'warning') ? '需留意，可继续生成' : '可以生成' : preflight.state === 'checking' ? '检查中' : '暂不可生成'}</strong>
           </header>
           <ul>
             {preflight.checks.map((check) => (
@@ -858,7 +894,7 @@ export function ChapterProductionWorkbench({
           <strong>{isGenerating ? '正在生成候选…' : '准备好后，只需从这里开始'}</strong>
           <p id="chapter-production-generation-note">生成结果只进入候选区，不会写入正式正文。</p>
         </div>
-        <button
+        <ModelAction task={onOutlineSave ? 'chapter_draft' : 'chapter_brief'}
           ref={generateButtonRef}
           type="button"
           className="chapter-production-primary"
@@ -867,7 +903,7 @@ export function ChapterProductionWorkbench({
           onClick={() => { void startGeneration() }}
         >
           生成本章候选
-        </button>
+        </ModelAction>
       </section>
 
       {candidates.length > 0 ? (
@@ -876,7 +912,7 @@ export function ChapterProductionWorkbench({
             <div>
               <p className="section-kicker">AI 主写 · 作者裁决</p>
               <h3 id="chapter-candidates-title" ref={candidateHeadingRef} tabIndex={-1}>
-                {candidates.length} 份正文候选待审校
+                {candidates.length} 份正文候选{candidates.every((item) => item.state === 'candidate' && !item.reviewed && !item.reviewItems.length) ? '待审校' : ''}
               </h3>
             </div>
             <p>任何候选都不会自动覆盖正文。</p>
@@ -894,21 +930,12 @@ export function ChapterProductionWorkbench({
                 <header>
                   <span>{candidateStateLabels[candidate.state]}</span>
                 </header>
-                <h4>{candidate.label}</h4>
+                <h4 tabIndex={-1} ref={(element) => {
+                  if (element) candidateTitles.current.set(candidate.id, element)
+                  else candidateTitles.current.delete(candidate.id)
+                }}>{candidate.label}</h4>
                 <p>{candidate.text.slice(0, 88)}{candidate.text.length > 88 ? '…' : ''}</p>
-                <details>
-                  <summary>七维审校</summary>
-                  {candidate.reviewItems.length > 0 ? (
-                    <ul>
-                      {candidate.reviewItems.map((item) => (
-                        <li key={`${item.dimension}:${item.summary}`} data-state={item.state}>
-                          <strong>{item.dimension} · {checkLabels[item.state]}</strong>
-                          <span>{item.summary}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : <p>审校结果尚未返回。</p>}
-                </details>
+                <CandidateReview candidate={candidate} />
                 <button
                   type="button"
                   aria-pressed={candidate.id === activeCandidate?.id}
@@ -928,7 +955,8 @@ export function ChapterProductionWorkbench({
                   <span className="sr-only">当前正式正文</span>
                   <textarea
                     className="chapter-production-copy"
-                    value={officialText}
+                    value={officialText.trim() ? officialText : ''}
+                    placeholder="本章还没有正文"
                     readOnly
                     spellCheck={false}
                     onSelect={(event) => setChapterSelection({
@@ -1025,7 +1053,7 @@ export function ChapterProductionWorkbench({
                       disabled={!canEditCandidate || busy}
                     />
                   </label>
-                  <button
+                  <ModelAction task="chapter_draft"
                     type="button"
                     disabled={
                       !selection || selection.end <= selection.start || !instruction.trim()
@@ -1034,7 +1062,7 @@ export function ChapterProductionWorkbench({
                     onClick={() => { void runSelectionInstruction() }}
                   >
                     生成选区替换候选
-                  </button>
+                  </ModelAction>
                   <button
                     type="button"
                     disabled={
@@ -1063,13 +1091,13 @@ export function ChapterProductionWorkbench({
                     <h4>运行七维审校</h4>
                     <p>审校绑定当前候选版本，候选再改后需重新审校。</p>
                   </div>
-                  <button
+                  <ModelAction task="review"
                     type="button"
                     disabled={!canEditCandidate || activeDraft.dirty || busy}
                     onClick={() => { void reviewCandidate() }}
                   >
-                    {activeCandidate.reviewItems.length > 0 ? '重新审校此候选' : '审校此候选'}
-                  </button>
+                    {activeCandidate.reviewed || activeCandidate.reviewItems.length > 0 ? '重新审校此候选' : '审校此候选'}
+                  </ModelAction>
                 </section>
               ) : null}
 
@@ -1152,23 +1180,13 @@ export function ChapterProductionWorkbench({
                         </dl>
                         <p>上方保留绑定原文；可在空项输入框中人工补全或精简至 1–300 字。不改写历史章纲，不调用 AI，确认后与正文一并采用。</p>
                         {boundOutlineBlocked ? <p role="alert">待填章纲存在空项或超过 300 字，请在这里人工补全或精简，或取消同时补全、仅采用正文。</p> : null}
-                        <label>
-                          <input type="checkbox" checked={activeBoundOutline.selected}
-                            disabled={busy || (boundOutlineBlocked && !activeBoundOutline.selected)}
-                            onChange={(event) => {
-                              const selected = event.target.checked
-                              setBoundOutline((current) => current ? { ...current, selected } : current)
-                            }} />
-                          整章采用时，同时用绑定章纲补全正式章纲空项
-                        </label>
-                        <p>已有人工章纲不覆盖；局部采用只修改正文选区。</p>
                       </section>
                     ) : null}
                   </div>
                 ) : null}
                 <div className="chapter-production-reject">
                   <label>
-                    拒绝原因
+                    拒绝原因（选填）
                     <input
                       value={rejectionReason}
                       onChange={(event) => setRejectionReason(event.target.value)}
@@ -1177,12 +1195,29 @@ export function ChapterProductionWorkbench({
                   </label>
                   <button
                     type="button"
-                    disabled={!onReject || !canEditCandidate || busy || !rejectionReason.trim()}
+                    disabled={!onReject || !canEditCandidate || busy}
                     onClick={() => { void rejectCandidate() }}
                   >
                     拒绝此候选
                   </button>
                 </div>
+                {activeCandidate.hasBoundOutline && onPreviewBoundOutline ? (
+                  <div className="chapter-production-fill">
+                    {canFill ? (
+                      <>
+                        <label>
+                          <input type="checkbox" checked={shouldFill} disabled={busy || !canEditCandidate}
+                            onChange={(event) => {
+                              const selected = event.target.checked
+                              setFillPreferences((current) => ({ ...current, [preferenceKey]: selected }))
+                            }} />
+                          整章采用时，同时用绑定章纲补全正式章纲空项
+                        </label>
+                        <p>{shouldFill ? '将补全' : '可补全'}：{emptyBriefFields.join('、')}。已有内容不会覆盖，局部采用只修改正文选区。</p>
+                      </>
+                    ) : <p>正式章纲已填满，采用正文不会改动章纲。</p>}
+                  </div>
+                ) : null}
                 <div className="chapter-production-actions">
                   <span>{activeDraft.dirty ? '候选含作者修改' : '候选原稿'}</span>
                   <button
@@ -1200,7 +1235,7 @@ export function ChapterProductionWorkbench({
                     type="button"
                     className="chapter-production-adopt"
                     disabled={!onAdopt || !canEditCandidate || Boolean(activeConflict) || busy
-                      || Boolean(activeBoundOutline?.selected && boundOutlineBlocked)}
+                      || Boolean(shouldFill && boundOutlineBlocked)}
                     onClick={() => { void adoptCandidate('whole') }}
                   >
                     确认采用这份候选
@@ -1220,4 +1255,47 @@ export function ChapterProductionWorkbench({
       {status ? <p className="chapter-production-status" role="status">{status}</p> : null}
     </section>
   )
+}
+
+function CandidateReview({ candidate }: { candidate: ChapterProductionCandidate }) {
+  const heading = useRef<HTMLHeadingElement>(null)
+  const ready = candidate.reviewed || candidate.reviewItems.length > 0
+  const result = ready ? candidate.reviewId ?? candidate.versionId ?? candidate.revision : null
+  const lastResult = useRef(result)
+
+  useEffect(() => {
+    if (result === null || result === lastResult.current) return
+    lastResult.current = result
+    const details = heading.current?.closest('details')
+    if (!details || document.activeElement?.matches('textarea, input, select, [contenteditable="true"]')) return
+    details.open = true
+    focusCandidateHeading(heading.current)
+  }, [result])
+
+  if (!ready) return <p>七维审校 · 尚未审校</p>
+  const findings = candidate.reviewItems.map((item) => ({
+    ...item,
+    severity: ({ passed: 'info', warning: 'warning', blocked: 'critical' } as const)[item.state],
+  }))
+  const groups = new Set([...Object.values(reviewDimensions), ...findings.map((item) => item.dimension)])
+  return <details>
+    <summary>
+      <h5 ref={heading} tabIndex={-1}><strong>七维审校</strong> · {reviewCounts(findings)}</h5>
+    </summary>
+    <ul>
+      {[...groups].map((dimension) => {
+        const items = findings.filter((item) => item.dimension === dimension)
+        return <li key={dimension}>
+          <strong>{dimension}</strong>
+          {items.length ? items.map((item, index) => (
+            <div key={index} data-state={item.state}>
+              <strong>{severityLabels[item.severity]}</strong>
+              <p>{item.summary}</p>
+              {item.suggestion ? <p>建议：{item.suggestion}</p> : null}
+            </div>
+          )) : <span>未发现问题</span>}
+        </li>
+      })}
+    </ul>
+  </details>
 }

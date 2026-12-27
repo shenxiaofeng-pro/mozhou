@@ -2,6 +2,7 @@ import type { Job, JobDetail, Project, ResearchPreview, ResearchSession, Researc
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { checkModelSetup, mockDisconnected } from '../modelTestHelpers'
 import { api } from '../api'
 import { ResearchWorkbenchPage } from './ResearchWorkbenchPage'
 
@@ -29,6 +30,22 @@ const session: ResearchSession = {
 describe('ResearchWorkbenchPage', () => {
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks() })
 
+  it('keeps local research available and preserves the question in AI setup', async () => {
+    mockDisconnected()
+    vi.spyOn(api, 'listSourceDocuments').mockResolvedValue([])
+    vi.spyOn(api, 'listResearchSessions').mockResolvedValue([])
+    render(<ResearchWorkbenchPage project={project} onBack={vi.fn()} onSourceCardsChanged={vi.fn()} />)
+    await screen.findByText('尚无研究任务')
+    expect(screen.getByText(/暂无资料。可在书架的「全局资料码头」/)).toBeVisible()
+    const question = screen.getByLabelText('研究问题')
+    fireEvent.change(question, { target: { value: '纸价如何？' } })
+    expect(screen.getByRole('button', { name: '预览范围与费用' })).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('提取模式'), { target: { value: 'ai' } })
+    await checkModelSetup()
+    expect(question).toHaveValue('纸价如何？')
+    expect(screen.getByLabelText('提取模式')).toHaveValue('ai')
+  })
+
   it('previews a frozen local source set before creating an isolated research task', async () => {
     vi.spyOn(api, 'listSourceDocuments').mockResolvedValue([])
     vi.spyOn(api, 'listResearchSessions').mockResolvedValue([])
@@ -37,11 +54,12 @@ describe('ResearchWorkbenchPage', () => {
 
     render(<ResearchWorkbenchPage project={project} onBack={vi.fn()} onSourceCardsChanged={vi.fn()} />)
     await screen.findByText('尚无研究任务')
+    expect(screen.getByText(/暂无资料。可在书架的「全局资料码头」/)).toBeVisible()
     fireEvent.change(screen.getByLabelText('研究问题'), { target: { value: '1992 年纸价如何？' } })
     fireEvent.change(screen.getByLabelText('或粘贴本地资料（最多 20 万字）'), { target: { value: '1992 年纸张每令约 18 元。' } })
     fireEvent.click(screen.getByRole('button', { name: '预览范围与费用' }))
 
-    await screen.findByText('1 份来源，共 18 字符')
+    await screen.findByText('1 份来源，共 18 字')
     expect(inspect).toHaveBeenCalledWith(project.id, expect.objectContaining({
       question: '1992 年纸价如何？', mode: 'local', pasted_text: '1992 年纸张每令约 18 元。',
     }))
@@ -68,6 +86,7 @@ describe('ResearchWorkbenchPage', () => {
     render(<ResearchWorkbenchPage project={fantasyProject} onBack={vi.fn()} onSourceCardsChanged={vi.fn()} />)
 
     await screen.findByText('尚无研究任务')
+    expect(screen.getByText(/暂无资料。可在书架的「全局资料码头」/)).toBeVisible()
     expect(screen.getByLabelText('资料类型')).toHaveValue('世界设定 / 神话资料')
     expect(screen.getByLabelText('研究问题')).toHaveAttribute(
       'placeholder',

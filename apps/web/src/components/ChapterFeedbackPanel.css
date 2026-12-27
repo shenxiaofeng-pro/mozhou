@@ -1,0 +1,47 @@
+.chapter-feedback-reading,
+.chapter-feedback-confirm {
+  display: grid;
+  gap: 0.625rem;
+  min-width: 0;
+  justify-items: start;
+  overflow-wrap: anywhere;
+}
+
+.chapter-feedback-reading p,
+.chapter-feedback-review .chapter-feedback-clue-note {
+  margin: 0;
+  font-size: max(13px, 0.875rem);
+  line-height: 1.6;
+}
+
+.chapter-feedback-confirm {
+  padding: 0.875rem;
+  border: 1px solid var(--line);
+  border-radius: 0.625rem;
+}
+
+.chapter-feedback-reading button {
+  min-height: 2.25rem;
+  max-width: 100%;
+  white-space: normal;
+  font-size: max(13px, 0.875rem);
+}
+
+.chapter-feedback-labels {
+  display: flex;
+  align-items: baseline;
+  gap: 0.625rem;
+  white-space: nowrap;
+}
+
+.chapter-feedback-panel .chapter-feedback-candidate .chapter-feedback-origin {
+  color: var(--slate);
+  font-weight: 500;
+  font-size: max(12px, 0.8125rem);
+}
+
+.chapter-feedback-panel .chapter-feedback-batch p,
+.chapter-feedback-panel .chapter-feedback-status small,
+.chapter-feedback-panel .chapter-feedback-reading .model-key-reminder {
+  font-size: max(13px, 0.8125rem);
+}

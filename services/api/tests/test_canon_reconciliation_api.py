@@ -43,7 +43,9 @@ def _trace(purpose: CreativeContextPurpose) -> ModelTrace:
     )
 
 
-def _reviewing_chapter(client: TestClient) -> tuple[str, dict[str, object]]:
+def _reviewing_chapter(
+    client: TestClient, *, characters: tuple[dict[str, str], ...] = (),
+) -> tuple[str, dict[str, object]]:
     workspace = client.post(
         "/api/projects",
         json={
@@ -54,11 +56,16 @@ def _reviewing_chapter(client: TestClient) -> tuple[str, dict[str, object]]:
         },
     ).json()
     project_id = str(workspace["project"]["id"])
+    for character in characters:
+        entity = client.post(f"/api/projects/{project_id}/story-entities", json={
+            "kind": "character", **character,
+        })
+        assert entity.status_code == 201, entity.text
     chapter = workspace["chapters"][0]
     body = (
-        "沈砚重生回到728年，来到云泽。"
-        "沈砚获得灵石，突破炼气境。"
-        "沈砚与林瑶结盟，发现宗门藏着一个秘密。"
+        "沈砚重生回到728年。沈砚抵达云泽。"
+        "沈砚获得灵石。沈砚突破炼气境。"
+        "沈砚与林瑶结盟。沈砚发现宗门藏着一个秘密。三天后，魔军攻陷山门。"
     )
     chapter = client.patch(
         f"/api/chapters/{chapter['id']}",
@@ -150,14 +157,14 @@ def test_canon_uses_project_actors_and_never_materializes_unknown_subjects(tmp_p
     database_path = tmp_path / "multiple-actors.db"
     app = create_app(database_path, defer_job_runtime=True)
     with TestClient(app) as client:
-        project_id, chapter = _reviewing_chapter(client)
-        entity = client.post(f"/api/projects/{project_id}/story-entities", json={
-            "kind": "character", "name": "阿尔忒弥斯",
-        })
-        assert entity.status_code == 201, entity.text
+        project_id, chapter = _reviewing_chapter(client, characters=(
+            {"name": "沈砚"}, {"name": "林雪"}, {"name": "阿尔忒弥斯"},
+        ))
+        unknown = "程砚秋的胃病加重了，医生要求她立刻住院。"
         body = (
             "沈砚获得十枚灵石。林雪获得一百金币。沈砚与林雪结盟。"
             "沈砚离开青云城。林雪抵达白塔。阿尔忒弥斯进入银城。有人受伤。"
+            f"{unknown}"
         )
         chapter = client.patch(f"/api/chapters/{chapter['id']}", json={
             "content": body, "expected_revision": chapter["revision"],
@@ -175,8 +182,9 @@ def test_canon_uses_project_actors_and_never_materializes_unknown_subjects(tmp_p
         candidates = snapshot["canon_candidates"]
         assert len([item for item in candidates if item["kind"] == "resource_state"]) == 2
         assert len([item for item in candidates if item["kind"] == "location_state"]) == 3
-        assert any("主体待核对" in item["summary"] for item in candidates)
+        assert all("有人受伤" not in item["evidence"]["excerpt"] for item in candidates)
         assert not any(item["kind"] == "character_state" for item in candidates)
+        assert [item["summary"] for item in candidates if item["kind"] == "timeline_event"] == [unknown]
         with Database(database_path).connect() as connection:
             assert connection.execute("SELECT COUNT(*) FROM canon_records").fetchone()[0] == 0
         decided = client.post(
@@ -268,7 +276,7 @@ def test_local_worker_keeps_typed_candidates_isolated_until_author_decides(
     database_path = tmp_path / "journey.db"
     app = create_app(database_path, defer_job_runtime=True)
     with TestClient(app) as client:
-        project_id, chapter = _reviewing_chapter(client)
+        project_id, chapter = _reviewing_chapter(client, characters=({"name": "沈砚"},))
         approved = client.post(
             f"/api/chapters/{chapter['id']}/transition",
             json={
@@ -450,7 +458,7 @@ def test_older_ready_reconciliation_cannot_overwrite_newer_canon_record(
     database_path = tmp_path / "out-of-order-canon-decisions.db"
     app = create_app(database_path, defer_job_runtime=True)
     with TestClient(app) as client:
-        project_id, first_chapter = _reviewing_chapter(client)
+        project_id, first_chapter = _reviewing_chapter(client, characters=({"name": "沈砚"},))
         first_approval = client.post(
             f"/api/chapters/{first_chapter['id']}/transition",
             json={
@@ -472,7 +480,7 @@ def test_older_ready_reconciliation_cannot_overwrite_newer_canon_record(
             f"/api/projects/{project_id}/chapters",
             json={"expected_last_chapter_number": 1},
         ).json()
-        second_body = "沈砚获得灵石，突破筑基境。"
+        second_body = "沈砚获得灵石。沈砚突破筑基境。"
         second_chapter = client.patch(
             f"/api/chapters/{second_chapter['id']}",
             json={
@@ -862,7 +870,11 @@ def test_whole_ai_candidate_can_yield_confirmed_compact_preference(
             "/canon-reconciliation/latest"
         )
         snapshot = client.get(latest_url).json()
-        assert snapshot["reconciliation"]["state"] == "ready"
+        if edit_path in {"merge", "undo", "ai_rewrite"}:
+            assert snapshot["canon_candidates"] == []
+            assert snapshot["reconciliation"]["state"] == "decided"
+        else:
+            assert snapshot["reconciliation"]["state"] == "ready"
         if edit_path == "merge":
             assert snapshot["preference_candidates"] == []
             assert snapshot["reconciliation"]["preference_skip_reason"]
@@ -903,6 +915,13 @@ def test_whole_ai_candidate_can_yield_confirmed_compact_preference(
                             connection, approval, forged,
                         )
 
+        if edit_path == "candidate":
+            route = f"/api/projects/{project_id}/canon-reconciliations/{snapshot['reconciliation']['id']}/decisions"
+            assert client.post(route, json=_batch(snapshot, "skip-prefs", skip_remaining=True)).is_success
+            snapshot = client.get(latest_url).json()
+            assert all(c["state"] == "skipped" for c in snapshot["preference_candidates"])
+            assert client.get(f"/api/projects/{project_id}/author-preferences").json() == []
+            preference = snapshot["preference_candidates"][0]
         response = client.post(
             f"/api/projects/{project_id}/canon-reconciliations/"
             f"{snapshot['reconciliation']['id']}/decisions",
@@ -951,3 +970,234 @@ def test_whole_ai_candidate_can_yield_confirmed_compact_preference(
         assert deleted.status_code == 200
         assert deleted.json()["state"] == "deleted"
         assert client.get(f"/api/projects/{project_id}/author-preferences").json() == []
+
+
+def _ready_feedback(
+    client: TestClient, *, characters: tuple[dict[str, str], ...] = (),
+) -> tuple[str, str, str, dict]:
+    project_id, chapter = _reviewing_chapter(client, characters=characters)
+    with client.app.state.repository.database.connect() as connection:
+        # These fixtures represent an existing manuscript past onboarding.
+        connection.execute("UPDATE topic_decisions SET onboarding_required=0 WHERE project_id = ?", (project_id,))
+    approved = client.post(f"/api/chapters/{chapter['id']}/transition", json={
+        "target_status": "approved", "expected_revision": chapter["revision"],
+        "expected_content_sha256": _sha(str(chapter["content"])),
+    })
+    assert approved.status_code == 200
+    assert client.app.state.job_runtime.run_once()
+    latest = f"/api/projects/{project_id}/chapters/{chapter['id']}/canon-reconciliation/latest"
+    snapshot = client.get(latest).json()
+    assert snapshot["reconciliation"]["state"] == "ready"
+    route = f"/api/projects/{project_id}/canon-reconciliations/{snapshot['reconciliation']['id']}"
+    return project_id, latest, f"{route}/decisions", snapshot
+
+
+def _batch(snapshot: dict, key: str, **fields: object) -> dict:
+    return {
+        "reconciliation_id": snapshot["reconciliation"]["id"],
+        "expected_reconciliation_revision": snapshot["reconciliation"]["revision"],
+        "idempotency_key": key,
+        **fields,
+    }
+
+
+def _choice(item: dict, action: str, **fields: object) -> dict:
+    return {"candidate_id": item["id"], "expected_revision": item["revision"],
+            "action": action, **fields}
+
+
+def test_reasonless_rejection_skip_replay_and_late_acceptance(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path / "skip.db", defer_job_runtime=True)) as client:
+        project, latest, route, initial = _ready_feedback(client)
+        first, second, third, *_ = initial["canon_candidates"]
+        mixed = _batch(initial, "mixed-skip", skip_remaining=True,
+                       canon_decisions=[_choice(first, "accept")])
+        assert client.post(route, json=mixed).status_code == 422
+        reject = _batch(initial, "reject-three", canon_decisions=[
+            _choice(first, "reject"), _choice(second, "reject", rejection_reason="  "),
+            _choice(third, "reject", rejection_reason="重复"),
+        ])
+        result = client.post(route, json=reject)
+        assert result.status_code == 200, result.text
+        assert result.json()["rejected_candidate_ids"] == [first["id"], second["id"], third["id"]]
+        ready = client.get(latest).json()
+        assert [c["rejection_reason"] for c in ready["canon_candidates"][:3]] == [None, None, "重复"]
+        assert client.post(route, json=_batch(initial, "stale-skip", skip_remaining=True)).status_code == 409
+        skip = _batch(ready, "skip-rest", skip_remaining=True)
+        assert client.post(route, json=skip).status_code == 200
+        assert client.post(route, json=skip).json()["replayed"] is True
+        after = client.get(latest).json()
+        assert after["approval_number"] == 1
+        assert after["reconciliation"]["state"] == "decided"
+        assert all(item["state"] == "rejected" for item in after["canon_candidates"][:3])
+        assert all(item["state"] == "skipped" for item in after["canon_candidates"][3:])
+        next_step = client.get(f"/api/projects/{project}/summary").json()["author_next_action"]
+        assert next_step["kind"] == "create_next_chapter"
+        assert next_step["chapter_number"] == 2
+        with client.app.state.repository.database.connect() as connection:
+            for table in ("canon_records", "timeline_events", "story_facts", "author_preferences"):
+                assert connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+        stale = _batch(after, "stale-candidate", canon_decisions=[
+            _choice(initial["canon_candidates"][3], "accept")
+        ])
+        assert client.post(route, json=stale).status_code == 409
+        late = _batch(after, "late-accept", canon_decisions=[
+            _choice(after["canon_candidates"][3], "accept")
+        ])
+        response = client.post(route, json=late)
+        assert len(response.json()["accepted_canon_record_ids"]) == 1
+        assert client.post(route, json=late).json()["replayed"] is True
+        final = client.get(latest).json()
+        assert final["reconciliation"]["state"] == "decided"
+        assert final["canon_candidates"][3]["state"] == "accepted"
+        assert final["canon_candidates"][4]["state"] == "skipped"
+
+
+def test_reopened_skip_cannot_write_outdated_facts(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path / "skip-reopen.db", defer_job_runtime=True)) as client:
+        project, latest, route, initial = _ready_feedback(client)
+        assert client.post(route, json=_batch(initial, "skip-reopen", skip_remaining=True)).is_success
+        after = client.get(latest).json()
+        approval = after["approval"]
+        reopened = client.post(f"/api/chapters/{approval['chapter_id']}/transition", json={
+            "target_status": "drafted", "expected_revision": approval["chapter_revision"],
+        })
+        assert reopened.status_code == 200
+        late = _batch(after, "late-stale", canon_decisions=[
+            _choice(after["canon_candidates"][0], "accept")
+        ])
+        assert client.post(route, json=late).status_code == 409
+        stale = client.get(latest).json()
+        assert stale["reconciliation"]["state"] == "stale"
+        assert all(item["state"] == "stale" for item in stale["canon_candidates"])
+        assert client.app.state.canon_reconciliation_repository.list_canon_records(project) == []
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_skip_can_still_prepare_and_adopt_following_plan(tmp_path: Path, reopen: bool) -> None:
+    from uuid import uuid4
+
+    from app.models import VolumePlanContent
+
+    with TestClient(create_app(tmp_path / "skip-plan.db", defer_job_runtime=True)) as client:
+        project, latest, route, initial = _ready_feedback(client)
+        volume = VolumePlanContent(
+            volume_number=1, title="筑基新局", direction="进入白塔争夺传承",
+            central_conflict="白塔封锁了功法", state_goal="站稳筑基初期", resource_goal="获得令牌",
+            emotional_payoff="保护家人", climax="击败守门人", verification="拿到传承",
+        )
+        with client.app.state.repository.database.connect() as connection:
+            connection.execute(
+                "INSERT INTO volume_plans (id, project_id, volume_number, content_json, locked, "
+                "revision, created_at, updated_at) VALUES (?, ?, 1, ?, 0, 0, 'now', 'now')",
+                (str(uuid4()), project, volume.model_dump_json()),
+            )
+        result = client.post(route, json=_batch(initial, "skip-plan", skip_remaining=True))
+        assert result.status_code == 200, result.text
+        plan = client.get(latest).json()["rolling_plan_replenishment"]
+        assert plan["source_canon_record_ids"] == []
+        assert len(plan["plans"]) == 5
+        assert "沈砚突破炼气境" in plan["plans"][0]["opening_hook"]
+        summary = client.get(f"/api/projects/{project}/summary").json()
+        assert summary["author_next_action"]["kind"] == "review_rolling_plan"
+        assert len(summary["chapters"]) == 1
+        if reopen:
+            chapter = summary["chapters"][0]
+            reopened = client.post(f"/api/chapters/{chapter['id']}/transition", json={
+                "target_status": "drafted", "expected_revision": chapter["revision"],
+            })
+            assert reopened.is_success
+            updated = client.get(f"/api/projects/{project}/summary").json()
+            assert updated["author_next_action"]["kind"] == "continue_chapter_draft"
+        response = client.post(
+            f"/api/projects/{project}/rolling-plan-replenishments/{plan['id']}/adopt",
+            json={"expected_revision": plan["revision"], "expected_plans_sha256": plan["plans_sha256"],
+                  "idempotency_key": "adopt-after-skip"},
+        )
+        if reopen:
+            assert response.status_code == 409
+            assert client.get(latest).json()["rolling_plan_replenishment"]["state"] == "stale"
+            assert len(client.get(f"/api/projects/{project}/summary").json()["chapters"]) == 1
+            return
+        assert response.status_code == 200, response.text
+        next_step = client.get(f"/api/projects/{project}/summary").json()["author_next_action"]
+        assert next_step["chapter_number"] == 2
+        assert next_step["kind"] == "generate_chapter_candidate"
+        assert client.app.state.canon_reconciliation_repository.list_canon_records(project) == []
+
+
+def test_conflict_requires_individual_review_in_batch(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path / "batch.db", defer_job_runtime=True)) as client:
+        project, latest, route, initial = _ready_feedback(client)
+        first, second, *_ = initial["canon_candidates"]
+        with client.app.state.repository.database.connect() as connection:
+            connection.execute(
+                "UPDATE canon_delta_candidates SET conflicts_json=? WHERE id=?",
+                ('[{"kind":"inconsistent","summary":"人物状态与前文不一致"}]', second["id"]),
+            )
+        batch = _batch(initial, "unsafe-batch", canon_decisions=[
+            _choice(first, "accept"), _choice(second, "accept"),
+        ])
+        result = client.post(route, json=batch)
+        assert result.status_code == 409
+        assert result.json()["detail"]["code"] == "conflict_requires_individual_review"
+        assert client.app.state.canon_reconciliation_repository.list_canon_records(project) == []
+        assert client.get(latest).json()["reconciliation"] == initial["reconciliation"]
+
+
+def test_v33_decisions_survive_migration_and_archive_restore(tmp_path: Path, monkeypatch) -> None:
+    import app.database as db
+    from app.migrations import v31
+
+    path = tmp_path / "v33.db"
+    with monkeypatch.context() as legacy:
+        legacy.setattr(db, "CURRENT_SCHEMA_VERSION", 33)
+        legacy.setattr("app.archive.CURRENT_SCHEMA_VERSION", 33)
+        legacy.setattr(db, "MIGRATIONS", db.MIGRATIONS[:33])
+        old_sql = v31.CANON_RECONCILIATION_SCHEMA_SQL.replace(", 'skipped'", "").replace(
+            "rejection_reason IS NULL OR state = 'rejected'",
+            "(state = 'rejected') = (rejection_reason IS NOT NULL)",
+        )
+        legacy.setattr(v31, "CANON_RECONCILIATION_SCHEMA_SQL", old_sql)
+        with TestClient(create_app(path, defer_job_runtime=True)) as client:
+            project, latest, route, initial = _ready_feedback(client)
+            first, second, *_ = initial["canon_candidates"]
+            original = _batch(initial, "legacy-decisions", canon_decisions=[
+                _choice(first, "accept"), _choice(second, "reject", rejection_reason="旧版原因"),
+            ])
+            assert client.post(route, json=original).status_code == 200
+            archive = client.get(f"/api/projects/{project}/export").json()
+            previous = client.get(latest).json()
+    with TestClient(create_app(path, defer_job_runtime=True)) as client:
+        assert client.get(latest).json() == previous
+        assert client.post(route, json=original).json()["replayed"] is True
+        with Database(path).connect() as connection:
+            assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+            for table in ("canon_delta_candidates", "author_preference_candidates"):
+                assert connection.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
+                    "AND tbl_name=? AND name LIKE 'project_trash_%'", (table,),
+                ).fetchone()[0] == 3
+        restored = client.post("/api/project-imports", json=archive)
+        assert restored.status_code == 201, restored.text
+        imported = restored.json()
+        imported_route = (f"/api/projects/{imported['project']['id']}/chapters/"
+                          f"{imported['chapters'][0]['id']}/canon-reconciliation/latest")
+        rows = client.get(imported_route).json()["canon_candidates"]
+        assert rows[0]["state"] == "accepted"
+        assert rows[1]["rejection_reason"] == "旧版原因"
+        without_reason = _batch(previous, "ignore-after-upgrade", canon_decisions=[
+            _choice(previous["canon_candidates"][2], "reject")
+        ])
+        assert client.post(route, json=without_reason).is_success
+        skip = _batch(client.get(latest).json(), "skip-after-upgrade", skip_remaining=True)
+        assert client.post(route, json=skip).is_success
+        new_archive = client.get(f"/api/projects/{project}/export").json()
+        restored = client.post("/api/project-imports", json=new_archive)
+        assert restored.status_code == 201, restored.text
+        imported = restored.json()
+        imported_route = (f"/api/projects/{imported['project']['id']}/chapters/"
+                          f"{imported['chapters'][0]['id']}/canon-reconciliation/latest")
+        rows = client.get(imported_route).json()["canon_candidates"]
+        assert rows[2]["state"] == "rejected" and rows[2]["rejection_reason"] is None
+        assert all(row["state"] == "skipped" for row in rows[3:])
